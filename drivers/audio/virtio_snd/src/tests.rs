@@ -893,7 +893,7 @@ fn masking_the_event_sources_is_the_used_ring_suppression_the_bus_offers() {
 #[test]
 fn the_bind_table_matches_a_virtio_sound_node_and_nothing_else() {
     assert_eq!(BIND_KEYS.len(), 1);
-    assert_eq!(BIND_KEYS[0].priority, BIND_PRIORITY);
+    assert_eq!(BIND_KEYS[0].priority, EXACT_BIND_PRIORITY);
     assert!(BIND_KEYS[0]
         .key
         .matches(&HwMatchKey::virtio(VIRTIO_SND_DEVICE_ID)));

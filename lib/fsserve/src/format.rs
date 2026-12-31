@@ -5,7 +5,7 @@ use tairix_abi::driver::block::Block;
 use tairix_abi::driver::filesystem::WriteRefusal;
 use tairix_abi::fsserve::ServeOffer;
 use tairix_abi::volume::{FormatName, VolumeFsType};
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, HwMatchKey};
+use tairix_abi::{CapabilityId, DriverBindKey, DriverError, HwMatchKey, EXACT_BIND_PRIORITY};
 use tairix_log::Sink;
 use tairix_reclaim::PressureGauge;
 
@@ -16,16 +16,12 @@ use crate::{GrantedVolume, ServedFilesystem, VolumeAccess};
 pub const REQUIRED_CAPABILITIES: &[CapabilityId] =
     &[CapabilityId::FS_SERVE, CapabilityId::LOG_EMIT];
 
-/// The priority a served format's bind key carries: an exact match on the
-/// node the kernel published for one format.
-const BIND_PRIORITY: u16 = 10;
-
 /// The key a driver of `fstype` binds the volume nodes the kernel publishes
 /// for that format by.
 #[must_use]
 pub const fn bind_key(fstype: VolumeFsType) -> DriverBindKey {
     DriverBindKey::new(
-        BIND_PRIORITY,
+        EXACT_BIND_PRIORITY,
         match HwMatchKey::compatible(fstype.served_compatible()) {
             Ok(key) => key,
             // Unreachable: every served compatible is a short literal, and a

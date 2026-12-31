@@ -44,7 +44,7 @@ use tairix_abi::driver::rtc::{Rtc, RtcStatus};
 use tairix_abi::time::{Duration64, Time64};
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
-    RegisterWindow,
+    RegisterWindow, EXACT_BIND_PRIORITY,
 };
 
 #[cfg(test)]
@@ -59,10 +59,6 @@ const REGISTER_HANDLE_MARKER: u64 = 0x4746_5254_0000_0001;
 /// Device-tree `compatible` string this driver binds to.
 pub const GOLDFISH_COMPATIBLE: &[u8] = b"google,goldfish-rtc";
 
-/// The bind priority [`BIND_KEYS`] carries. An exact `compatible`-string
-/// match ranks above a generic class-wildcard driver.
-const BIND_PRIORITY: u16 = 10;
-
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the counter window and the restricted-sender RTC endpoint. No clock
 /// authority: the reading is served to the one holder of `CAP_TIME_SET`.
@@ -76,7 +72,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// bundle's signed manifest and the autoload match are built from, so the
 /// match data can never drift from the driver.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(GOLDFISH_COMPATIBLE),
 )];
 

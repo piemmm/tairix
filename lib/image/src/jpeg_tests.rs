@@ -19,8 +19,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    decode, decode_fitted, dequantize, dequantize_corner, idct1_islow, idct2_islow, idct4_islow,
-    idct8_islow,
+    decode, decode_ac_into, decode_fitted, dequantize, dequantize_corner, idct1_islow, idct2_islow,
+    idct4_islow, idct8_islow, AcTable, BitReader, HuffmanTable,
 };
 use crate::orientation::Orientation;
 use crate::{sniff, DecodeError, DecodeLimits, FitBox, ImageFormat};
@@ -940,6 +940,143 @@ fn decode_fitted_refuses_a_source_too_large_even_at_one_eighth() {
     // The eighth scale itself is admitted the moment it fits.
     let eighth = decode_fitted(&jpeg, &DecodeLimits::new(3, 3, 3 * 3, 0), fit).expect("decodes");
     assert_eq!((eighth.width(), eighth.height()), (3, 3));
+}
+
+// =======================================================================
+// Coefficients
+// =======================================================================
+
+/// An AC table whose codes run from two bits to sixteen, the shortest for the
+/// coefficients a picture has most of, as a real one's do.
+fn long_ac_table() -> TestHuffman {
+    let mut symbols = vec![0x01, 0x00, 0x02];
+    symbols.extend((3..=10).chain([0x11, 0x12, 0x21, 0xF0]));
+    symbols.extend((1..15).flat_map(|run| (3..=10).map(move |size| run << 4 | size)));
+    let mut by_length: [Vec<u8>; 16] = Default::default();
+    for (at, symbol) in symbols.into_iter().enumerate() {
+        by_length[(at + 1).min(15)].push(symbol);
+    }
+    TestHuffman { by_length }
+}
+
+fn ac_table_of(table: &TestHuffman) -> AcTable {
+    let counts = core::array::from_fn(|at| u8::try_from(table.by_length[at].len()).expect("few"));
+    AcTable::new(HuffmanTable::build(&counts, &table.by_length.concat()).expect("a table"))
+}
+
+/// The AC coefficients of `blocks` blocks in natural order, most of them small and close
+/// together as a picture's are, and the entropy data that codes them.
+fn coded_blocks(rng: &mut Prng, table: &TestHuffman, blocks: usize) -> (Vec<[i32; 64]>, Vec<u8>) {
+    let mut writer = BitWriter::new();
+    let coded = (0..blocks)
+        .map(|_| {
+            let mut block = [0i32; 64];
+            let mut k = 1;
+            while k < 64 && rng.below(12) > 0 {
+                let sixteens = usize::from(rng.below(12) == 0);
+                let longest = if rng.below(4) == 0 { 15 } else { 2 };
+                let run = rng.below(longest);
+                if k + 16 * sixteens + run > 63 {
+                    break;
+                }
+                k += 16 * sixteens + run;
+                for _ in 0..sixteens {
+                    let (code, length) = table.code_for(0xF0);
+                    writer.put_code(code, length);
+                }
+                // The table has the smallest coefficients with no zeros before them alone.
+                let least = if run == 0 { 1 } else { 3 };
+                let spread = 1 + rng.below(11 - least);
+                let size = least + rng.below(spread);
+                let half = 1usize << (size - 1);
+                let magnitude = i32::try_from(half + rng.below(half)).expect("small");
+                let value = if rng.next_u8() & 1 == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                };
+                writer.put_ac(table, u8::try_from(run).expect("small"), value);
+                block[ZIGZAG[k]] = value;
+                k += 1;
+            }
+            if k < 64 {
+                writer.put_ac(table, 0, 0);
+            }
+            block
+        })
+        .collect();
+    (coded, writer.finish())
+}
+
+/// Every coefficient is read as it was coded, its code and magnitude in one look or not,
+/// however long the code and wherever the stream's stuffed bytes fall in it.
+#[test]
+fn coefficients_are_read_as_coded_whatever_their_codes_length() {
+    let table = long_ac_table();
+    let ac = ac_table_of(&table);
+    let mut rng = Prng::new(0x6A09_E667_F3BC_C908);
+    let mut stuffed = 0;
+    for _ in 0..200 {
+        let (coded, data) = coded_blocks(&mut rng, &table, 40);
+        stuffed += data.windows(2).filter(|pair| *pair == [0xFF, 0]).count();
+        let mut bits = BitReader::new(&data, 0);
+        for block in coded {
+            let mut read = [0i32; 64];
+            decode_ac_into(&mut bits, &ac, &mut read).expect("whole");
+            assert_eq!(read, block);
+        }
+    }
+    assert!(stuffed > 100, "{stuffed} stuffed bytes");
+}
+
+/// A stream cut anywhere reads as far as it goes and is then refused: the bits it lacks
+/// are never taken for a coefficient, or for the end of a block.
+#[test]
+fn a_stream_cut_short_is_refused_where_it_ends() {
+    let table = long_ac_table();
+    let ac = ac_table_of(&table);
+    let mut rng = Prng::new(0xBB67_AE85_84CA_A73B);
+    for _ in 0..40 {
+        let (coded, data) = coded_blocks(&mut rng, &table, 6);
+        for cut in 0..data.len() {
+            let mut bits = BitReader::new(&data[..cut], 0);
+            let mut refused = None;
+            for block in &coded {
+                let mut read = [0i32; 64];
+                if let Err(error) = decode_ac_into(&mut bits, &ac, &mut read) {
+                    let stopped = ZIGZAG.iter().rposition(|&at| read[at] != 0);
+                    for &at in &ZIGZAG[..=stopped.unwrap_or(0)] {
+                        assert_eq!(read[at], block[at], "cut at {cut} of {}", data.len());
+                    }
+                    refused = Some(error);
+                    break;
+                }
+                assert_eq!(read, *block, "cut at {cut} of {}", data.len());
+            }
+            assert_eq!(
+                refused,
+                Some(DecodeError::JpegEntropyDataTruncated),
+                "{cut}"
+            );
+        }
+    }
+}
+
+/// A run of zeros past the block's last coefficient is refused, read in one look or not.
+#[test]
+fn a_run_past_the_end_of_the_block_is_refused() {
+    let table = long_ac_table();
+    let ac = ac_table_of(&table);
+    for (run, value) in [(1, 1), (14, 1023)] {
+        let mut writer = BitWriter::new();
+        for _ in 0..62 {
+            writer.put_ac(&table, 0, 1);
+        }
+        writer.put_ac(&table, run, value);
+        let data = writer.finish();
+        let refused = decode_ac_into(&mut BitReader::new(&data, 0), &ac, &mut [0; 64]);
+        assert_eq!(refused, Err(DecodeError::JpegCoefficientRunOverflow));
+    }
 }
 
 // =======================================================================

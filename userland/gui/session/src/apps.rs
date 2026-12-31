@@ -105,8 +105,9 @@ pub const APP_BAR_SLOT_SHOWN_MESSAGE: &str = "icon-bar slot on screen";
 /// that carries it, which is enough to *click* it but not to photograph it:
 /// the screen may still be dark, because a reveal and an application's
 /// bring-up are unordered; and the slot may still hold its built-in glyph,
-/// because a bundle's artwork is read and decoded off the serve loop and
-/// lands a frame or two behind the slot that asked for it. So a reader
+/// because the installed bundles have not been walked and none names the
+/// slot's process yet, or because its bundle's artwork, which is read and
+/// decoded off the serve loop, lands a frame or two behind it. So a reader
 /// wanting the bar's steady-state picture — a user judging whether the
 /// desktop finished coming up, a QEMU vertical taking a baseline it will
 /// compare pixels against — has no honest earlier record to key on.
@@ -256,6 +257,8 @@ pub struct BundleIndex {
     /// What each walked bundle's manifest attests, by bundle directory, so
     /// the strip states an identity without reading a manifest on the loop.
     facts: BTreeMap<String, BundleFacts>,
+    /// Whether the walk that fills it has ended.
+    whole: bool,
 }
 
 /// What one bundle identifier resolved to, and from which store.
@@ -293,10 +296,23 @@ impl Attribution {
 }
 
 impl BundleIndex {
-    /// An index that resolves nothing.
+    /// An index that resolves nothing, its walk still to come.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The walk has ended, whatever it found: no more is to be recorded.
+    pub(crate) fn finish(&mut self) {
+        self.whole = true;
+    }
+
+    /// Whether the walk that fills it has ended, so a process it attributes to
+    /// no bundle is one no installed bundle vouches for, rather than one not
+    /// yet looked for.
+    #[must_use]
+    pub const fn is_whole(&self) -> bool {
+        self.whole
     }
 
     /// Record the bundle directory `path`, found in store `root`, whose own
@@ -349,13 +365,6 @@ impl BundleIndex {
         self.path_of(app)
             .and_then(|path| self.facts_of(path))
             .is_some_and(|facts| facts.hosts_desktop)
-    }
-
-    /// Whether the walk found a bundle at the directory `path` whose manifest
-    /// decoded.
-    #[must_use]
-    pub fn holds(&self, path: &str) -> bool {
-        self.facts.contains_key(path)
     }
 
     /// What the signed manifest of the bundle at the directory `path` attests,
@@ -438,6 +447,18 @@ fn fitted(picture: &Surface, side: u32) -> Option<Surface> {
     Some(square)
 }
 
+/// What the strip last seated is waiting for.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+enum Awaited {
+    /// The walk of the installed bundles, which may yet name a slot's.
+    Walk,
+    /// A slot's picture, which is still to be resolved or being decoded.
+    #[default]
+    Pictures,
+    /// Nothing: each slot has the picture it keeps.
+    Nothing,
+}
+
 /// The session's icon-bar service: every application's declaration, the
 /// order slots appear in, the identities resolved from their bundles, and a
 /// dirty latch the embedder drains to re-push the strip.
@@ -469,12 +490,11 @@ pub struct AppBarService {
     /// is announced once. An entry goes when its process does, so one that
     /// comes back is announced afresh.
     shown: BTreeSet<ProcId>,
-    /// Whether a slot on the strip is still waiting on a decode that is
-    /// coming, so the bar on screen is not yet the picture it settles on
-    /// ([`AppBarService::report_settled`]). Set by re-seating the strip and
-    /// answered by resolving its pictures, so between the two — and before
-    /// either — the conservative reading stands.
-    resolving: bool,
+    /// What the strip still waits for before the bar on screen is the picture
+    /// it settles on ([`AppBarService::report_settled`]). Set by re-seating the
+    /// strip and answered by resolving its pictures, so between the two — and
+    /// before either — the conservative reading stands.
+    awaited: Awaited,
     /// Whether the settled witness has been given, so it is given once.
     announced: bool,
     dirty: bool,
@@ -712,6 +732,14 @@ impl AppBarService {
         {
             self.learn(bundle, index);
         }
+        let unnamed = |group: &AppGroup| group.bundle.is_none() && group.hosted.is_none();
+        // No picture has been resolved for *these* slots yet; only resolving
+        // them can say they have settled.
+        self.awaited = if !index.is_whole() && candidates.iter().any(unnamed) {
+            Awaited::Walk
+        } else {
+            Awaited::Pictures
+        };
         let running: BTreeSet<&str> = candidates
             .iter()
             .filter_map(|group| group.bundle.as_deref())
@@ -732,9 +760,6 @@ impl AppBarService {
             .filter(|group| group.hosted.is_none())
             .map(|group| group.owner)
             .collect();
-        // No picture has been resolved for *these* slots yet; only resolving
-        // them can say they have settled.
-        self.resolving = true;
         groups
     }
 
@@ -799,7 +824,7 @@ impl AppBarService {
         artwork: (&mut dyn ArtworkResolver, &mut ArtworkCache, u32),
     ) -> Vec<AppSlot> {
         let (resolver, cache, side) = artwork;
-        let mut resolving = false;
+        let mut pending = false;
         let slots = groups
             .iter()
             .map(|group| {
@@ -820,7 +845,7 @@ impl AppBarService {
                     // refused — which the glyph the slot then draws cannot.
                     match cache.owned_artwork(resolver, request, side) {
                         ArtworkOutcome::Ready(art) => slot = slot.with_artwork(art),
-                        ArtworkOutcome::Pending => resolving = true,
+                        ArtworkOutcome::Pending => pending = true,
                         ArtworkOutcome::Refused => {}
                     }
                 }
@@ -832,7 +857,13 @@ impl AppBarService {
                 slot
             })
             .collect();
-        self.resolving = resolving;
+        if self.awaited != Awaited::Walk {
+            self.awaited = if pending {
+                Awaited::Pictures
+            } else {
+                Awaited::Nothing
+            };
+        }
         slots
     }
 
@@ -879,11 +910,12 @@ impl AppBarService {
     /// An empty strip says nothing: the desktop autostarts its components onto
     /// the bar, so a bar with no slot at all has not finished coming up, and
     /// announcing there would state the opposite of what a reader wants. Nor
-    /// does a strip still waiting on a decode, whose slot is drawn as its
-    /// built-in glyph and will change under a reader who took that for the
-    /// settled picture.
+    /// does a strip still waiting on a decode, or on the walk that may name a
+    /// slot's bundle: that slot is drawn as its built-in glyph and will change
+    /// under a reader who took that for the settled picture.
     pub fn report_settled(&mut self, revealed: bool, report: impl FnOnce()) {
-        if self.announced || !revealed || self.resolving || self.seated.is_empty() {
+        if self.announced || !revealed || self.awaited != Awaited::Nothing || self.seated.is_empty()
+        {
             return;
         }
         self.announced = true;

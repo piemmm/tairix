@@ -200,7 +200,7 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   reaches a loop's wait-set are `tairix_rt::work`, which every app-side
   consumer drives it through. Consumed by the terminal's settings publisher
   and the Settings application's applier (both via `tairix_rt::work`), the
-  desktop session's settings publisher, the session's program-catalogue scan,
+  desktop session's settings publisher and its program reads,
   the file manager's bundle scan, the document host's queue
   (`tairix_window::docapp`, which TextEdit and Paint run in), Paint's decode
   queue, the Date & Time, Music and `netmap` work queues, and WinterSun's

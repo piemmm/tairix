@@ -272,6 +272,11 @@ pub struct Pixel {
 
 const _: () = assert!(core::mem::size_of::<Pixel>() == 4 && core::mem::align_of::<Pixel>() == 1);
 
+// SAFETY: four bytes with nothing between them, each of which nought is a value
+// of: the transparent pixel.
+#[allow(unsafe_code)] // As stated above.
+unsafe impl tairix_util::fallible::Zeroable for Pixel {}
+
 impl Pixel {
     /// Fully transparent (all channels zero).
     pub const TRANSPARENT: Self = Self {

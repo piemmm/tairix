@@ -152,25 +152,6 @@ fn the_service_rendezvous_is_reserved_so_no_squatter_can_claim_it() {
     assert!(!crate::ipc::is_seat_scoped_endpoint(AUDIO_ENDPOINT));
 }
 
-/// The three fields tile the word exactly, and the result is an ordinary id
-/// the client binds without a privileged bind.
-#[test]
-fn a_stream_notify_endpoint_packs_pid_and_slot_without_reaching_the_tag() {
-    for pid in [0u64, 1, 4_096, crate::PID_MAX] {
-        for slot in [0u64, 1, MAX_CLIENT_STREAM_SLOTS - 1] {
-            let endpoint = notify_endpoint_for(pid, slot);
-            assert_eq!(endpoint & 0xFF, slot);
-            assert_eq!((endpoint >> 8) & crate::PID_MAX, pid);
-            assert_eq!(endpoint >> 48, AUDIO_CLIENT_NOTIFY_TAG >> 48);
-            assert!(!crate::ipc::is_reserved_endpoint(endpoint));
-        }
-    }
-    assert_ne!(
-        notify_endpoint_for(crate::PID_MAX, 0),
-        notify_endpoint_for(crate::PID_MAX - 1, 0)
-    );
-}
-
 #[test]
 fn every_request_round_trips() {
     for request in every_request() {

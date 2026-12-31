@@ -131,9 +131,67 @@ const CLEAR_SLACK: f64 = 1.0 / 16.0;
 const QUIET_LIGHT: f64 = 0.28;
 const CURTAIN_FLARE_SHARE: f64 = 0.18;
 
-/// Stations along the width, `(across, value)`, that a smooth curve passes
-/// through: the first at the left edge, the last at the right.
-type Stations = &'static [(f64, f64)];
+/// A station a smooth curve passes through.
+#[derive(Copy, Clone, Debug)]
+struct Station {
+    at: f64,
+    value: f64,
+    /// The curve's slope there.
+    slope: f64,
+}
+
+/// The stations of a smooth curve along the width: the first at the left
+/// edge, the last at the right.
+type Stations = &'static [Station];
+
+/// The stations of the monotone cubic (Fritsch–Carlson) through `points`,
+/// each `(at, value)`: smooth, and never overshooting a station, so a curve
+/// through stations of one sign stays that sign.
+const fn curve<const N: usize>(points: [(f64, f64); N]) -> [Station; N] {
+    let mut stations = [Station {
+        at: 0.0,
+        value: 0.0,
+        slope: 0.0,
+    }; N];
+    let mut index = 0;
+    while index < N {
+        let (at, value) = points[index];
+        stations[index] = Station {
+            at,
+            value,
+            slope: tangent(&points, index),
+        };
+        index += 1;
+    }
+    stations
+}
+
+/// The slope at station `index` of the curve through `points`.
+const fn tangent(points: &[(f64, f64)], index: usize) -> f64 {
+    if index == 0 {
+        return chord(points, 0);
+    }
+    if index == points.len() - 1 {
+        return chord(points, index - 1);
+    }
+    let (before, after) = (chord(points, index - 1), chord(points, index));
+    if before * after <= 0.0 {
+        return 0.0;
+    }
+    let (h0, h1) = (
+        points[index].0 - points[index - 1].0,
+        points[index + 1].0 - points[index].0,
+    );
+    let (w0, w1) = (2.0 * h1 + h0, h1 + 2.0 * h0);
+    (w0 + w1) / (w0 / before + w1 / after)
+}
+
+/// The slope of the line from station `index` of `points` to the next.
+const fn chord(points: &[(f64, f64)], index: usize) -> f64 {
+    let (x0, y0) = points[index];
+    let (x1, y1) = points[index + 1];
+    (y1 - y0) / (x1 - x0)
+}
 
 /// One strand of the ribbon.
 struct Strand {
@@ -178,7 +236,7 @@ const STRANDS: [Strand; 5] = [
             },
         ],
         glow: 0.020,
-        light: &[
+        light: &curve([
             (0.0, 0.045),
             (0.1, 0.08),
             (0.2, 0.22),
@@ -192,7 +250,7 @@ const STRANDS: [Strand; 5] = [
             (0.9, 0.65),
             (0.95, 0.47),
             (1.0, 0.36),
-        ],
+        ]),
         flare: 0.90,
         sweep: Wave {
             amplitude: 1.0,
@@ -200,7 +258,7 @@ const STRANDS: [Strand; 5] = [
             period: 13.0,
             phase: 0.2,
         },
-        curtain: &[
+        curtain: &curve([
             (0.0, 0.05),
             (0.15, 0.1),
             (0.3, 0.13),
@@ -210,8 +268,8 @@ const STRANDS: [Strand; 5] = [
             (0.85, 0.2),
             (0.95, 0.12),
             (1.0, 0.1),
-        ],
-        drape: &[(0.0, 0.022), (0.5, 0.016), (0.75, 0.018), (1.0, 0.024)],
+        ]),
+        drape: &curve([(0.0, 0.022), (0.5, 0.016), (0.75, 0.018), (1.0, 0.024)]),
     },
     Strand {
         lane: 0.03,
@@ -230,7 +288,7 @@ const STRANDS: [Strand; 5] = [
             },
         ],
         glow: 0.0185,
-        light: &[
+        light: &curve([
             (0.0, 0.07),
             (0.2, 0.09),
             (0.33, 0.12),
@@ -241,7 +299,7 @@ const STRANDS: [Strand; 5] = [
             (0.9, 0.85),
             (0.95, 0.73),
             (1.0, 0.56),
-        ],
+        ]),
         flare: 0.54,
         sweep: Wave {
             amplitude: 1.0,
@@ -249,7 +307,7 @@ const STRANDS: [Strand; 5] = [
             period: -17.0,
             phase: 1.3,
         },
-        curtain: &[
+        curtain: &curve([
             (0.0, 0.03),
             (0.3, 0.04),
             (0.5, 0.03),
@@ -258,8 +316,8 @@ const STRANDS: [Strand; 5] = [
             (0.85, 0.25),
             (0.95, 0.24),
             (1.0, 0.22),
-        ],
-        drape: &[(0.0, 0.016), (0.5, 0.018), (0.9, 0.022), (1.0, 0.024)],
+        ]),
+        drape: &curve([(0.0, 0.016), (0.5, 0.018), (0.9, 0.022), (1.0, 0.024)]),
     },
     Strand {
         lane: 0.06,
@@ -278,7 +336,7 @@ const STRANDS: [Strand; 5] = [
             },
         ],
         glow: 0.015,
-        light: &[
+        light: &curve([
             (0.0, 0.1),
             (0.2, 0.12),
             (0.35, 0.16),
@@ -287,7 +345,7 @@ const STRANDS: [Strand; 5] = [
             (0.75, 0.28),
             (0.85, 0.25),
             (1.0, 0.17),
-        ],
+        ]),
         flare: 0.24,
         sweep: Wave {
             amplitude: 1.0,
@@ -295,7 +353,7 @@ const STRANDS: [Strand; 5] = [
             period: 19.0,
             phase: 2.6,
         },
-        curtain: &[
+        curtain: &curve([
             (0.0, 0.03),
             (0.3, 0.03),
             (0.5, 0.04),
@@ -303,8 +361,8 @@ const STRANDS: [Strand; 5] = [
             (0.75, 0.12),
             (0.9, 0.1),
             (1.0, 0.08),
-        ],
-        drape: &[(0.0, 0.016), (0.75, 0.02), (1.0, 0.022)],
+        ]),
+        drape: &curve([(0.0, 0.016), (0.75, 0.02), (1.0, 0.022)]),
     },
     Strand {
         lane: 0.09,
@@ -323,7 +381,7 @@ const STRANDS: [Strand; 5] = [
             },
         ],
         glow: 0.014,
-        light: &[
+        light: &curve([
             (0.0, 0.1),
             (0.2, 0.12),
             (0.35, 0.15),
@@ -331,7 +389,7 @@ const STRANDS: [Strand; 5] = [
             (0.66, 0.09),
             (0.8, 0.1),
             (1.0, 0.08),
-        ],
+        ]),
         flare: 0.16,
         sweep: Wave {
             amplitude: 1.0,
@@ -339,14 +397,14 @@ const STRANDS: [Strand; 5] = [
             period: -23.0,
             phase: 4.0,
         },
-        curtain: &[
+        curtain: &curve([
             (0.0, 0.015),
             (0.5, 0.015),
             (0.75, 0.03),
             (0.9, 0.03),
             (1.0, 0.02),
-        ],
-        drape: &[(0.0, 0.014), (0.6, 0.018), (1.0, 0.02)],
+        ]),
+        drape: &curve([(0.0, 0.014), (0.6, 0.018), (1.0, 0.02)]),
     },
     Strand {
         lane: 0.12,
@@ -365,7 +423,7 @@ const STRANDS: [Strand; 5] = [
             },
         ],
         glow: 0.015,
-        light: &[
+        light: &curve([
             (0.0, 0.06),
             (0.2, 0.12),
             (0.35, 0.16),
@@ -373,7 +431,7 @@ const STRANDS: [Strand; 5] = [
             (0.7, 0.07),
             (0.85, 0.08),
             (1.0, 0.06),
-        ],
+        ]),
         flare: 0.20,
         sweep: Wave {
             amplitude: 1.0,
@@ -381,14 +439,14 @@ const STRANDS: [Strand; 5] = [
             period: 29.0,
             phase: 5.1,
         },
-        curtain: &[
+        curtain: &curve([
             (0.0, 0.01),
             (0.2, 0.03),
             (0.35, 0.03),
             (0.5, 0.012),
             (1.0, 0.01),
-        ],
-        drape: &[(0.0, 0.014), (1.0, 0.018)],
+        ]),
+        drape: &curve([(0.0, 0.014), (1.0, 0.018)]),
     },
 ];
 
@@ -398,7 +456,7 @@ const STRAND_COUNT: usize = STRANDS.len();
 /// The glow into the dark above the ribbon's upper edge, in exposure: broad
 /// where the ribbon sweeps up the sides, soft across the middle beneath the
 /// text.
-const HALO: Stations = &[
+const HALO: Stations = &curve([
     (0.0, 0.2),
     (0.1, 0.22),
     (0.2, 0.14),
@@ -408,10 +466,10 @@ const HALO: Stations = &[
     (0.8, 0.14),
     (0.9, 0.26),
     (1.0, 0.22),
-];
+]);
 
 /// How far the glow above falls off, in screen heights.
-const HALO_FALL: Stations = &[
+const HALO_FALL: Stations = &curve([
     (0.0, 0.026),
     (0.1, 0.026),
     (0.2, 0.018),
@@ -421,7 +479,7 @@ const HALO_FALL: Stations = &[
     (0.8, 0.018),
     (0.9, 0.028),
     (1.0, 0.03),
-];
+]);
 
 /// How far the glow above falls off into the ribbon itself, in screen heights.
 const INWARD_FALL: f64 = 0.006;
@@ -498,6 +556,21 @@ const EMBER: [(f64, [f64; 3]); 19] = [
 
 /// The luma an unbounded exposure approaches: the last station's.
 const EMBER_TOP: f64 = EMBER[EMBER.len() - 1].0;
+
+/// Each channel of the ember, by the luma it shows.
+const EMBER_CHANNELS: [[Station; EMBER.len()]; 3] = [ember(0), ember(1), ember(2)];
+
+/// The ember's channel `channel` by the luma it shows.
+const fn ember(channel: usize) -> [Station; EMBER.len()] {
+    let mut points = [(0.0, 0.0); EMBER.len()];
+    let mut index = 0;
+    while index < points.len() {
+        let (luma, colour) = EMBER[index];
+        points[index] = (luma, colour[channel]);
+        index += 1;
+    }
+    curve(points)
+}
 
 /// Pixels between neighbouring samples of the light, each way. Every term is
 /// soft enough to span several samples, so the light is summed at a quarter
@@ -1664,8 +1737,8 @@ fn point(sine: f64) -> f64 {
 /// What the sample column at `u` across the width holds still, on a screen
 /// `tall` pixels high.
 fn column_at(u: f64, tall: f64) -> Column {
-    let halo = stations(HALO, u);
-    let fall = stations(HALO_FALL, u) * tall;
+    let halo = value_at(HALO, u);
+    let fall = value_at(HALO_FALL, u) * tall;
     let mut column = Column {
         basis: bernstein(along(u)).map(single),
         halo: single(halo),
@@ -1677,13 +1750,13 @@ fn column_at(u: f64, tall: f64) -> Column {
         ..Column::default()
     };
     for (index, strand) in STRANDS.iter().enumerate() {
-        let light = stations(strand.light, u);
+        let light = value_at(strand.light, u);
         column.light[index] = single(light);
         column.reach[index] = single(strand_reach(light * QUIET_LIGHT + strand.flare));
-        let curtain = stations(strand.curtain, u);
+        let curtain = value_at(strand.curtain, u);
         column.curtain[index] = single(curtain);
         let brightest = curtain * QUIET_LIGHT + strand.flare * CURTAIN_FLARE_SHARE;
-        column.drape[index] = Fall::new(stations(strand.drape, u) * tall, brightest, TERM_CUT);
+        column.drape[index] = Fall::new(value_at(strand.drape, u) * tall, brightest, TERM_CUT);
     }
     column
 }
@@ -2205,9 +2278,8 @@ fn tone_entry(index: usize) -> u64 {
     };
     let luma = EMBER_TOP * (1.0 - mathf::exp(-exposure));
     let mut lanes = 0;
-    for channel in 0..3 {
-        let points = EMBER.map(|(at, colour)| (at, colour[channel]));
-        let value = mathf::clamp(monotone(&points, luma), 0.0, 254.99);
+    for (channel, stations) in EMBER_CHANNELS.iter().enumerate() {
+        let value = mathf::clamp(along_curve(stations, luma), 0.0, 254.99);
         let fixed = u64::try_from(mathf::round_i32(value * 256.0)).unwrap_or(0);
         lanes |= fixed << (16 * channel);
     }
@@ -2339,60 +2411,30 @@ fn smooth_min(a: f32, b: f32, blend: f32) -> f32 {
     a.min(b) - h * h * blend * 0.25
 }
 
-/// The smooth curve through `points` at `u`, never going below nothing.
-fn stations(points: Stations, u: f64) -> f64 {
-    mathf::fmax(monotone(points, u), 0.0)
+/// The curve through `stations` at `u`, never going below nothing.
+fn value_at(stations: Stations, u: f64) -> f64 {
+    mathf::fmax(along_curve(stations, u), 0.0)
 }
 
-/// The monotone cubic (Fritsch–Carlson) through `points` at `x`: smooth, and
-/// never overshooting a station, so a curve through stations of one sign
-/// stays that sign. `x` beyond the stations holds the end values.
-fn monotone(points: &[(f64, f64)], x: f64) -> f64 {
-    let (Some(&(first, head)), Some(&(last, tail))) = (points.first(), points.last()) else {
+/// The curve through `stations` at `x`, which beyond them holds the end
+/// values.
+fn along_curve(stations: &[Station], x: f64) -> f64 {
+    let (Some(first), Some(last)) = (stations.first(), stations.last()) else {
         return 0.0;
     };
-    if x <= first {
-        return head;
+    if x <= first.at {
+        return first.value;
     }
-    if x >= last {
-        return tail;
-    }
-    let segment = points
-        .windows(2)
-        .position(|pair| x < pair[1].0)
-        .unwrap_or(points.len() - 2);
-    let slope = |index: usize| {
-        let (x0, y0) = points[index];
-        let (x1, y1) = points[index + 1];
-        (y1 - y0) / (x1 - x0)
+    let Some([from, to]) = stations.array_windows::<2>().find(|[_, to]| x < to.at) else {
+        return last.value;
     };
-    let tangent = |index: usize| {
-        if index == 0 {
-            return slope(0);
-        }
-        if index == points.len() - 1 {
-            return slope(index - 1);
-        }
-        let (before, after) = (slope(index - 1), slope(index));
-        if before * after <= 0.0 {
-            return 0.0;
-        }
-        let (h0, h1) = (
-            points[index].0 - points[index - 1].0,
-            points[index + 1].0 - points[index].0,
-        );
-        let (w0, w1) = (2.0 * h1 + h0, h1 + 2.0 * h0);
-        (w0 + w1) / (w0 / before + w1 / after)
-    };
-    let (x0, y0) = points[segment];
-    let (x1, y1) = points[segment + 1];
-    let width = x1 - x0;
-    let t = (x - x0) / width;
+    let width = to.at - from.at;
+    let t = (x - from.at) / width;
     let (t2, t3) = (t * t, t * t * t);
-    (2.0 * t3 - 3.0 * t2 + 1.0) * y0
-        + (t3 - 2.0 * t2 + t) * width * tangent(segment)
-        + (-2.0 * t3 + 3.0 * t2) * y1
-        + (t3 - t2) * width * tangent(segment + 1)
+    (2.0 * t3 - 3.0 * t2 + 1.0) * from.value
+        + (t3 - 2.0 * t2 + t) * width * from.slope
+        + (-2.0 * t3 + 3.0 * t2) * to.value
+        + (t3 - t2) * width * to.slope
 }
 
 /// `range` widened to take in `more`, or `more` itself where there is none.

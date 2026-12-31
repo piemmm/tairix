@@ -64,6 +64,7 @@ use crate::driver::audio::{
     SampleFormat, SampleFormats, StreamDirection, AUDIO_NAME_MAX, CHANNEL_MAP_WIRE_LEN,
     GAIN_RANGE_WIRE_LEN, MAX_DEVICE_ENDPOINTS, RATE_SUPPORT_WIRE_LEN,
 };
+use crate::ipc::ProcessPorts;
 use crate::le::{
     decode_bool, put_i32, put_u16, put_u32, put_u64, read_i32, read_u16, read_u32, read_u64,
 };
@@ -87,10 +88,6 @@ pub const AUDIO_NOTIFY_MAGIC: u32 = u32::from_le_bytes(*b"AUDN");
 /// The `audio-v1` protocol version.
 pub const AUDIO_VERSION_V1: u16 = 1;
 
-/// High tag of a client-owned stream notify-port id (see
-/// [`notify_endpoint_for`]).
-const AUDIO_CLIENT_NOTIFY_TAG: u64 = 0x4155_0000_0000_0000;
-
 /// Streams one process may hold open at once.
 ///
 /// The notify-port id packs the stream's slot into a byte beside the whole of
@@ -98,7 +95,7 @@ const AUDIO_CLIENT_NOTIFY_TAG: u64 = 0x4155_0000_0000_0000;
 /// capacity: what actually bounds a principal's streams is the resource limit
 /// the service admits against, and a process wanting two hundred and
 /// fifty-six simultaneous audio streams is not a use, it is an attack.
-pub const MAX_CLIENT_STREAM_SLOTS: u64 = 256;
+pub const MAX_CLIENT_STREAM_SLOTS: u64 = ProcessPorts::SLOTS;
 
 /// The notify-mailbox endpoint id a client binds for one stream, and the
 /// service `ipc_send`s that stream's [`AudioNotify`] to.
@@ -111,13 +108,12 @@ pub const MAX_CLIENT_STREAM_SLOTS: u64 = 256;
 /// identity the caller cannot forge removes the question.
 ///
 /// The id is deliberately **not** reserved, so the client `port_bind`s it
-/// without a privileged bind, and the mailbox is owner-only to receive, so a
-/// bystander cannot steal the wakes. `slot` occupies the low byte and `pid`
-/// the next 40 bits — the whole of [`crate::PID_MAX`] — so the three fields
-/// tile the word exactly and no pid can reach the tag.
+/// without a privileged bind, nobody else may ([`ProcessPorts`]), and the
+/// mailbox is owner-only to receive. `slot` is below
+/// [`MAX_CLIENT_STREAM_SLOTS`].
 #[must_use]
 pub const fn notify_endpoint_for(pid: u64, slot: u64) -> u64 {
-    AUDIO_CLIENT_NOTIFY_TAG | ((pid & crate::PID_MAX) << 8) | (slot % MAX_CLIENT_STREAM_SLOTS)
+    ProcessPorts::AudioStream.port(pid, slot)
 }
 
 /// What a stream is *for*, which is what lets routing be a policy rather than

@@ -73,10 +73,10 @@ use crate::allocmap::{
 };
 use crate::dedupe::DedupeIndex;
 use crate::header::{BlockHeader, BlockType, HEADER_LEN};
-use crate::pagecache::{page_payload_len, BlockCache, MAX_CACHED_PAGES};
+use crate::pagecache::{page_payload_len, BlockCache};
 use crate::superblock::RING_BLOCKS;
 use crate::{as_u32, ARXFS, MAX_BLOCK_LEN};
-use tairix_writeback::WritePhase;
+use tairix_writeback::{WritePhase, RUN_BYTES};
 
 /// Upper bound on the transient pending-discard queue, in **runs**. The queue
 /// batches freed-but-not-yet-trimmed runs; it is rebuildable,
@@ -88,15 +88,6 @@ use tairix_writeback::WritePhase;
 /// merely leaves it un-discarded (still free) until a future free, trim pass,
 /// or mount rebuild requeues it, so nothing is lost.
 pub(crate) const MAX_PENDING_DISCARD_RUNS: usize = 1 << 16;
-
-/// Blocks the allocation-map drain gathers into one device request.
-///
-/// A fraction of the resident page cache, so the transient gather window stays
-/// well inside the footprint those pages already occupy rather than reaching
-/// for the read path's much wider transfer window.
-const MAP_DRAIN_BLOCKS: usize = MAX_CACHED_PAGES / 4;
-
-const _: () = assert!(MAP_DRAIN_BLOCKS >= 1);
 
 /// Durability of the allocation-map header's validity stamp.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -596,30 +587,40 @@ impl<B: Block> ARXFS<B> {
             return Ok(());
         };
         if dirty {
-            self.evict_dirty_page(victim)?;
+            self.map_write_back(victim)?;
         }
         self.allocator_mut()?.cache.remove(victim);
         Ok(())
     }
 
-    /// Stage the changed page and the invalid stamp, make the stamp durable,
-    /// and write the page out.
+    /// Write the changed page `victim` out behind a durable invalid stamp, and
+    /// in the same request the changed pages that lie against it, which stay
+    /// resident: a map laid page after page would otherwise cost a request for
+    /// each it no longer has room for.
     ///
-    /// Staging writes nothing, so a refusal there leaves the page resident
+    /// Staging writes nothing, so a refusal there leaves every page resident
     /// with its changes. A page stopped part-way to the device leaves the
     /// map's device image ambiguous and its bytes in two places at once, so
     /// neither copy can be trusted and no per-block undo can mend it: a failed
     /// write demands the map be derived afresh from the committed trees.
-    fn evict_dirty_page(&mut self, victim: u64) -> Result<(), DriverError> {
-        self.map_write(victim)?;
+    fn map_write_back(&mut self, victim: u64) -> Result<(), DriverError> {
+        let run = self.allocator()?.cache.dirty_run(victim);
+        for page in run.clone() {
+            self.map_write(page)?;
+        }
         self.map_mark_dirty()?;
         let written = self
             .map_write_invalid()
             .and_then(|()| self.drain_map_pages());
         if written.is_err() {
             self.require_map_rebuild();
+            return written;
         }
-        written
+        let cache = &mut self.allocator_mut()?.cache;
+        for page in run {
+            cache.mark_written(page);
+        }
+        Ok(())
     }
 
     /// Seal one cached region block into the shared post-barrier dirty set.
@@ -668,10 +669,9 @@ impl<B: Block> ARXFS<B> {
         })
     }
 
-    /// Drain map pages through a window bounded below their resident cache.
+    /// Drain the staged map pages.
     pub(crate) fn drain_map_pages(&mut self) -> Result<(), DriverError> {
-        let run_bytes = self.block_size.saturating_mul(MAP_DRAIN_BLOCKS);
-        self.drain_dirty(WritePhase::AfterBarrier, run_bytes)
+        self.drain_dirty(WritePhase::AfterBarrier, RUN_BYTES)
     }
 
     /// Write the region header with the given clean stamp.

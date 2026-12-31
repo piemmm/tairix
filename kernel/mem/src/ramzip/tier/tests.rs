@@ -507,17 +507,9 @@ fn a_restore_the_table_refuses_leaves_no_plaintext_behind() {
     let original = env.page_bytes(page);
     env.press_to(PressureBand::Moderate);
     compress(&mut env, &mut ramzip, page);
-    // Other pages take up the room its record left, so its next needs more.
-    let mut others = (100..).map(page_at);
-    let mut room = true;
-    while room {
-        let other = others.next().expect("pages enough");
-        room = tairix_fuzzseed::meter::refusing_above(0, || {
-            env.space.map(other, Frame(1), user_rw()).is_ok()
-        });
-    }
-    let refused =
-        tairix_fuzzseed::meter::refusing_above(0, || try_fault(&mut env, &mut ramzip, page));
+    env.space.table_mut_for_test().exhausted = true;
+    let refused = try_fault(&mut env, &mut ramzip, page);
+    env.space.table_mut_for_test().exhausted = false;
     assert!(
         matches!(refused, Err(FaultError::PageTable(_))),
         "{refused:?}"

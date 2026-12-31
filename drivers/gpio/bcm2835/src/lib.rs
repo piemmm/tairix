@@ -26,6 +26,7 @@ mod controller_tests;
 
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 use tairix_partids::bcm2711::GPIO_COMPATIBLE;
 
@@ -40,13 +41,10 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
 ];
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(GPIO_COMPATIBLE),
 )];
 

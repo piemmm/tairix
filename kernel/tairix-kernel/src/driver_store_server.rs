@@ -35,6 +35,7 @@
 use core::cell::RefCell;
 use core::convert::Infallible;
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -42,18 +43,23 @@ use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemSecurity};
 use tairix_abi::driver::firmware::{
     self, FirmwareRead, DRIVER_FIRMWARE_ENDPOINT, FIRMWARE_MAX_REPLY, FIRMWARE_MAX_REQUEST,
 };
-use tairix_abi::driver_store::{self, StoreRequest, DRIVER_STORE_ENDPOINT, MAX_REQUEST_LEN};
+use tairix_abi::driver_store::{
+    self, is_first_folder, CatalogueItem, StoreRequest, DRIVER_STORE_ENDPOINT, MAX_REQUEST_LEN,
+};
 use tairix_abi::hwtree::HwResource;
 use tairix_abi::Errno;
 use tairix_caps::CapabilitySet;
 use tairix_crypto::Ed25519PublicKey;
 use tairix_devmgr::DriverLoader;
-use tairix_drvhost::store::{scan_store, DriverStore};
-use tairix_kernel_core::{CooperativeYield, HwDriverTree, SYSTEM_VOLUME_STORE_PATH};
+use tairix_drvhost::store::DriverStore;
+use tairix_kernel_core::{
+    AppStore, CooperativeYield, FirstRead, HwDriverTree, StoreWalk, SYSTEM_VOLUME_STORE_PATH,
+};
 use tairix_kernel_ipc::{CallEndpoint, CallEndpointLimits, EndpointId, RecvCall};
 use tairix_kernel_sec::captable::TaskCapabilities;
 use tairix_log::{Field, FieldValue, Sink};
 
+use crate::app_store::APP_STORE;
 use crate::driver_spawn_loader::{DriverProcessSpawn, SpawnDriverLoader};
 use crate::hwtree_store::HwTreeStore;
 use crate::root_mount::RootVolume;
@@ -338,7 +344,7 @@ where
 {
     let result = match StoreRequest::decode(request) {
         Err(err) => driver_store::encode_error_reply(buf, err),
-        Ok(StoreRequest::Catalogue) => catalogue_reply(buf, store),
+        Ok(StoreRequest::Catalogue) => catalogue_reply(buf, service, store),
         Ok(StoreRequest::Load { bundle_id, node_id }) => {
             let matched = Matched { bundle_id, node_id };
             load_reply(buf, service, ctx, store, firmware, matched, audit)
@@ -356,25 +362,36 @@ where
     })
 }
 
-/// Frame the catalogue from the pre-scanned `store`: one `(bundle_id,
-/// bind_keys)` entry per accepted bundle, where `bundle_id` is the bundle's
-/// index in the deterministic scan order.
+/// Frame the catalogue from `store`: one entry per bundle accepted so far, whose
+/// `bundle_id` is its index in the order they were scanned, and whether that is the
+/// whole of them.
 ///
-/// `store` is the single scan [`serve_system_store`] performed once over the
+/// `store` is the single scan [`serve_system_store`] makes of the
 /// read-only `/System` store; framing the catalogue re-reads nothing. No bundle bytes and no `/System` path leave the
 /// kernel — only the opaque id and the decoded keys the device manager
 /// matches against.
-fn catalogue_reply(buf: &mut [u8], store: &DriverStore) -> Result<usize, Errno> {
+fn catalogue_reply<F>(
+    buf: &mut [u8],
+    service: &SystemFileService<'_, F>,
+    store: &DriverStore,
+) -> Result<usize, Errno>
+where
+    F: FilesystemRead + FilesystemSecurity + ?Sized,
+{
     let drivers = store.drivers();
-    let mut entries: Vec<(u32, &[tairix_abi::DriverBindKey])> = Vec::with_capacity(drivers.len());
+    let mut items: Vec<CatalogueItem<'_>> = Vec::with_capacity(drivers.len());
     for (index, driver) in drivers.iter().enumerate() {
-        // `bundle_id` is the scan-order index; the scan is deterministic over
-        // the static read-only store, so a subsequent `Load` resolves the
-        // same id to the same bundle in the same cached scan.
-        let bundle_id = u32::try_from(index).map_err(|_| Errno::LengthOutOfRange)?;
-        entries.push((bundle_id, driver.bind_keys()));
+        items.push(CatalogueItem {
+            // The scan only ever adds to the store, so a later `Load` resolves the
+            // same id to the same bundle.
+            bundle_id: u32::try_from(index).map_err(|_| Errno::LengthOutOfRange)?,
+            first: service
+                .folder_of(driver.path())
+                .is_some_and(is_first_folder),
+            bind_keys: driver.bind_keys(),
+        });
     }
-    driver_store::encode_catalogue_reply(buf, &entries)
+    driver_store::encode_catalogue_reply(buf, &items, store.is_whole())
 }
 
 /// Read one whitelisted `/System/Settings/` configuration file off the
@@ -424,6 +441,7 @@ fn load_reply<F>(
 where
     F: FilesystemRead + FilesystemSecurity + ?Sized,
 {
+    let _first = APP_STORE.read_first();
     match load_matched_driver(service, ctx, store, firmware, matched, audit) {
         Ok(handle) => driver_store::encode_load_reply(buf, handle),
         Err(err) => driver_store::encode_error_reply(buf, err),
@@ -635,22 +653,76 @@ where
     firmware::encode_read_reply(reply, size)
 }
 
-/// Run [`scan_store`] over the mounted `/System` store reachable through
-/// `service`, returning the accepted-bundle view both the catalogue and the
-/// load resolve against (one scan definition).
+/// The one scan of the mounted `/System` store: what both the catalogue and the
+/// load resolve against.
 ///
-/// Called **once**, at [`serve_system_store`] start: the `/System` store is
-/// read-only at runtime, so its accepted-bundle view is
-/// immutable for the life of the system and is cached rather than rebuilt
-/// per request — every bundle is read and bind-decoded exactly once, not
-/// once per catalogue and once per load.
-fn scan_store_view<F>(service: &SystemFileService<'_, F>, audit: &dyn Sink) -> DriverStore
-where
-    F: FilesystemRead + FilesystemSecurity + ?Sized,
-{
-    let paths = service.list_store(audit);
-    let refs: Vec<&str> = paths.iter().map(alloc::string::String::as_str).collect();
-    scan_store(service, &refs, audit)
+/// Made **once**, by [`serve_system_store`]: the store is read-only at runtime, so
+/// every bundle is read and bind-decoded exactly once, not once per catalogue and
+/// once per load. It goes a bundle at a time, the folders the boot goes on from
+/// first, so what is asked of the store meanwhile is answered in between and no
+/// device waits for a driver it has nothing to do with to be read.
+struct StoreScan<'p> {
+    walk: StoreWalk,
+    /// What is left of the folder being read.
+    folder: alloc::vec::IntoIter<String>,
+    /// The buffer each bundle's manifest is read into.
+    image: Vec<u8>,
+    /// Its place at the disk, before the programs waiting to be read, while it has one
+    /// and there is more of the store to read.
+    place: Option<FirstRead<'p>>,
+}
+
+impl<'p> StoreScan<'p> {
+    fn begin<F>(service: &SystemFileService<'_, F>, place: Option<FirstRead<'p>>) -> Self
+    where
+        F: FilesystemRead + FilesystemSecurity + ?Sized,
+    {
+        Self {
+            walk: service.walk_store(),
+            folder: Vec::new().into_iter(),
+            image: Vec::new(),
+            place,
+        }
+    }
+
+    /// Let the first of the `programs` waiting be read, the device manager that asks for
+    /// what has been found so far, and the rest of the store then, before any other:
+    /// `task`, the caller, parks meanwhile.
+    fn give_way(&mut self, programs: &'p AppStore, task: Option<u64>) {
+        // Its old place goes first, or the program behind it could never be read.
+        let unread = self.place.take().is_some();
+        self.place = task.filter(|_| unread).map(|task| programs.read_next(task));
+    }
+
+    /// Whether a bundle of the folders read first may still be unread.
+    fn first_left(&self) -> bool {
+        self.walk.first_left() || self.folder.len() > 0
+    }
+
+    /// Scan one more bundle into `store`, or look into one more folder, answering
+    /// whether there was any left. Once there is not, `store` is whole.
+    fn step<F>(
+        &mut self,
+        service: &SystemFileService<'_, F>,
+        store: &mut DriverStore,
+        audit: &dyn Sink,
+    ) -> bool
+    where
+        F: FilesystemRead + FilesystemSecurity + ?Sized,
+    {
+        if let Some(path) = self.folder.next() {
+            store.scan(service, &path, &mut self.image, audit);
+            return true;
+        }
+        if let Some(folder) = service.next_folder(&mut self.walk) {
+            self.folder = folder.into_iter();
+            return true;
+        }
+        self.walk.audit(audit);
+        store.close();
+        self.place = None;
+        false
+    }
 }
 
 /// Drain at most one received call from `endpoint`, serve it against
@@ -724,8 +796,10 @@ where
 /// [`StoreRequest::Load`] runs the signed gate and spawn on this
 /// kthread's frame (the device manager owns
 /// matching policy only). The read-only `/System` store is scanned **once**
-/// here and cached for the life of the serve loop, so no request triggers a
-/// re-scan.
+/// here, between the requests it serves, and cached for the life of the serve loop, so
+/// no request triggers a re-scan. The folders the boot goes on from are read before the
+/// first of them, and before any program: `first` is that place at the disk. The rest
+/// are read behind one program, and before the others.
 ///
 /// # Errors
 ///
@@ -742,6 +816,7 @@ pub fn serve_system_store(
     binder: &TaskCapabilities,
     coop: &CooperativeYield<'_>,
     audit: &dyn Sink,
+    first: FirstRead<'_>,
 ) -> Result<Infallible, &'static str> {
     let service = SystemFileService::open(volume, SYSTEM_VOLUME_STORE_PATH)
         .map_err(|_| "driver-store: /System mount unreadable for the file service")?;
@@ -770,20 +845,19 @@ pub fn serve_system_store(
     // without this nudge a manager that fetched the catalogue before the
     // bind would have fail-softed to empty and never retried. The node set is unchanged; the re-evaluation is idempotent.
     crate::hwtree_store::HW_TREE.bump();
-    // Scan the read-only `/System` store exactly once: it cannot change at
-    // runtime, so its accepted-bundle view is immutable
-    // and is cached for the life of the serve loop. Every catalogue and every
-    // load resolves its `bundle_id` against this one scan; a load reads only
-    // the single matched bundle's bytes to spawn it, never the whole store
-    // again (the per-request full re-scan this replaces
-    // turned each driver load into an O(bundles) re-read).
-    let store = scan_store_view(&service, audit);
+    let mut store = DriverStore::default();
+    let mut scan = StoreScan::begin(&service, Some(first));
+    // Nobody is answered before the folders the boot goes on from have been read:
+    // a catalogue without their drivers is no use to it.
+    while scan.first_left() && scan.step(&service, &mut store, audit) {}
+    let task = crate::unlock_service::store_service_task();
+    scan.give_way(&APP_STORE, task);
     // Filed once for the server's life, under each endpoint's key, so a
     // request posted between an empty drain and the park still finds it and
     // no park asks the heap again. Refused, or with no published id, it parks
     // bare: the dispatch loop's wait-for-interrupt re-step still re-runs the
     // body.
-    if let Some(task) = crate::unlock_service::store_service_task() {
+    if let Some(task) = task {
         for id in [endpoint.id().0, firmware_endpoint.id().0] {
             let key = tairix_kernel_core::endpoint_key(id);
             let _ = tairix_kernel_core::SERVE_WAITQ.register_keyed(
@@ -803,10 +877,15 @@ pub fn serve_system_store(
             &firmware_endpoint,
             audit,
         );
-        if stored || read {
-            // One request is one unit of work, and the gap before the next is
-            // this loop's safe boundary: a caller keeping the queue full must
-            // not keep the dispatcher from the turns it is owed.
+        let scanned = !store.is_whole();
+        if scanned && !scan.step(&service, &mut store, audit) {
+            // Whoever was answered with a part of the store asks again.
+            crate::hwtree_store::HW_TREE.bump();
+        }
+        if stored || read || scanned {
+            // One request, one bundle, is one unit of work, and the gap before the
+            // next is this loop's safe boundary: a caller keeping the queue full
+            // must not keep the dispatcher from the turns it is owed.
             let _ = tairix_kernel_core::yield_if_owed();
             continue;
         }
@@ -831,6 +910,7 @@ mod tests {
         ABI_VERSION_CURRENT, DRIVER_MANIFEST_MAGIC, DRIVER_MANIFEST_MAX_BIND_KEYS,
     };
     use tairix_crypto::Ed25519SecretKey;
+    use tairix_kernel_core::test_boot::HostBoot;
 
     use crate::system_files::SystemFileService;
     use crate::test_support::MockRootFs;
@@ -1044,11 +1124,13 @@ mod tests {
         }
     }
 
-    /// Scan `service` into the cached [`DriverStore`] the serve path builds
-    /// once at startup, so a test resolves `bundle_id`s exactly as production
-    /// (one scan, not one per request).
+    /// The whole of `service`'s store, by the scan the serve path makes once, so a
+    /// test resolves `bundle_id`s exactly as production.
     fn store_of(service: &SystemFileService<'_, MockRootFs>) -> DriverStore {
-        scan_store_view(service, &NullSink)
+        let mut store = DriverStore::default();
+        let mut scan = StoreScan::begin(service, None);
+        while scan.step(service, &mut store, &NullSink) {}
+        store
     }
 
     fn ctx<'a>(
@@ -1068,17 +1150,113 @@ mod tests {
         service: &SystemFileService<'_, MockRootFs>,
         ctx: &StoreServeContext<'_>,
     ) -> Vec<u8> {
-        let store = store_of(service);
+        catalogue_of(service, ctx, &store_of(service))
+    }
+
+    /// The reply to a catalogue asked for while `store` is what has been scanned.
+    fn catalogue_of(
+        service: &SystemFileService<'_, MockRootFs>,
+        ctx: &StoreServeContext<'_>,
+        store: &DriverStore,
+    ) -> Vec<u8> {
         let mut req = [0u8; 8];
         let n = StoreRequest::Catalogue.encode(&mut req).expect("encode");
         build_reply(
             service,
             ctx,
-            &store,
+            store,
             &FirmwareLoads::default(),
             &req[..n],
             &NullSink,
         )
+    }
+
+    /// The buses' drivers and the input devices' are known before any other bundle is
+    /// read, and a catalogue asked for then says that it is not the whole and ranks what
+    /// they name exactly over all that is to come; each keeps its id as the rest are
+    /// added.
+    #[test]
+    fn a_catalogue_asked_for_early_holds_what_the_boot_goes_on_from() {
+        let sk = signing_key();
+        let mut fs = MockRootFs::new();
+        let exact = tairix_abi::driver::EXACT_BIND_PRIORITY;
+        let bundles = [
+            ("audio/pwm", exact, 1),
+            ("bus_usb/xhci", exact, 2),
+            ("display/panel", exact + 5, 3),
+            ("input/hid", 5, 4),
+            ("storage/disk", exact, 5),
+        ];
+        for (path, priority, device) in bundles {
+            let keys = [DriverBindKey::new(priority, HwMatchKey::virtio(device))];
+            let bundle = build_signed_bundle(&sk, &[], &keys, b"program");
+            fs.add_file(&alloc::format!("/System/Drivers/{path}/Run"), &bundle);
+        }
+        let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
+        let nodes = SliceNodes(&[]);
+        let ctx = ctx(&[], &NoSpawn, &nodes);
+        let listed = |store: &DriverStore| {
+            let reply = catalogue_of(&service, &ctx, store);
+            let entries = decode_catalogue_reply(&reply).expect("a catalogue");
+            let whole = entries.is_whole();
+            let mut keys = [DriverBindKey::new(0, HwMatchKey::virtio(0)); 16];
+            let listed: Vec<_> = entries
+                .map(|entry| {
+                    let entry = entry.expect("an entry");
+                    entry.decode_keys(&mut keys).expect("its keys");
+                    (entry.bundle_id, keys[0].priority, keys[0].key)
+                })
+                .collect();
+            (whole, listed)
+        };
+
+        let mut store = DriverStore::default();
+        let mut scan = StoreScan::begin(&service, None);
+        while scan.first_left() {
+            assert!(scan.step(&service, &mut store, &NullSink));
+        }
+        let rank = driver_store::FIRST_FOLDER_RANK;
+        let early = [
+            (0, rank | exact, HwMatchKey::virtio(2)),
+            (1, 5, HwMatchKey::virtio(4)),
+        ];
+        assert_eq!(listed(&store), (false, early.to_vec()));
+
+        while scan.step(&service, &mut store, &NullSink) {}
+        let (whole, all) = listed(&store);
+        assert!(whole);
+        assert_eq!(all[..2], early);
+        let rest: Vec<_> = all[2..].iter().map(|&(_, at, key)| (at, key)).collect();
+        let later = [(exact, 1), (exact + 5, 3), (exact, 5)];
+        assert_eq!(
+            rest,
+            later.map(|(at, device)| (at, HwMatchKey::virtio(device)))
+        );
+    }
+
+    /// The scan gives its place up to the one program waiting, takes the next, and keeps
+    /// nobody waiting once the whole store has been read.
+    #[test]
+    fn the_rest_of_the_store_is_read_behind_one_program() {
+        static PROGRAMS: AppStore = AppStore::pending([0; 32]);
+        let boot = HostBoot::claim();
+        let mut fs = MockRootFs::new();
+        fs.add_file("/System/Drivers/audio/hda/Run", b"not a bundle");
+        let program = PROGRAMS.read_first();
+        let scanning = boot.spawn(move || {
+            let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
+            let mut scan = StoreScan::begin(&service, Some(PROGRAMS.read_first()));
+            let mut store = DriverStore::default();
+            scan.give_way(&PROGRAMS, Some(boot.task()));
+            let before = scan.place.is_some();
+            while scan.step(&service, &mut store, &NullSink) {}
+            let after = scan.place.is_some();
+            scan.give_way(&PROGRAMS, Some(boot.task()));
+            (before, after, scan.place.is_some())
+        });
+        boot.until_blocked(scanning.id());
+        drop(program);
+        assert_eq!(scanning.join(), (true, false, false));
     }
 
     #[test]
@@ -1532,7 +1710,8 @@ mod tests {
         let spawn = NoSpawn;
         let nodes = SliceNodes(&[]);
         let serve_ctx = ctx(&[], &spawn, &nodes);
-        let err = serve_system_store(&mut volume, &serve_ctx, &binder, &coop, &NullSink)
+        let first = APP_STORE.read_first();
+        let err = serve_system_store(&mut volume, &serve_ctx, &binder, &coop, &NullSink, first)
             .expect_err("an unprivileged binder cannot bind the store endpoint");
         assert_eq!(
             err,

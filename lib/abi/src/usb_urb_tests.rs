@@ -323,15 +323,11 @@ fn a_grant_round_trips_and_a_refusal_surfaces_its_errno() {
 }
 
 #[test]
-fn notify_ports_are_distinct_per_pid_and_endpoint_and_never_reserved() {
-    let a = iso_notify_endpoint_for(5, 0x81);
-    assert_ne!(a, iso_notify_endpoint_for(6, 0x81));
-    assert_ne!(a, iso_notify_endpoint_for(5, 0x01));
-    assert!(!crate::ipc::is_reserved_endpoint(a));
-    assert!(!crate::ipc::is_reserved_endpoint(iso_notify_endpoint_for(
-        crate::PID_MAX,
-        0x8F
-    )));
+fn an_endpoint_s_notify_port_is_told_from_the_other_direction_s() {
+    assert_ne!(
+        iso_notify_endpoint_for(5, 0x81),
+        iso_notify_endpoint_for(5, 0x01)
+    );
 }
 
 #[test]

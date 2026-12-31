@@ -1,9 +1,9 @@
 //! Unit tests for the Switchboard tray-summary IPC protocol.
 
 use super::{
-    command_endpoint_for, decode_publish_reply, encode_publish_reply, CommandSection, FrameReport,
-    OwnerBundleDir, Permille, SeatReport, SwitchboardCommand, SwitchboardRequest, TrayPressure,
-    TrayPressureCount, TrayPressureKind, TraySummary, TrayTask, TrayTaskName, OWNER_BUNDLE_MAX,
+    decode_publish_reply, encode_publish_reply, CommandSection, FrameReport, OwnerBundleDir,
+    Permille, SeatReport, SwitchboardCommand, SwitchboardRequest, TrayPressure, TrayPressureCount,
+    TrayPressureKind, TraySummary, TrayTask, TrayTaskName, OWNER_BUNDLE_MAX,
     SEAT_REPORT_OWNERS_MAX, SWITCHBOARD_PUBLISH_REPLY_LEN, TRAY_PRESSURE_KIND_COUNT,
     TRAY_TASK_NAME_MAX,
 };
@@ -462,20 +462,6 @@ fn publish_reply_fails_closed_on_a_refusal_short_buffer_and_the_kernel_sentinel(
         decode_publish_reply(&encode_publish_reply(ProcId::KERNEL)),
         Err(Errno::OutOfRange)
     );
-}
-
-#[test]
-fn command_endpoint_is_derived_from_the_task_id_and_is_never_reserved() {
-    assert_ne!(command_endpoint_for(1), command_endpoint_for(2));
-    for pid in [1u64, 2, 97, u64::from(u32::MAX), crate::PID_MAX] {
-        let endpoint = command_endpoint_for(pid);
-        assert!(!crate::ipc::is_reserved_endpoint(endpoint));
-        assert!(!crate::ipc::is_seat_scoped_endpoint(endpoint));
-        // The tag is a pure prefix, right up to the widest pid the kernel can
-        // draw: the task id is recoverable, so two instances can never
-        // collide on one mailbox.
-        assert_eq!(endpoint & crate::PID_MAX, pid);
-    }
 }
 
 #[test]

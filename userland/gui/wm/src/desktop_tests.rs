@@ -77,17 +77,9 @@ fn scene(layer: &Surface) -> Compositor {
     c
 }
 
-/// Draw `layer` whole into the surface a dissolve hands over.
-fn drawing(layer: &Surface) -> impl FnOnce(&mut Surface, &[Rect]) + '_ {
-    |surface, rects| {
-        assert_eq!(rects, [Rect::new(0, 0, WIDTH, HEIGHT)], "drawn whole");
-        surface.overwrite(0, 0, layer);
-    }
-}
-
 fn dissolving(from: &Surface, to: &Surface) -> Compositor {
     let mut c = scene(from);
-    assert!(c.dissolve_desktop(drawing(to)));
+    assert!(c.dissolve_desktop(to.clone()));
     c
 }
 
@@ -174,7 +166,7 @@ fn a_dissolve_begun_over_another_leaves_the_layer_that_was_arriving() {
     let mut c = dissolving(&first, &second);
     assert!(c.arrive_desktop(100));
     c.composite();
-    assert!(c.dissolve_desktop(drawing(&third)));
+    assert!(c.dissolve_desktop(third.clone()));
     c.composite();
     assert_eq!(c.frame(), scene(&second).frame());
     assert!(c.arrive_desktop(100));
@@ -195,22 +187,27 @@ fn a_layer_installed_part_way_through_a_dissolve_ends_it() {
     assert!(!c.arrive_desktop(150), "nothing is being left");
 }
 
-/// With no layer to leave, or no room for a second, no dissolve begins and nothing is
-/// drawn: the caller paints the layer it has.
+/// With no layer of the screen's size to leave, or none arriving, there is nothing to
+/// mix row by row: what arrives is simply there.
 #[test]
-fn a_dissolve_that_cannot_begin_changes_nothing() {
-    let refused = |c: &mut Compositor| {
+fn a_layer_that_cannot_dissolve_in_is_put_up_at_once() {
+    let short = opaque(WIDTH, HEIGHT - 1, GREEN);
+    for (from, to) in [
+        (None, picture(90)),
+        (Some(short.clone()), picture(90)),
+        (Some(picture(0)), short),
+    ] {
+        let mut c = new_compositor(mode(WIDTH, HEIGHT), BLUE).expect("compositor");
+        if let Some(from) = from {
+            c.set_desktop(from);
+        }
+        windows(&mut c);
         c.composite();
-        assert!(!c.dissolve_desktop(|_, _| panic!("nothing to draw in")));
-        assert!(!c.has_damage() && !c.arrive_desktop(200));
-    };
-    let mut c = new_compositor(mode(WIDTH, HEIGHT), BLUE).expect("compositor");
-    refused(&mut c);
-    c.set_desktop(opaque(WIDTH, HEIGHT - 1, GREEN));
-    refused(&mut c);
-    c.set_desktop(picture(0));
-    tairix_fuzzseed::meter::refusing_above(64 * 1024, || refused(&mut c));
-    assert_eq!(c.desktop_bounds(), Some(c.screen_rect()));
+        assert!(!c.dissolve_desktop(to.clone()));
+        c.composite();
+        assert_eq!(c.frame(), scene(&to).frame());
+        assert!(!c.arrive_desktop(200), "nothing is being left");
+    }
 }
 
 /// The two layers of a dissolve are the screen's size, so one that changes size ends

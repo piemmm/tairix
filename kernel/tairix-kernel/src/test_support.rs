@@ -13,10 +13,9 @@
 //! serving a directory tree plus file contents — exactly the
 //! [`FilesystemRead`] + [`FilesystemSecurity`] surface the kernel's
 //! root-backed VFS delegation walks ([`tairix_kernel_core::DriverImageReader`],
-//! [`tairix_kernel_core::enumerate_driver_store`]). Both the
-//! [`crate::system_files`] service tests and the
-//! [`crate::driver_autoload`] composition tests delegate through it, so it is
-//! defined once here rather than copy-pasted into each module.
+//! [`tairix_kernel_core::StoreWalk`]). Both the
+//! [`crate::system_files`] and the [`crate::driver_store_server`] tests delegate
+//! through it, so it is defined once here rather than copy-pasted into each module.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};

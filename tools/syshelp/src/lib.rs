@@ -64,10 +64,13 @@ pub mod bundles;
 #[cfg(any(feature = "sound", test))]
 pub mod sound;
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 
+use tairix_abi::driver_store::{is_first_folder, SYSTEM_VOLUME_STORE_PATH};
+use tairix_abi::ProgramKind;
 use tairix_partition::mbr::{self, MbrError};
 use tairix_partition::{Partition, PartitionType};
 
@@ -287,6 +290,74 @@ fn for_each_file<E>(
     Ok(())
 }
 
+/// The volume's directories a boot reads before any other, in that order: the drivers,
+/// then the services.
+fn boot_dirs() -> [&'static str; 2] {
+    [
+        SYSTEM_VOLUME_STORE_PATH.trim_start_matches('/'),
+        ProgramKind::Service.store_dir(),
+    ]
+}
+
+/// Whether the file at `components` is a driver the boot goes on from, ahead of the rest
+/// of the store.
+fn is_first_driver(components: &[&[u8]]) -> bool {
+    let [dir, folder, ..] = components else {
+        return false;
+    };
+    let [drivers, _] = boot_dirs();
+    *dir == drivers.as_bytes() && core::str::from_utf8(folder).is_ok_and(is_first_folder)
+}
+
+/// How much is planted before it is settled: gathering more costs the author memory, and
+/// saves no reader anything.
+const SETTLE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Plant every file into `volume`, each of [`boot_dirs`] settled before the next and
+/// before the rest, so that what a boot reads together lies together.
+///
+/// The folders one below the volume's own are made before any file of theirs, and so lie
+/// together too: a store is walked by listing them all.
+fn plant_all<V: SystemVolume>(
+    bundles: &[PlantedFiles<'_>],
+    volume: &mut V,
+) -> Result<(), V::Error> {
+    let first = boot_dirs();
+    let turn_of = |components: &[&[u8]]| {
+        let dir = components.first().copied().unwrap_or_default();
+        let found = first.iter().position(|name| name.as_bytes() == dir);
+        found.unwrap_or(first.len())
+    };
+    for turn in 0..=first.len() {
+        let mut folders = BTreeSet::new();
+        for_each_file(bundles, |components, _| match components {
+            [dir, folder, _, ..] if turn_of(components) == turn => {
+                if folders.insert([*dir, *folder].join(&b'/')) {
+                    volume.folder(&[dir, folder])?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        })?;
+        let mut unsettled = 0;
+        for first_drivers in [true, false] {
+            for_each_file(bundles, |components, bytes| {
+                if turn_of(components) != turn || is_first_driver(components) != first_drivers {
+                    return Ok(());
+                }
+                if unsettled >= SETTLE_BYTES {
+                    volume.settle()?;
+                    unsettled = 0;
+                }
+                unsettled += bytes.len();
+                volume.plant(components, bytes)
+            })?;
+        }
+        volume.settle()?;
+    }
+    Ok(())
+}
+
 /// Every byte [`for_each_file`] visits.
 fn planted_bytes(bundles: &[PlantedFiles<'_>]) -> u64 {
     let mut total = 0u64;
@@ -312,6 +383,13 @@ pub trait SystemVolume: Sized {
     /// longer volume can answer.
     fn is_no_space(error: &Self::Error) -> bool;
 
+    /// Make the folder at the volume-relative path `components`, and those above it.
+    ///
+    /// # Errors
+    ///
+    /// The author's refusal, which ends this attempt.
+    fn folder(&mut self, components: &[&[u8]]) -> Result<(), Self::Error>;
+
     /// Lay `bytes` at the volume-relative path `components`.
     ///
     /// # Errors
@@ -319,7 +397,15 @@ pub trait SystemVolume: Sized {
     /// The author's refusal, which ends this attempt.
     fn plant(&mut self, components: &[&[u8]], bytes: &[u8]) -> Result<(), Self::Error>;
 
-    /// Complete the volume.
+    /// Write out what was planted since the last time, so that whatever is planted next
+    /// lies behind it.
+    ///
+    /// # Errors
+    ///
+    /// The author's refusal, which ends this attempt.
+    fn settle(&mut self) -> Result<(), Self::Error>;
+
+    /// Complete the volume, everything planted being settled.
     ///
     /// # Errors
     ///
@@ -339,11 +425,11 @@ pub const SYSTEM_VOLUME_GRAIN_BYTES: u64 = 32 * 1024 * 1024;
 /// into what `format` makes of the sector count it is given.
 ///
 /// One walk both counts and plants the files, so the length is chosen for
-/// exactly the set planted. The first length is their bytes rounded up to a
-/// whole [`SYSTEM_VOLUME_GRAIN_BYTES`]. The filesystem's own metadata is
-/// measured rather than estimated: a lack of room adds a grain and the
-/// volume is authored again, so it is never more than one grain longer than
-/// it has to be.
+/// exactly the set planted; what a boot reads first is planted before the rest.
+/// The first length is their bytes rounded up to a whole
+/// [`SYSTEM_VOLUME_GRAIN_BYTES`]. The filesystem's own metadata is measured
+/// rather than estimated: a lack of room adds a grain and the volume is
+/// authored again, so it is never more than one grain longer than it has to be.
 ///
 /// # Errors
 ///
@@ -362,7 +448,7 @@ pub fn build_system_volume<V: SystemVolume>(
     let mut len = first;
     loop {
         let authored = format(len / SECTOR_BYTES as u64).and_then(|mut volume| {
-            for_each_file(bundles, |components, bytes| volume.plant(components, bytes))?;
+            plant_all(bundles, &mut volume)?;
             volume.finish()
         });
         match authored {
@@ -853,19 +939,33 @@ mod tests {
         Fault,
     }
 
-    /// Each planted file's path components and length, in order.
-    type Planted = Vec<(Vec<Vec<u8>>, u64)>;
+    type Path = Vec<Vec<u8>>;
 
-    /// A volume holding `room` planted bytes, recording each file planted.
+    /// What a [`Volume`] recorded.
+    #[derive(Debug, Default, Eq, PartialEq)]
+    struct Authored {
+        /// Each file planted and its length, in order.
+        planted: Vec<(Path, u64)>,
+        /// Each folder made, and how many files had been planted by then.
+        folders: Vec<(Path, usize)>,
+        /// How many files had been planted each time the volume settled.
+        settled: Vec<usize>,
+    }
+
+    fn owned(components: &[&[u8]]) -> Path {
+        components.iter().map(|c| c.to_vec()).collect()
+    }
+
+    /// A volume holding `room` planted bytes.
     #[derive(Debug)]
     struct Volume {
         room: u64,
-        planted: Planted,
+        authored: Authored,
     }
 
     impl super::SystemVolume for Volume {
         type Error = Refusal;
-        type Image = Planted;
+        type Image = Authored;
 
         fn is_no_space(error: &Refusal) -> bool {
             *error == Refusal::NoRoom
@@ -874,13 +974,23 @@ mod tests {
         fn plant(&mut self, components: &[&[u8]], bytes: &[u8]) -> Result<(), Refusal> {
             let len = u64::try_from(bytes.len()).expect("a file length fits u64");
             self.room = self.room.checked_sub(len).ok_or(Refusal::NoRoom)?;
-            let path = components.iter().map(|c| c.to_vec()).collect();
-            self.planted.push((path, len));
+            self.authored.planted.push((owned(components), len));
+            Ok(())
+        }
+
+        fn folder(&mut self, components: &[&[u8]]) -> Result<(), Refusal> {
+            let planted = self.authored.planted.len();
+            self.authored.folders.push((owned(components), planted));
+            Ok(())
+        }
+
+        fn settle(&mut self) -> Result<(), Refusal> {
+            self.authored.settled.push(self.authored.planted.len());
             Ok(())
         }
 
         fn finish(self) -> Result<Self::Image, Refusal> {
-            Ok(self.planted)
+            Ok(self.authored)
         }
     }
 
@@ -889,14 +999,14 @@ mod tests {
     fn build(
         bundles: &[super::PlantedFiles<'_>],
         overhead: u64,
-    ) -> (Vec<u64>, Result<Planted, Refusal>) {
+    ) -> (Vec<u64>, Result<Authored, Refusal>) {
         let mut tried = Vec::new();
         let outcome = super::build_system_volume(bundles, |sectors| {
             let len = sectors * super::SECTOR_BYTES as u64;
             tried.push(len);
             Ok(Volume {
                 room: len.saturating_sub(overhead),
-                planted: Vec::new(),
+                authored: Authored::default(),
             })
         });
         (tried, outcome)
@@ -976,7 +1086,7 @@ mod tests {
         let components: &[&[u8]] = &[b"Drivers", b"input", b"kbd", b"Run"];
         let bundle = [(components, b"a signed driver".as_slice())];
         let (tried, outcome) = build(&[&bundle], 0);
-        let planted = outcome.expect("the volume is authored");
+        let planted = outcome.expect("the volume is authored").planted;
         assert_eq!(
             planted.len(),
             HELP_FILES.len() + super::RESOURCE_FILES.len() + super::ASSET_FILES.len() + 1
@@ -988,6 +1098,84 @@ mod tests {
             .iter()
             .map(Vec::as_slice)
             .eq(components.iter().copied())));
+    }
+
+    /// The drivers are planted first and the services next, each settled before what
+    /// comes after them, whatever order they are handed over in; and of the drivers,
+    /// first those of the folders the boot goes on from.
+    #[test]
+    fn what_a_boot_reads_first_is_planted_first() {
+        let command: &[&[u8]] = &[b"Commands", b"ls.app", b"Run"];
+        let service: &[&[u8]] = &[b"Services", b"init.app", b"Run"];
+        let audio: &[&[u8]] = &[b"Drivers", b"audio", b"hda", b"Run"];
+        let keyboard: &[&[u8]] = &[b"Drivers", b"input", b"kbd", b"Run"];
+        let root: &[&[u8]] = &[b"Drivers", b"bus_pcie", b"root", b"Run"];
+        let bytes = b"signed".as_slice();
+        let apps = [(command, bytes), (service, bytes)];
+        let drivers = [(audio, bytes), (keyboard, bytes), (root, bytes)];
+        let (_, outcome) = build(&[&apps, &drivers], 0);
+        let Authored {
+            planted, settled, ..
+        } = outcome.expect("the volume is authored");
+        let paths: Vec<&Path> = planted.iter().map(|(path, _)| path).collect();
+        assert_eq!(paths[..3], [&owned(keyboard), &owned(root), &owned(audio)]);
+        let services = paths.iter().filter(|path| path[0] == b"Services").count();
+        assert!(paths[3..3 + services]
+            .iter()
+            .all(|path| path[0] == b"Services"));
+        assert_eq!(settled[..2], [3, 3 + services]);
+        assert_eq!(settled.last(), Some(&planted.len()));
+    }
+
+    /// Every folder one below the volume's own is made once, before the first file of
+    /// what is settled with it, whichever of those files is planted first.
+    #[test]
+    fn the_folders_a_walk_lists_are_made_together() {
+        let audio: &[&[u8]] = &[b"Drivers", b"audio", b"hda", b"Run"];
+        let sound: &[&[u8]] = &[b"Drivers", b"audio", b"usb", b"Run"];
+        let keyboard: &[&[u8]] = &[b"Drivers", b"input", b"kbd", b"Run"];
+        let loose: &[&[u8]] = &[b"Drivers", b"notes"];
+        let bytes = b"signed".as_slice();
+        let drivers = [
+            (audio, bytes),
+            (sound, bytes),
+            (keyboard, bytes),
+            (loose, bytes),
+        ];
+        let (_, outcome) = build(&[&drivers], 0);
+        let Authored {
+            folders, planted, ..
+        } = outcome.expect("the volume is authored");
+        assert_eq!(
+            folders[..2],
+            [(owned(&audio[..2]), 0), (owned(&keyboard[..2]), 0)]
+        );
+        for (path, before) in &folders {
+            let first = planted.iter().position(|(file, _)| file.starts_with(path));
+            assert!(first.is_some_and(|first| first >= *before), "{path:?}");
+        }
+        let mut made: Vec<&Path> = folders.iter().map(|(path, _)| path).collect();
+        made.sort_unstable();
+        made.dedup();
+        assert_eq!(made.len(), folders.len());
+    }
+
+    /// No more than a transaction's worth is ever held unsettled, and what is settled in
+    /// parts keeps its order.
+    #[test]
+    fn a_long_run_of_files_is_settled_in_parts() {
+        let half = std::vec![0u8; super::SETTLE_BYTES / 2];
+        let names: [&[&[u8]]; 5] = [
+            &[b"Drivers", b"audio", b"a", b"Run"],
+            &[b"Drivers", b"audio", b"b", b"Run"],
+            &[b"Drivers", b"audio", b"c", b"Run"],
+            &[b"Drivers", b"audio", b"d", b"Run"],
+            &[b"Drivers", b"audio", b"e", b"Run"],
+        ];
+        let drivers = names.map(|path| (path, half.as_slice()));
+        let (_, outcome) = build(&[&drivers], 0);
+        let Authored { settled, .. } = outcome.expect("the volume is authored");
+        assert_eq!(settled[..3], [2, 4, 5]);
     }
 
     /// A partition of `sectors` sectors of `fill`, so its placement reads

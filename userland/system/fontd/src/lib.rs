@@ -60,14 +60,15 @@
 //!   seam and [`discovery::discover`], which turn a store into a
 //!   [`FontService`].
 //! * [`service`] — the [`FontService`] rasteriser, its byte-budgeted
-//!   [`GlyphCache`], and the [`FontService::handle`] request pipeline.
+//!   [`GlyphCache`], the [`FontService::handle`] request pipeline, and the
+//!   text drawn before it is asked for ([`interface_text`]).
 //!
 //! # Layering
 //!
 //! The crate is `no_std` and depends only on the audited `lib/*` crates
-//! `tairix-abi`, `tairix-fontface`, `tairix-log`, `tairix-reclaim`, and
-//! `tairix-font`'s shared cached-glyph declaration, so a userland service
-//! never links a kernel or driver crate.
+//! `tairix-abi`, `tairix-fontface`, `tairix-log`, `tairix-reclaim`,
+//! `tairix-theme`, and `tairix-font`'s shared cached-glyph declaration, so a
+//! userland service never links a kernel or driver crate.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -85,4 +86,4 @@ pub mod events;
 pub mod host;
 pub mod service;
 
-pub use service::{glyph_cache, FontService, GlyphCache, GlyphKey};
+pub use service::{glyph_cache, interface_text, FontService, GlyphCache, GlyphKey};

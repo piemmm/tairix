@@ -69,7 +69,7 @@ use tairix_abi::driver::virtio::{VirtioHost, VIRTIO_GPU_DEVICE_ID};
 use tairix_abi::seat::ReleaseSurface;
 use tairix_abi::{
     CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey,
-    NANOS_PER_SEC_U64,
+    EXACT_BIND_PRIORITY, NANOS_PER_SEC_U64,
 };
 use tairix_display::{
     copy_rows, frames_budget, BufferIds, BufferMemory, DeviceBuffer, SharedBuffer,
@@ -87,10 +87,6 @@ use wire::{Format, Request};
 /// Per-driver `DriverHandle` marker returned by [`register`].
 const REGISTER_HANDLE_MARKER: u64 = 0x5647_5055_0000_0001; // "VGPU"
 
-/// The bind priority [`BIND_KEYS`] carries: a virtio device id is an exact
-/// match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the transport's windows, the buffers and console its device reads, the
 /// device interrupt, granting the buffers, the seat's display endpoint, the
@@ -107,7 +103,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 
 /// This driver's hardware bind table: a virtio GPU on either transport.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     HwMatchKey::virtio(VIRTIO_GPU_DEVICE_ID),
 )];
 

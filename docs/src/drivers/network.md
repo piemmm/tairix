@@ -363,7 +363,8 @@ region itself; that remains the stack's responsibility.
 Every driver *process* shares one control plane: `lib/netchan` carries the
 `netchan-v1` server (`NetChannelServer`) and the process loop that binds its
 node's reserved device-channel endpoint, emits the `netchan` hardware-tree node the
-device manager binds to the stack, and parks on `{call endpoint, device IRQ}`.
+device manager binds to the stack, and parks on `{call endpoint, device IRQ}`,
+waking besides to look at the link of a device whose interrupt does not tell of it.
 The device manager autobinds a discovered `netchan` node to `netstack`
 (`plans/NETWORK.md` N4d), naming the node so a restarted driver's channel —
 published anew as a newer node under the same device — is handed over in its
@@ -416,10 +417,18 @@ Bring-up refuses any core that does not report the GENET v5 revision, masks
 line and never services it, and leaving those sources live would leave part
 of the device's interrupt state to whatever the firmware left behind — and
 afterwards unmasks exactly `{RXDMA done, TXDMA done, link up, link down}` on
-`INTRL2_0`. A link event re-resolves and re-programs the negotiated link on
-the next service doorbell, and that doorbell's report states the resolved
-link, so a cable change reaches the stack (and a bond's failover) without a
-driver restart.
+`INTRL2_0`.
+
+The PHY has as a rule negotiated a link before there is a driver, having done so
+since it was powered. Bring-up keeps one that was made offering all the MAC can
+carry, and otherwise begins a negotiation and does not wait for it: that takes
+seconds, the machine has other devices to go on to, and there may be no cable. The
+MAC takes its link from what the driver programs into it, so its own link interrupt
+may never come for what the external PHY sees; the driver has its serve loop look at
+the PHY instead (`Net::link_look_ns`), ten times a second while it negotiates and
+once a second otherwise. A link found moved is re-programmed on the service doorbell
+that follows, whose report states it, so a cable change reaches the stack (and a
+bond's failover) without a driver restart.
 
 #### The receive destination-address filter
 

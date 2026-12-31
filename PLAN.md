@@ -1111,6 +1111,11 @@ plan's own text is corrected when it is next touched, or sooner.
 Why each `AGENTS.md` rule was added or changed, newest first; the rule itself
 lives in the charter.
 
+- **2026-12-30 — §1, §3: aarch64 builds for a first-party target.** rustc's
+  `aarch64-unknown-none` forbids an access not aligned to its width, for code
+  that runs with translation off; none of the kernel's Rust and no program does,
+  and it had every pixel stored a byte at a time and every packed word assembled
+  from its bytes.
 - **2026-12-28 — §25: a page is cleared once between two holders.** The kernel
   cleared each frame as it was given back and again as it was handed out. Its
   frame pool now keeps which frames read as zeros, so the rule states what a

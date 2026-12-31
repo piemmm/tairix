@@ -715,6 +715,29 @@ impl<V, const TAGS: usize> RadixTree<V, TAGS> {
         self.entry(self.seek_down(at, Follow::Present)?)
     }
 
+    /// How many of the `within` keys just below `key` hold a value, counted a
+    /// leaf at a time.
+    #[must_use]
+    pub fn count_below(&self, key: u64, within: u64) -> u64 {
+        let mut from = key.saturating_sub(within);
+        let mut held = 0;
+        while from < key {
+            let mut path = [NIL; MAX_HEIGHT];
+            let Some((first, leaf)) = self.seek_up(from, Follow::Present, &mut path) else {
+                break;
+            };
+            if first >= key {
+                break;
+            }
+            let last = (key - 1).min(first | SLOT);
+            let slots = (u64::MAX << (first & SLOT)) & (u64::MAX >> (SLOT - (last & SLOT)));
+            let present = self.bits(leaf, 0, Follow::Present);
+            held += u64::from((present & slots).count_ones());
+            from = last + 1;
+        }
+        held
+    }
+
     /// The entry of the least key at or above `from` that carries `tag`.
     #[must_use]
     pub fn next_tagged(&self, from: u64, tag: usize) -> Option<(u64, &V)> {

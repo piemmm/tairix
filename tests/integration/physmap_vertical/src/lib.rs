@@ -26,8 +26,8 @@ tairix_itest_finisher::failure_table! {
         Structure = 2 => "a structural check of the direct map did not hold",
         /// The self-test left usable RAM the map cannot reach.
         Unreached = 3 => "the self-test left usable RAM outside the direct map",
-        /// The boot completed before both records were graded.
-        Ungraded = 4 => "boot completed without the direct-map records",
+        /// The boot completed before its map was graded.
+        Ungraded = 4 => "boot completed without the direct-map record",
     }
 }
 
@@ -46,11 +46,13 @@ pub trait Probe {
     fn structure() -> Result<(), &'static str>;
 }
 
-/// Grades the boot's direct-map record and its RAM self-test, passing when
-/// the boot completes with both good.
+/// Grades the boot's direct-map record and that of its RAM self-test, which ends once
+/// CPUs with nothing to run have been over all of it: passing when both are good and
+/// the boot has completed.
 pub struct DirectMap<P> {
     sized: AtomicBool,
     reached: AtomicBool,
+    completed: AtomicBool,
     port: PhantomData<fn() -> P>,
 }
 
@@ -61,6 +63,7 @@ impl<P> DirectMap<P> {
         Self {
             sized: AtomicBool::new(false),
             reached: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
             port: PhantomData,
         }
     }
@@ -92,15 +95,21 @@ impl<P: Probe> Witness for DirectMap<P> {
             {
                 return Verdict::Fail(Step::Unreached);
             }
-            self.reached.store(true, Ordering::Release);
+            self.reached.store(true, Ordering::SeqCst);
         } else if audited && event.id == AuditEvent::BootCompleted.id() {
-            return if self.sized.load(Ordering::Acquire) && self.reached.load(Ordering::Acquire) {
-                Verdict::Pass("the direct map reaches every usable byte")
-            } else {
-                Verdict::Fail(Step::Ungraded)
-            };
+            if !self.sized.load(Ordering::Acquire) {
+                return Verdict::Fail(Step::Ungraded);
+            }
+            self.completed.store(true, Ordering::SeqCst);
+        } else {
+            return Verdict::Pending;
         }
-        Verdict::Pending
+        // Two CPUs may each record one of the last two, so whichever is later sees both.
+        if self.reached.load(Ordering::SeqCst) && self.completed.load(Ordering::SeqCst) {
+            Verdict::Pass("the direct map reaches every usable byte")
+        } else {
+            Verdict::Pending
+        }
     }
 }
 
@@ -193,22 +202,18 @@ mod tests {
     }
 
     #[test]
-    fn passes_when_the_boot_completes_with_both_records_good() {
-        let witness = DirectMap::<Sound>::new();
+    fn passes_once_the_boot_has_completed_and_both_records_are_good() {
         let map = [unsigned("gigabytes", 8)];
-        assert_eq!(
-            record(&witness, KERNEL_BOOT_DIRECT_MAP, &map),
-            Verdict::Pending
-        );
         let test = self_test(1 << 30, 0);
-        assert_eq!(
-            record(&witness, AuditEvent::RamSelfTest.id(), &test),
-            Verdict::Pending
-        );
-        assert!(matches!(
-            record(&witness, AuditEvent::BootCompleted.id(), &[]),
-            Verdict::Pass(_)
-        ));
+        let completed = (AuditEvent::BootCompleted.id(), &[][..]);
+        let tested = (AuditEvent::RamSelfTest.id(), &test[..]);
+        for [(id, fields), (last, more)] in [[completed, tested], [tested, completed]] {
+            let witness = DirectMap::<Sound>::new();
+            for (id, fields) in [(KERNEL_BOOT_DIRECT_MAP, &map[..]), (id, fields)] {
+                assert_eq!(record(&witness, id, fields), Verdict::Pending);
+            }
+            assert!(matches!(record(&witness, last, more), Verdict::Pass(_)));
+        }
     }
 
     #[test]

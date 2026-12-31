@@ -32,12 +32,14 @@
 //!   *bit* (`OVERSAMPLE_PER_BIT`, many per byte), so the conditioned output is at
 //!   full entropy even if each sample carries well under one bit of
 //!   min-entropy.
-//! * **Health tests fail closed.** A repetition-count test (NIST SP 800-90B
-//!   §4.4.1) and a bounded attempt budget mean a clock with no usable jitter —
-//!   an emulator with a lockstep counter, a deterministic host test — returns
-//!   [`EntropyError::Unavailable`] rather than manufacturing entropy or
-//!   looping forever. In the mix that simply falls back to the hardware
-//!   source, and if *both* are unavailable the seed fails closed (never weak).
+//! * **Health tests fail closed.** The two continuous tests of NIST SP 800-90B
+//!   — the repetition count (§4.4.1) and the adaptive proportion (§4.4.2) — and a
+//!   bounded attempt budget mean a clock with no usable jitter — an emulator with
+//!   a lockstep counter, one too coarse for the workload it times, a deterministic
+//!   host test — returns [`EntropyError::Unavailable`] within a few windows of
+//!   samples rather than manufacturing entropy or looping forever. In the mix that
+//!   simply falls back to the hardware source, and if *both* are unavailable the
+//!   seed fails closed (never weak).
 //!
 //! Collected timing samples are conditioned with SHA-256 (via `lib/crypto`,
 //! never a hand-rolled mixer) into the requested output; the running chain
@@ -89,6 +91,16 @@ const SAMPLES_PER_BYTE: usize = 8 * OVERSAMPLE_PER_BIT;
 /// stuck/deterministic counter trips it quickly.
 const RCT_CUTOFF: u32 = 32;
 
+/// Samples the adaptive-proportion health test judges together (NIST SP 800-90B
+/// §4.4.2, its window for a source of more than two values).
+const APT_WINDOW: u32 = 512;
+
+/// How many of them may not be the first over again. [`RCT_CUTOFF`] takes a sample for
+/// 20/31 of a bit at a false alarm in 2^20; this is the standard's cutoff for the same
+/// two figures, so a clock with a value likelier than that fails here at once rather
+/// than whenever a run of it happens to be long enough.
+const APT_CUTOFF: u32 = 379;
+
 /// Upper bound on measurement *attempts* per output byte before the source
 /// gives up. A deterministic clock yields only stuck samples that never get
 /// credited; rather than loop forever the source fails closed once it has
@@ -132,6 +144,11 @@ pub struct JitterSource<T: TimeSource> {
     /// times in a row it has now occurred.
     rct_last: u64,
     rct_count: u32,
+    /// Adaptive-proportion health-test state: the window's first raw delta, how many
+    /// of the window have been seen, and how many of those were it.
+    apt_first: u64,
+    apt_seen: u32,
+    apt_count: u32,
     /// Whether any sample has been taken yet (so the first sample seeds the
     /// health-test state rather than comparing against a zero it never saw).
     primed: bool,
@@ -148,6 +165,9 @@ impl<T: TimeSource> JitterSource<T> {
             last_delta2: 0,
             rct_last: 0,
             rct_count: 0,
+            apt_first: 0,
+            apt_seen: 0,
+            apt_count: 0,
             primed: false,
         }
     }
@@ -212,6 +232,19 @@ impl<T: TimeSource> JitterSource<T> {
         }
     }
 
+    /// Adaptive-proportion health test (NIST SP 800-90B §4.4.2) over raw deltas.
+    /// Returns `false` (fail closed) once the first of a window has made up
+    /// [`APT_CUTOFF`] of it.
+    fn proportion_ok(&mut self, delta: u64) -> bool {
+        if self.apt_seen == 0 {
+            self.apt_first = delta;
+            self.apt_count = 0;
+        }
+        self.apt_seen = (self.apt_seen + 1) % APT_WINDOW;
+        self.apt_count += u32::from(delta == self.apt_first);
+        self.apt_count < APT_CUTOFF
+    }
+
     /// Gather timing samples and condition them into `out` with SHA-256.
     ///
     /// Produces output in [`SHA256_OUTPUT_LEN`]-byte blocks; each block folds
@@ -245,7 +278,8 @@ impl<T: TimeSource> JitterSource<T> {
                 attempts += 1;
 
                 let delta = self.measure();
-                if !self.repetition_ok(delta) {
+                let varies = self.proportion_ok(delta);
+                if !self.repetition_ok(delta) || !varies {
                     chain.zeroize();
                     buf.zeroize();
                     return Err(EntropyError::Unavailable);
@@ -374,6 +408,63 @@ mod tests {
         let mut src = JitterSource::new(LockstepClock { now: 0 });
         let mut out = [0u8; 8];
         assert_eq!(src.fill(&mut out), Err(EntropyError::Unavailable));
+    }
+
+    /// A clock too coarse for what it times: of every six deltas five are one value and
+    /// one is the next, never the same number apart.
+    struct CoarseClock {
+        now: u64,
+        reads: u32,
+        stream: tairix_fuzzseed::Prng,
+    }
+
+    impl TimeSource for CoarseClock {
+        fn now(&mut self) -> u64 {
+            self.reads += 1;
+            let step = 5 + u64::from(self.stream.next_u64().is_multiple_of(6));
+            self.now = self.now.wrapping_add(step);
+            self.now
+        }
+    }
+
+    /// Such a clock is refused within a few windows of samples. Regression: it was
+    /// refused only once a run of one delta was long enough, and taken for a source
+    /// where its samples were credited first.
+    #[test]
+    fn a_coarse_clock_is_refused_within_a_few_windows() {
+        for seed in 0..64 {
+            let mut src = JitterSource::new(CoarseClock {
+                now: 0,
+                reads: 0,
+                stream: tairix_fuzzseed::Prng::new(seed),
+            });
+            assert_eq!(src.fill(&mut [0u8; 32]), Err(EntropyError::Unavailable));
+            let samples = src.time.reads / 2;
+            assert!(
+                samples <= 4 * APT_WINDOW,
+                "{samples} samples of seed {seed}"
+            );
+        }
+    }
+
+    /// The proportion test judges each window by its own first value, and alarms at the
+    /// cutoff and not before.
+    #[test]
+    fn a_window_mostly_of_its_first_value_fails_the_proportion_test() {
+        let mut src = JitterSource::new(VaryingClock::new(1));
+        let window = |src: &mut JitterSource<_>, first: u64, same: u32| {
+            (0..APT_WINDOW)
+                .map(|at| {
+                    let other = 1_000 + u64::from(at);
+                    src.proportion_ok(if at < same { first } else { other })
+                })
+                .filter(|ok| !ok)
+                .count()
+        };
+        assert_eq!(window(&mut src, 7, APT_CUTOFF - 1), 0);
+        assert_eq!(window(&mut src, 8, APT_CUTOFF - 1), 0, "a fresh window");
+        assert_ne!(window(&mut src, 7, APT_CUTOFF), 0);
+        assert_eq!(window(&mut src, 9, 1), 0);
     }
 
     #[test]

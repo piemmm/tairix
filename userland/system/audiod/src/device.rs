@@ -98,8 +98,6 @@ pub(crate) struct Device {
     /// channel's identity, so a repeated hand-off is recognised rather than
     /// provisioning a duplicate device.
     pub(crate) channel_endpoint: u64,
-    /// The port this service bound and the driver sends its notifies to.
-    pub(crate) notify_endpoint: u64,
     /// The control-plane client.
     pub(crate) channel: AudioChannelClient<Box<dyn AudioChannelTransport>>,
     /// Its sinks and sources.
@@ -926,7 +924,6 @@ impl Device {
     pub(crate) fn bind(
         channel_endpoint: u64,
         location: u64,
-        notify_endpoint: u64,
         transport: Box<dyn AudioChannelTransport>,
         first_device_id: u32,
     ) -> Result<Self, Errno> {
@@ -934,7 +931,7 @@ impl Device {
         let facts = channel.facts()?;
         // Before the endpoints are read, so a connector that changes between
         // the two is still told.
-        channel.watch(notify_endpoint)?;
+        channel.watch()?;
         let mut endpoints = Vec::new();
         for index in 0..facts.endpoints {
             let endpoint_facts = channel.endpoint_facts(index)?;
@@ -962,7 +959,6 @@ impl Device {
         }
         Ok(Self {
             channel_endpoint,
-            notify_endpoint,
             channel,
             endpoints,
             lost: false,
@@ -1032,6 +1028,7 @@ fn attach_ring<H: RegionHost>(
     let ring_frames = device_ring_frames(&grant)?;
     let geometry = grant.geometry(ring_frames)?;
     let region = regions.create(geometry.region_len())?;
+    let notify_endpoint = device.channel.notify_endpoint();
     let active = regions
         .grant(region, device.channel_endpoint)
         .and_then(|region_grant| {
@@ -1039,7 +1036,7 @@ fn attach_ring<H: RegionHost>(
                 endpoint: asked.endpoint,
                 ring_frames,
                 region_grant,
-                notify_endpoint: device.notify_endpoint,
+                notify_endpoint,
             })
         })
         .and_then(|()| {

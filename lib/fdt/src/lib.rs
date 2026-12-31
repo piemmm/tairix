@@ -105,9 +105,11 @@ pub enum FdtError {
 pub struct Fdt<'a> {
     blob: &'a [u8],
     struct_off: usize,
-    struct_size: usize,
-    strings_off: usize,
-    strings_size: usize,
+    /// The blob up to the end of its structure block.
+    tokens: &'a [u8],
+    /// The strings block up to its last NUL, so that every offset within it is of a
+    /// terminated name.
+    strings: &'a [u8],
 }
 
 /// Read a big-endian `u32` at byte offset `off` in `bytes`.
@@ -142,19 +144,21 @@ impl<'a> Fdt<'a> {
         let strings_end = strings_off
             .checked_add(strings_size)
             .ok_or(FdtError::OutOfBounds)?;
-        if struct_end > blob.len() || strings_end > blob.len() {
+        let (Some(tokens), Some(strings)) =
+            (blob.get(..struct_end), blob.get(strings_off..strings_end))
+        else {
             return Err(FdtError::OutOfBounds);
-        }
+        };
         // The structure block is a sequence of 4-byte tokens.
         if !struct_off.is_multiple_of(4) || !struct_size.is_multiple_of(4) {
             return Err(FdtError::Malformed);
         }
+        let terminated = strings.iter().rposition(|&b| b == 0);
         Ok(Self {
             blob,
             struct_off,
-            struct_size,
-            strings_off,
-            strings_size,
+            tokens,
+            strings: &strings[..terminated.map_or(0, |last| last + 1)],
         })
     }
 
@@ -257,7 +261,6 @@ impl<'a> Fdt<'a> {
     /// `f` is not invoked for a malformed tree prefix beyond the point of
     /// the defect.
     pub fn each_memory_region<F: FnMut(u64, u64)>(&self, mut f: F) -> Result<(), FdtError> {
-        let struct_end = self.struct_off + self.struct_size;
         let mut pos = self.struct_off;
 
         // Root `#address-cells` / `#size-cells` govern the `/memory` `reg`
@@ -269,14 +272,14 @@ impl<'a> Fdt<'a> {
         let mut memory: Option<OpenMemory<'_>> = None;
         let mut depth: usize = 0;
 
-        while pos < struct_end {
-            let token = be_u32(self.blob, pos).ok_or(FdtError::Malformed)?;
+        while pos < self.tokens.len() {
+            let token = be_u32(self.tokens, pos).ok_or(FdtError::Malformed)?;
             pos += 4;
             match token {
                 FDT_NOP => {}
                 FDT_END => break,
                 FDT_BEGIN_NODE => {
-                    let name = self.read_node_name(&mut pos, struct_end)?;
+                    let name = read_node_name(self.tokens, &mut pos)?;
                     if depth >= MAX_DEPTH {
                         return Err(FdtError::Malformed);
                     }
@@ -302,23 +305,23 @@ impl<'a> Fdt<'a> {
                     }
                 }
                 FDT_PROP => {
-                    let (prop_name, value) = self.read_prop(&mut pos, struct_end)?;
+                    let prop = read_prop(self.tokens, self.strings, &mut pos)?;
                     // Root props (depth 1) carry the cell counts.
                     if depth == 1 {
-                        if prop_name == b"#address-cells" {
-                            if let Some(v) = be_u32(value, 0) {
+                        if prop.is_named(b"#address-cells") {
+                            if let Some(v) = be_u32(prop.value, 0) {
                                 addr_cells = v;
                             }
-                        } else if prop_name == b"#size-cells" {
-                            if let Some(v) = be_u32(value, 0) {
+                        } else if prop.is_named(b"#size-cells") {
+                            if let Some(v) = be_u32(prop.value, 0) {
                                 size_cells = v;
                             }
                         }
                     }
                     if let (2, Some(open)) = (depth, memory.as_mut()) {
-                        match prop_name {
-                            b"reg" => open.reg = Some(value),
-                            b"status" => open.status = Some(value),
+                        match prop.name() {
+                            b"reg" => open.reg = Some(prop.value),
+                            b"status" => open.status = Some(prop.value),
                             _ => {}
                         }
                     }
@@ -353,7 +356,6 @@ impl<'a> Fdt<'a> {
     /// malformed (a truncated token, an unterminated name, or unbalanced
     /// node nesting); the closure is not invoked for a malformed tree.
     pub fn each_cpu<F: FnMut(CpuNode)>(&self, mut f: F) -> Result<(), FdtError> {
-        let struct_end = self.struct_off + self.struct_size;
         let mut pos = self.struct_off;
 
         // Per-depth "is this the `/cpus` container" / "is this a `cpu@*`
@@ -369,14 +371,14 @@ impl<'a> Fdt<'a> {
         let mut release_addr: Option<u64> = None;
         let mut status: Option<&[u8]> = None;
 
-        while pos < struct_end {
-            let token = be_u32(self.blob, pos).ok_or(FdtError::Malformed)?;
+        while pos < self.tokens.len() {
+            let token = be_u32(self.tokens, pos).ok_or(FdtError::Malformed)?;
             pos += 4;
             match token {
                 FDT_NOP => {}
                 FDT_END => break,
                 FDT_BEGIN_NODE => {
-                    let name = self.read_node_name(&mut pos, struct_end)?;
+                    let name = read_node_name(self.tokens, &mut pos)?;
                     if depth >= MAX_DEPTH {
                         return Err(FdtError::Malformed);
                     }
@@ -417,18 +419,16 @@ impl<'a> Fdt<'a> {
                     }
                 }
                 FDT_PROP => {
-                    let (prop_name, value) = self.read_prop(&mut pos, struct_end)?;
+                    let prop = read_prop(self.tokens, self.strings, &mut pos)?;
+                    let value = prop.value;
                     if depth >= 1 && is_cpu[depth - 1] {
-                        if prop_name == b"reg" {
-                            reg = read_int_cells(value);
-                        } else if prop_name == b"capacity-dmips-mhz" {
-                            capacity = read_int_cells(value);
-                        } else if prop_name == b"enable-method" {
-                            spin_table = str_prop_is(value, b"spin-table");
-                        } else if prop_name == b"cpu-release-addr" {
-                            release_addr = read_int_cells(value);
-                        } else if prop_name == b"status" {
-                            status = Some(value);
+                        match prop.name() {
+                            b"reg" => reg = read_int_cells(value),
+                            b"capacity-dmips-mhz" => capacity = read_int_cells(value),
+                            b"enable-method" => spin_table = str_prop_is(value, b"spin-table"),
+                            b"cpu-release-addr" => release_addr = read_int_cells(value),
+                            b"status" => status = Some(value),
+                            _ => {}
                         }
                     }
                 }
@@ -477,21 +477,20 @@ impl<'a> Fdt<'a> {
     /// Single pass over the structure block collecting the timebase
     /// frequency.
     fn walk(&self) -> Result<WalkResult, FdtError> {
-        let struct_end = self.struct_off + self.struct_size;
         let mut pos = self.struct_off;
 
         let mut depth: usize = 0;
 
         let mut result = WalkResult { timebase: None };
 
-        while pos < struct_end {
-            let token = be_u32(self.blob, pos).ok_or(FdtError::Malformed)?;
+        while pos < self.tokens.len() {
+            let token = be_u32(self.tokens, pos).ok_or(FdtError::Malformed)?;
             pos += 4;
             match token {
                 FDT_NOP => {}
                 FDT_END => break,
                 FDT_BEGIN_NODE => {
-                    self.read_node_name(&mut pos, struct_end)?;
+                    read_node_name(self.tokens, &mut pos)?;
                     if depth >= MAX_DEPTH {
                         return Err(FdtError::Malformed);
                     }
@@ -501,9 +500,9 @@ impl<'a> Fdt<'a> {
                     depth = depth.checked_sub(1).ok_or(FdtError::Malformed)?;
                 }
                 FDT_PROP => {
-                    let (prop_name, value) = self.read_prop(&mut pos, struct_end)?;
-                    if result.timebase.is_none() && prop_name == b"timebase-frequency" {
-                        result.timebase = read_int_cells(value);
+                    let prop = read_prop(self.tokens, self.strings, &mut pos)?;
+                    if result.timebase.is_none() && prop.is_named(b"timebase-frequency") {
+                        result.timebase = read_int_cells(prop.value);
                     }
                 }
                 _ => return Err(FdtError::Malformed),
@@ -514,7 +513,6 @@ impl<'a> Fdt<'a> {
 
     /// Walk the tree looking for `name` on the node matched by `path`.
     fn find_property(&self, path: &[&[u8]], name: &[u8]) -> Result<Option<&'a [u8]>, FdtError> {
-        let struct_end = self.struct_off + self.struct_size;
         let mut pos = self.struct_off;
 
         // Per-level match flag. Flag index 0 is the unnamed root and is
@@ -525,14 +523,14 @@ impl<'a> Fdt<'a> {
         let mut matched = [false; MAX_DEPTH];
         let mut depth: usize = 0;
 
-        while pos < struct_end {
-            let token = be_u32(self.blob, pos).ok_or(FdtError::Malformed)?;
+        while pos < self.tokens.len() {
+            let token = be_u32(self.tokens, pos).ok_or(FdtError::Malformed)?;
             pos += 4;
             match token {
                 FDT_NOP => {}
                 FDT_END => break,
                 FDT_BEGIN_NODE => {
-                    let node_name = self.read_node_name(&mut pos, struct_end)?;
+                    let node_name = read_node_name(self.tokens, &mut pos)?;
                     if depth >= MAX_DEPTH {
                         return Err(FdtError::Malformed);
                     }
@@ -552,45 +550,22 @@ impl<'a> Fdt<'a> {
                     depth = depth.checked_sub(1).ok_or(FdtError::Malformed)?;
                 }
                 FDT_PROP => {
-                    let (prop_name, value) = self.read_prop(&mut pos, struct_end)?;
+                    let prop = read_prop(self.tokens, self.strings, &mut pos)?;
                     // The current node sits at flag index `depth - 1`; it
                     // matches the full path iff that index equals
                     // `path.len()` (the root consumes no component) and
                     // every level matched.
                     if depth == path.len() + 1
                         && matched[..depth].iter().all(|m| *m)
-                        && prop_name == name
+                        && prop.is_named(name)
                     {
-                        return Ok(Some(value));
+                        return Ok(Some(prop.value));
                     }
                 }
                 _ => return Err(FdtError::Malformed),
             }
         }
         Ok(None)
-    }
-
-    /// Read a NUL-terminated node name at `*pos`, advancing `*pos` past the
-    /// 4-byte-aligned end of the name.
-    fn read_node_name(&self, pos: &mut usize, struct_end: usize) -> Result<&'a [u8], FdtError> {
-        read_node_name(self.blob, pos, struct_end)
-    }
-
-    /// Read an `FDT_PROP` body at `*pos` (`len`, `nameoff`, then the padded
-    /// value), advancing `*pos` past it. Returns the property name and
-    /// value slice.
-    fn read_prop(
-        &self,
-        pos: &mut usize,
-        struct_end: usize,
-    ) -> Result<(&'a [u8], &'a [u8]), FdtError> {
-        read_prop(
-            self.blob,
-            self.strings_off,
-            self.strings_size,
-            pos,
-            struct_end,
-        )
     }
 
     /// The first `compatible` string of the first `/cpus/cpu@*` node, in
@@ -635,10 +610,8 @@ impl<'a> Fdt<'a> {
     #[must_use]
     pub fn nodes(&self) -> NodeIter<'a> {
         NodeIter {
-            blob: self.blob,
-            strings_off: self.strings_off,
-            strings_size: self.strings_size,
-            struct_end: self.struct_off + self.struct_size,
+            tokens: self.tokens,
+            strings: self.strings,
             pos: self.struct_off,
             depth: 0,
         }
@@ -697,32 +670,10 @@ impl<'a> Fdt<'a> {
     }
 }
 
-/// Read the NUL-terminated string at `nameoff` in a strings block of
-/// `[strings_off, strings_off + strings_size)` within `blob`.
-fn string_at(
-    blob: &[u8],
-    strings_off: usize,
-    strings_size: usize,
-    nameoff: usize,
-) -> Option<&[u8]> {
-    let start = strings_off.checked_add(nameoff)?;
-    if nameoff >= strings_size {
-        return None;
-    }
-    let block_end = strings_off.checked_add(strings_size)?;
-    let region = blob.get(start..block_end)?;
-    let len = region.iter().position(|&b| b == 0)?;
-    Some(&region[..len])
-}
-
-/// Read a NUL-terminated node name at `*pos`, advancing `*pos` past the
-/// 4-byte-aligned end of the name.
-fn read_node_name<'a>(
-    blob: &'a [u8],
-    pos: &mut usize,
-    struct_end: usize,
-) -> Result<&'a [u8], FdtError> {
-    let region = blob.get(*pos..struct_end).ok_or(FdtError::Malformed)?;
+/// Read the NUL-terminated node name at `*pos` of `tokens`, advancing `*pos` past
+/// the 4-byte-aligned end of the name.
+fn read_node_name<'a>(tokens: &'a [u8], pos: &mut usize) -> Result<&'a [u8], FdtError> {
+    let region = tokens.get(*pos..).ok_or(FdtError::Malformed)?;
     let len = region
         .iter()
         .position(|&b| b == 0)
@@ -731,43 +682,40 @@ fn read_node_name<'a>(
     // Advance past the name + NUL, rounded up to a 4-byte boundary.
     let consumed = align_up(len + 1, 4);
     *pos = pos.checked_add(consumed).ok_or(FdtError::Malformed)?;
-    if *pos > struct_end {
+    if *pos > tokens.len() {
         return Err(FdtError::Malformed);
     }
     Ok(name)
 }
 
-/// Read an `FDT_PROP` body at `*pos` (`len`, `nameoff`, then the padded
-/// value), advancing `*pos` past it. Returns the property name and value
-/// slice.
+/// Read the `FDT_PROP` body at `*pos` of `tokens` (`len`, `nameoff`, then the
+/// padded value), its name in `strings`, advancing `*pos` past it.
 fn read_prop<'a>(
-    blob: &'a [u8],
-    strings_off: usize,
-    strings_size: usize,
+    tokens: &'a [u8],
+    strings: &'a [u8],
     pos: &mut usize,
-    struct_end: usize,
-) -> Result<(&'a [u8], &'a [u8]), FdtError> {
-    let len = be_u32(blob, *pos).ok_or(FdtError::Malformed)? as usize;
-    let nameoff = be_u32(blob, *pos + 4).ok_or(FdtError::Malformed)? as usize;
+) -> Result<Property<'a>, FdtError> {
+    let len = be_u32(tokens, *pos).ok_or(FdtError::Malformed)? as usize;
+    let nameoff = be_u32(tokens, *pos + 4).ok_or(FdtError::Malformed)? as usize;
     let value_start = pos.checked_add(8).ok_or(FdtError::Malformed)?;
     let value_end = value_start.checked_add(len).ok_or(FdtError::Malformed)?;
-    if value_end > struct_end {
-        return Err(FdtError::Malformed);
-    }
-    let value = &blob[value_start..value_end];
-    let name = string_at(blob, strings_off, strings_size, nameoff).ok_or(FdtError::Malformed)?;
+    let value = tokens
+        .get(value_start..value_end)
+        .ok_or(FdtError::Malformed)?;
+    let named_from = strings
+        .get(nameoff..)
+        .filter(|rest| !rest.is_empty())
+        .ok_or(FdtError::Malformed)?;
     *pos = align_up(value_end, 4);
-    Ok((name, value))
+    Ok(Property { named_from, value })
 }
 
 /// Iterator over the nodes of an [`Fdt`] in document order, produced by
 /// [`Fdt::nodes`].
 #[derive(Clone)]
 pub struct NodeIter<'a> {
-    blob: &'a [u8],
-    strings_off: usize,
-    strings_size: usize,
-    struct_end: usize,
+    tokens: &'a [u8],
+    strings: &'a [u8],
     pos: usize,
     depth: u32,
 }
@@ -780,7 +728,7 @@ impl<'a> Iterator for NodeIter<'a> {
         // Past a malformed token the offsets no longer frame tokens, so
         // nothing after one is read as structure.
         if !matches!(item, Some(Ok(_))) {
-            self.pos = self.struct_end;
+            self.pos = self.tokens.len();
         }
         item
     }
@@ -791,10 +739,10 @@ impl core::iter::FusedIterator for NodeIter<'_> {}
 impl<'a> NodeIter<'a> {
     fn step(&mut self) -> Option<Result<Node<'a>, FdtError>> {
         loop {
-            if self.pos >= self.struct_end {
+            if self.pos >= self.tokens.len() {
                 return None;
             }
-            let Some(token) = be_u32(self.blob, self.pos) else {
+            let Some(token) = be_u32(self.tokens, self.pos) else {
                 return Some(Err(FdtError::Malformed));
             };
             self.pos += 4;
@@ -802,7 +750,7 @@ impl<'a> NodeIter<'a> {
                 FDT_NOP => {}
                 FDT_END => return None,
                 FDT_BEGIN_NODE => {
-                    let name = match read_node_name(self.blob, &mut self.pos, self.struct_end) {
+                    let name = match read_node_name(self.tokens, &mut self.pos) {
                         Ok(n) => n,
                         Err(e) => return Some(Err(e)),
                     };
@@ -812,10 +760,8 @@ impl<'a> NodeIter<'a> {
                     // (Devicetree Spec v0.4), so the returned node's
                     // `PropIter` starting here stops at the first child.
                     return Some(Ok(Node {
-                        blob: self.blob,
-                        strings_off: self.strings_off,
-                        strings_size: self.strings_size,
-                        struct_end: self.struct_end,
+                        tokens: self.tokens,
+                        strings: self.strings,
                         name,
                         depth,
                         props_pos: self.pos,
@@ -828,13 +774,7 @@ impl<'a> NodeIter<'a> {
                     };
                 }
                 FDT_PROP => {
-                    if let Err(e) = read_prop(
-                        self.blob,
-                        self.strings_off,
-                        self.strings_size,
-                        &mut self.pos,
-                        self.struct_end,
-                    ) {
+                    if let Err(e) = read_prop(self.tokens, self.strings, &mut self.pos) {
                         return Some(Err(e));
                     }
                 }
@@ -847,10 +787,8 @@ impl<'a> NodeIter<'a> {
 /// A single device-tree node visited by [`NodeIter`].
 #[derive(Copy, Clone)]
 pub struct Node<'a> {
-    blob: &'a [u8],
-    strings_off: usize,
-    strings_size: usize,
-    struct_end: usize,
+    tokens: &'a [u8],
+    strings: &'a [u8],
     name: &'a [u8],
     depth: u32,
     props_pos: usize,
@@ -881,10 +819,8 @@ impl<'a> Node<'a> {
     #[must_use]
     pub fn properties(&self) -> PropIter<'a> {
         PropIter {
-            blob: self.blob,
-            strings_off: self.strings_off,
-            strings_size: self.strings_size,
-            struct_end: self.struct_end,
+            tokens: self.tokens,
+            strings: self.strings,
             pos: self.props_pos,
         }
     }
@@ -893,7 +829,7 @@ impl<'a> Node<'a> {
     #[must_use]
     pub fn property(&self, name: &str) -> Option<Property<'a>> {
         self.properties().find_map(|p| match p {
-            Ok(p) if p.name == name.as_bytes() => Some(p),
+            Ok(p) if p.is_named(name.as_bytes()) => Some(p),
             _ => None,
         })
     }
@@ -1035,10 +971,8 @@ pub const fn phandle_ref(cell: u32) -> Option<u32> {
 /// Iterator over the properties immediately under a [`Node`].
 #[derive(Clone)]
 pub struct PropIter<'a> {
-    blob: &'a [u8],
-    strings_off: usize,
-    strings_size: usize,
-    struct_end: usize,
+    tokens: &'a [u8],
+    strings: &'a [u8],
     pos: usize,
 }
 
@@ -1048,7 +982,7 @@ impl<'a> Iterator for PropIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let item = self.step();
         if !matches!(item, Some(Ok(_))) {
-            self.pos = self.struct_end;
+            self.pos = self.tokens.len();
         }
         item
     }
@@ -1059,27 +993,16 @@ impl core::iter::FusedIterator for PropIter<'_> {}
 impl<'a> PropIter<'a> {
     fn step(&mut self) -> Option<Result<Property<'a>, FdtError>> {
         loop {
-            if self.pos >= self.struct_end {
+            if self.pos >= self.tokens.len() {
                 return None;
             }
-            let Some(token) = be_u32(self.blob, self.pos) else {
+            let Some(token) = be_u32(self.tokens, self.pos) else {
                 return Some(Err(FdtError::Malformed));
             };
             self.pos += 4;
             match token {
                 FDT_NOP => {}
-                FDT_PROP => {
-                    return Some(
-                        read_prop(
-                            self.blob,
-                            self.strings_off,
-                            self.strings_size,
-                            &mut self.pos,
-                            self.struct_end,
-                        )
-                        .map(|(name, value)| Property { name, value }),
-                    );
-                }
+                FDT_PROP => return Some(read_prop(self.tokens, self.strings, &mut self.pos)),
                 // Properties stop at the first non-property boundary: a
                 // child node, the end of this node, or the end of block.
                 FDT_BEGIN_NODE | FDT_END_NODE | FDT_END => return None,
@@ -1092,7 +1015,8 @@ impl<'a> PropIter<'a> {
 /// A single property of a [`Node`].
 #[derive(Copy, Clone)]
 pub struct Property<'a> {
-    name: &'a [u8],
+    /// The strings block from where the name begins; the first NUL in it ends the name.
+    named_from: &'a [u8],
     value: &'a [u8],
 }
 
@@ -1100,7 +1024,15 @@ impl<'a> Property<'a> {
     /// The property name bytes (e.g. `b"reg"`, `b"compatible"`).
     #[must_use]
     pub fn name(&self) -> &'a [u8] {
-        self.name
+        let end = self.named_from.iter().position(|&b| b == 0);
+        &self.named_from[..end.unwrap_or(self.named_from.len())]
+    }
+
+    /// Whether the property is called `name`, which costs no look for the end of its own.
+    fn is_named(&self, name: &[u8]) -> bool {
+        self.named_from
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.first() == Some(&0))
     }
 
     /// The raw property payload (big-endian on the wire).
@@ -2114,6 +2046,36 @@ mod tests {
         assert!(matches!(properties.next(), Some(Err(FdtError::Malformed))));
         assert!(properties.next().is_none());
         assert!(a.property("compatible").is_none());
+    }
+
+    /// A property is found by its whole name, never by the start of a longer one or as
+    /// the end of one, and one whose name the strings block does not end is no property.
+    #[test]
+    fn a_property_is_found_by_its_whole_name_alone() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("clock-names-extra", 1);
+        b.prop_u32("clock-names", 2);
+        b.prop_u32("clock", 3);
+        b.end_node();
+        let mut blob = b.build();
+        let read = |blob: &[u8], name: &str| {
+            let fdt = Fdt::new(blob).expect("valid header");
+            let root = fdt.nodes().next().expect("a root").expect("a node");
+            root.property(name).map(|p| p.read_be_u32(0))
+        };
+        assert_eq!(read(&blob, "clock-names-extra"), Some(Ok(1)));
+        assert_eq!(read(&blob, "clock-names"), Some(Ok(2)));
+        assert_eq!(read(&blob, "clock"), Some(Ok(3)));
+        assert_eq!(read(&blob, "clock-"), None);
+        assert_eq!(read(&blob, "names"), None);
+
+        *blob.last_mut().expect("a strings block") = b'k';
+        assert_eq!(read(&blob, "clock-names"), Some(Ok(2)));
+        assert_eq!(read(&blob, "clock"), None);
+        assert_eq!(read(&blob, "clockk"), None);
+        let fdt = Fdt::new(&blob).expect("valid header");
+        assert_eq!(fdt.each_memory_region(|_, _| {}), Err(FdtError::Malformed));
     }
 
     #[test]

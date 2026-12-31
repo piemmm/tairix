@@ -46,6 +46,11 @@
 //! ([`FrameAllocator::with_dma_reaches_carved`]), so they scale with the
 //! machine rather than with the boot heap.
 //!
+//! # RAM nobody has looked at yet
+//!
+//! In the kernel the pool is built before its RAM has been tested, and proves each
+//! 2 MiB of it before a frame of that is first handed out (`proof`).
+//!
 //! # Concurrency
 //!
 //! The allocator's state is wrapped in
@@ -63,6 +68,7 @@ use core::fmt;
 use core::mem::ManuallyDrop;
 use core::ops::Range;
 use core::ptr::NonNull;
+use core::sync::atomic::AtomicBool;
 
 use tairix_collections::SmallVec;
 use tairix_inline::intrusive::{IntrusiveList, Link};
@@ -73,6 +79,11 @@ use crate::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
 use crate::error::AllocError;
 use crate::phys::PhysMap;
 use crate::zeroed::{clear_run, reaches, vouch, Frames, Holds, Pooled, Zeroed};
+
+mod proof;
+
+use proof::{prove_run, Unproven};
+pub use proof::{FaultyRam, Proving, RamProof};
 
 /// The one physical-RAM class vocabulary, shared with the reporting ABI so a
 /// charged class and a reported class can never be spelled differently.
@@ -377,6 +388,49 @@ fn sorted_regions(map: &BootMemoryMap) -> Result<Vec<MemoryRegion>, AllocError> 
     Ok(sorted)
 }
 
+/// The whole usable frames of `map`, but never frame zero, as ascending
+/// `(first, end)` runs no two of which touch.
+///
+/// # Errors
+///
+/// [`AllocError::InvariantViolation`] for a region that overflows or overlaps
+/// another, and [`AllocError::MetadataAllocFailed`] when the heap cannot hold the
+/// list.
+fn usable_runs(map: &BootMemoryMap) -> Result<Vec<(usize, usize)>, AllocError> {
+    let sorted = sorted_regions(map)?;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    // A run per region at most, so no push below grows it.
+    runs.try_reserve_exact(sorted.len())
+        .map_err(|_| AllocError::MetadataAllocFailed)?;
+    for region in &sorted {
+        if region.kind != RegionKind::Usable {
+            continue;
+        }
+        let end = region.end().ok_or(AllocError::InvariantViolation)?;
+        // Inward rounding: first frame fully inside region, last frame fully inside
+        // region (exclusive upper bound).
+        let first = usize::try_from(region.start.as_u64().div_ceil(PAGE_SIZE as u64))
+            .map_err(|_| AllocError::InvariantViolation)?
+            // Never enroll the zero page: its identity translation is the null
+            // pointer, so a consumer that draws it must hand it back, and a re-issue
+            // of it would wedge allocation forever. Reserved, like firmware-reserved
+            // RAM.
+            .max(1);
+        let past = usize::try_from(end.as_u64() / PAGE_SIZE as u64)
+            .map_err(|_| AllocError::InvariantViolation)?;
+        if first >= past {
+            continue;
+        }
+        // Adjacent regions are one run, or the buddies at their seam would be
+        // populated apart and never merge.
+        match runs.last_mut() {
+            Some((_, end)) if *end == first => *end = past,
+            _ => runs.push((first, past)),
+        }
+    }
+    Ok(runs)
+}
+
 /// A bitmap word whose every frame reads free.
 const ALL_FREE: u64 = 0;
 
@@ -533,6 +587,8 @@ unsafe impl<T: Send> Send for Meta<T> {}
 struct FrameMeta {
     bitmap: Meta<u64>,
     zeroed: Meta<u64>,
+    /// A clear bit for each section RAM is proven in ([`Unproven`]).
+    owed: Meta<u64>,
     links: Meta<Link>,
     tags: Meta<FrameTag>,
 }
@@ -544,28 +600,34 @@ impl FrameMeta {
         Ok(Self {
             bitmap: Meta::owned(words, ALL_USED)?,
             zeroed: Meta::owned(words, NONE_ZEROED)?,
+            owed: Meta::owned(0, 0)?,
             links: Meta::owned(span, Link::UNLINKED)?,
             tags: Meta::owned(span, FrameTag::UNTRACKED)?,
         })
     }
 }
 
-/// Lay a `span`-frame allocator's bitmaps (each `words` long), links and tags
-/// in frames taken off the top of the highest run in `runs` that holds them and
-/// `phys` reaches.
+/// Lay the metadata of a pool of `span` frames, its bitmaps `words` long and a bit
+/// kept for each of `sections`, in frames taken off the top of the highest run in
+/// `runs` that holds them and the direct map `phys` reaches, answering with how many
+/// that took. They are proven before anything is kept in them, `faulty` ending the
+/// machine where they fail.
 ///
 /// The top, so the low memory a device that reaches less needs stays with
 /// the runs; and out of `runs`, so no frame of it is ever handed out.
 fn carve_metadata(
     runs: &mut Vec<(usize, usize)>,
-    words: usize,
-    span: usize,
+    [words, sections, span]: [usize; 3],
     phys: &'static (dyn PhysMap + Sync),
-) -> Result<FrameMeta, AllocError> {
+    faulty: &'static dyn FaultyRam,
+) -> Result<(FrameMeta, usize), AllocError> {
     let refused = AllocError::MetadataAllocFailed;
     let zeroed_at = words.checked_mul(size_of::<u64>()).ok_or(refused)?;
-    let links_at = zeroed_at
-        .checked_mul(2)
+    let owed_at = zeroed_at.checked_mul(2).ok_or(refused)?;
+    let owed_words = sections.div_ceil(64);
+    let links_at = owed_words
+        .checked_mul(size_of::<u64>())
+        .and_then(|bytes| bytes.checked_add(owed_at))
         .ok_or(refused)?
         .next_multiple_of(align_of::<Link>());
     let tags_at = span
@@ -598,17 +660,20 @@ fn carve_metadata(
     if runs[at].0 == first {
         runs.remove(at);
     }
+    prove_run(phys, faulty, first, frames);
     // SAFETY: `phys` maps the whole carve for the life of the kernel, the
     // carve has just left every run, and each array starts aligned for its
     // type and ends inside the carve.
-    unsafe {
-        Ok(FrameMeta {
+    let meta = unsafe {
+        FrameMeta {
             bitmap: carved(base, 0, words, ALL_USED),
             zeroed: carved(base, zeroed_at, words, NONE_ZEROED),
+            owed: carved(base, owed_at, owed_words, 0),
             links: carved(base, links_at, span, Link::UNLINKED),
             tags: carved(base, tags_at, span, FrameTag::UNTRACKED),
-        })
-    }
+        }
+    };
+    Ok((meta, frames))
 }
 
 /// `len` copies of `value` written at byte `at` of `base`, as a carved array.
@@ -715,6 +780,9 @@ struct FrameAllocatorState {
     /// what makes `usable == free + Σ class` true of the figures a reader
     /// sees rather than only of the allocator's internals.
     class_frames: [FrameCount; MEMORY_CLASS_COUNT],
+    /// What of the RAM is still to be proven; nothing for a pool with no direct map
+    /// to look at it through.
+    unproven: Option<Unproven>,
 }
 
 impl FrameAllocatorState {
@@ -1181,8 +1249,10 @@ impl FrameAllocatorState {
         Ok(())
     }
 
-    /// Mark the `frames` claimed frames at `start` used and charge them.
+    /// Mark the `frames` claimed frames at `start` used and charge them, proven if
+    /// they were not.
     fn charge(&mut self, start: usize, frames: usize, class: MemoryClass) {
+        self.prove_drawn(start, frames);
         self.mark_run(start, frames, ALL_USED);
         // Charge every frame, so a free of any part of the run reads its own
         // charge back rather than trusting a caller to restate one.
@@ -1331,6 +1401,9 @@ impl FrameSnapshot {
 /// safe and use a [`SpinLock`] internally.
 pub struct FrameAllocator {
     inner: SpinLock<FrameAllocatorState>,
+    /// Nothing is left to prove and that has been said, so nobody need take the lock
+    /// to ask.
+    proven: AtomicBool,
 }
 
 impl FrameAllocator {
@@ -1396,6 +1469,10 @@ impl FrameAllocator {
     /// discovered — more than a heap that cannot yet grow could hold on a
     /// large machine. The carved frames are never handed out.
     ///
+    /// None of `map`'s usable RAM is in use yet, nor taken to be good: what the
+    /// metadata lies in is proven here, and the rest before it is first handed out or
+    /// by [`Self::prove_next`]. `faulty` ends the machine over any that is not.
+    ///
     /// # Errors
     ///
     /// As [`Self::with_dma_reaches`]; [`AllocError::MetadataAllocFailed`]
@@ -1404,14 +1481,15 @@ impl FrameAllocator {
         map: &BootMemoryMap,
         reaches: &[core::ops::Range<u64>],
         phys: &'static (dyn PhysMap + Sync),
+        faulty: &'static dyn FaultyRam,
     ) -> Result<Self, AllocError> {
-        Self::build(map, reaches, Some(phys))
+        Self::build(map, reaches, Some((phys, faulty)))
     }
 
     fn build(
         map: &BootMemoryMap,
         reaches: &[core::ops::Range<u64>],
-        phys: Option<&'static (dyn PhysMap + Sync)>,
+        direct: Option<(&'static (dyn PhysMap + Sync), &'static dyn FaultyRam)>,
     ) -> Result<Self, AllocError> {
         // 1. Determine total frame count.
         let hi = map
@@ -1436,81 +1514,53 @@ impl FrameAllocator {
         // `tairix_inline::intrusive::MAX_INDEX`, and the link array is
         // shorter still.
 
-        // 2. The regions by start, none overlapping another.
-        let refused = |_| AllocError::MetadataAllocFailed;
-        let sorted = sorted_regions(map)?;
-
-        // 3. Pre-pass over the Usable regions: collect the inward-rounded
-        //    frame runs (the zero page excluded) and the `[lo, hi)` span of
-        //    usable frames. The intrusive free-list arrays are sized to that
-        //    span and indexed from `lo`, so a usable window at a very high
-        //    physical address costs an array proportional to the RAM it
-        //    covers, not one indexed from frame zero.
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        // A run per region at most, so no push below grows it.
-        runs.try_reserve_exact(sorted.len()).map_err(refused)?;
-        let mut lo = usize::MAX;
-        let mut hi = 0usize;
-        for r in &sorted {
-            if r.kind != RegionKind::Usable {
-                continue;
-            }
-            let Some(end) = r.end() else {
-                return Err(AllocError::InvariantViolation);
-            };
-            // Inward rounding: first frame fully inside region, last frame
-            // fully inside region (exclusive upper bound).
-            let first = usize::try_from(r.start.as_u64().div_ceil(PAGE_SIZE as u64))
-                .map_err(|_| AllocError::InvariantViolation)?
-                // Never enroll the zero page: its identity translation is
-                // the null pointer, so a consumer that draws it must hand it
-                // back, and a re-issue of it would wedge allocation forever
-                // (the CI-only spawn wedge this guards against). Reserved,
-                // like firmware-reserved RAM.
-                .max(1);
-            let last_excl = usize::try_from(end.as_u64() / PAGE_SIZE as u64)
-                .map_err(|_| AllocError::InvariantViolation)?;
-            if first >= last_excl {
-                continue;
-            }
-            lo = lo.min(first);
-            hi = hi.max(last_excl);
-            // Adjacent regions are one run, or the buddies at their seam
-            // would be populated apart and never merge.
-            match runs.last_mut() {
-                Some((_, prev_end)) if *prev_end == first => *prev_end = last_excl,
-                _ => runs.push((first, last_excl)),
-            }
-        }
-        if runs.is_empty() {
+        // 2. The usable frames, and the `[lo, hi)` span they lie in. The
+        //    intrusive free-list arrays are sized to that span and indexed
+        //    from `lo`, so a usable window at a very high physical address
+        //    costs an array proportional to the RAM it covers, not one indexed
+        //    from frame zero.
+        let mut runs = usable_runs(map)?;
+        let (Some(&(lo, _)), Some(&(_, hi))) = (runs.first(), runs.last()) else {
             return Err(AllocError::OutOfMemory);
-        }
+        };
         let base_frame = lo;
         let span = hi - lo;
 
-        // 4. The per-frame metadata, sized to the *usable* span and indexed
+        // 3. The per-frame metadata, sized to the *usable* span and indexed
         //    from `base_frame`, so a usable window at a high physical address
         //    costs metadata for the RAM it covers rather than for the address
         //    range it sits in. Every frame reads used until its run is freed
         //    below, so one outside every run stays reserved.
         let words = span.div_ceil(64);
+        let (meta, carved) = match direct {
+            Some((phys, faulty)) => {
+                let sizes = [words, Unproven::sections(base_frame, span), span];
+                carve_metadata(&mut runs, sizes, phys, faulty)?
+            }
+            None => (FrameMeta::owned(words, span)?, 0),
+        };
         let FrameMeta {
             bitmap,
             zeroed,
+            owed,
             links,
             tags,
-        } = match phys {
-            Some(phys) => carve_metadata(&mut runs, words, span, phys)?,
-            None => FrameMeta::owned(words, span)?,
-        };
+        } = meta;
         if runs.is_empty() {
             return Err(AllocError::OutOfMemory);
         }
+        let unproven = direct.map(|(phys, faulty)| {
+            let proof = RamProof {
+                proven: (carved * PAGE_SIZE) as u64,
+                unreachable: 0,
+            };
+            Unproven::all_of(&runs, base_frame, owed, phys, faulty, proof)
+        });
         let boundaries = zone_boundaries(&runs, reaches)?;
         let mut zones = Vec::new();
         zones
             .try_reserve_exact(boundaries.len() + 1)
-            .map_err(refused)?;
+            .map_err(|_| AllocError::MetadataAllocFailed)?;
         zones.extend(core::iter::once(lo).chain(boundaries).map(Zone::new));
         let mut state = FrameAllocatorState {
             total_frames,
@@ -1526,9 +1576,10 @@ impl FrameAllocator {
             reserve_frames: 0,
             committed_frames: 0,
             class_frames: [0; MEMORY_CLASS_COUNT],
+            unproven,
         };
 
-        // 5. Build per-frame state from the collected runs: clear the
+        // 4. Build per-frame state from the collected runs: clear the
         //    bitmap bit of every usable frame and insert the run as buddy
         //    blocks. Reserved frames keep their "used" bit.
         for &(first, last_excl) in &runs {
@@ -1537,13 +1588,13 @@ impl FrameAllocator {
             state.populate_run(first, last_excl)?;
         }
 
-        // 6. Derive the kernel reserve floor from the discovered RAM (never
+        // 5. Derive the kernel reserve floor from the discovered RAM (never
         //    a fixed constant): a user commit may not draw the free pool to
         //    or below it, so the kernel keeps headroom to make progress on a
         //    machine a greedy userland is starving.
         state.reserve_frames = state.usable_frames / RESERVE_DIVISOR;
 
-        // 7. Each zone below the highest keeps back a share of the RAM above
+        // 6. Each zone below the highest keeps back a share of the RAM above
         //    it, bounded by its own size; nothing is allocated yet, so a
         //    zone's free frames are its usable ones.
         let mut above = 0usize;
@@ -1554,6 +1605,7 @@ impl FrameAllocator {
         }
 
         Ok(Self {
+            proven: AtomicBool::new(state.unproven.is_none()),
             inner: SpinLock::new(state),
         })
     }
@@ -1600,11 +1652,12 @@ impl FrameAllocator {
     /// - [`AllocError::OutOfMemory`] if `class` may not take `frames` more, or
     ///   no block that holds them is free.
     pub fn alloc_run(&self, class: MemoryClass, frames: FrameCount) -> Result<Frame, AllocError> {
-        let mut g = self.inner.lock();
-        if frames > g.kernel_headroom(class) {
-            return Err(AllocError::OutOfMemory);
-        }
-        g.alloc_run(class, frames).map(Frame)
+        self.draw(|g| {
+            if frames > g.kernel_headroom(class) {
+                return Err(AllocError::OutOfMemory);
+            }
+            g.alloc_run(class, frames).map(Frame)
+        })
     }
 
     /// [`Self::alloc_order`] for hardware that reaches only part of RAM:
@@ -1625,11 +1678,12 @@ impl FrameAllocator {
         if order > MAX_ORDER {
             return Err(AllocError::SizeUnsupported);
         }
-        let mut g = self.inner.lock();
-        if (1usize << order) > g.kernel_headroom(class) {
-            return Err(AllocError::OutOfMemory);
-        }
-        g.block_under(class, order, ceiling)
+        self.draw(|g| {
+            if (1usize << order) > g.kernel_headroom(class) {
+                return Err(AllocError::OutOfMemory);
+            }
+            g.block_under(class, order, ceiling)
+        })
     }
 
     /// Allocate a single frame on behalf of **userland** (reserve-gated),
@@ -1684,13 +1738,14 @@ impl FrameAllocator {
             return Err(AllocError::SizeUnsupported);
         }
         let n = 1usize << order;
-        let mut g = self.inner.lock();
-        // Checked before the carve, so an eager draw never takes, even for a
-        // moment, a frame the kernel reserve or a committed page is owed.
-        if n > g.user_headroom() {
-            return Err(AllocError::OutOfMemory);
-        }
-        g.block_under(class, order, ceiling)
+        self.draw(|g| {
+            // Checked before the carve, so an eager draw never takes, even for a
+            // moment, a frame the kernel reserve or a committed page is owed.
+            if n > g.user_headroom() {
+                return Err(AllocError::OutOfMemory);
+            }
+            g.block_under(class, order, ceiling)
+        })
     }
 
     /// `drawn` reading as zeros, for a program to be shown: each frame of it
@@ -1845,10 +1900,11 @@ impl FrameAllocator {
         order: u32,
         ceiling: Option<usize>,
     ) -> Result<Pooled<FrameBlock>, AllocError> {
-        let mut g = self.inner.lock();
-        let (start, order) = g.alloc_largest(class, order, ceiling)?;
-        g.committed_frames = g.committed_frames.saturating_sub(1 << order);
-        Ok(g.block(start, order))
+        self.draw(|g| {
+            let (start, order) = g.alloc_largest(class, order, ceiling)?;
+            g.committed_frames = g.committed_frames.saturating_sub(1 << order);
+            Ok(g.block(start, order))
+        })
     }
 
     /// Return a block [`Self::alloc_order_committed`] drew to the
@@ -2193,6 +2249,7 @@ mod tests {
     use super::*;
     use crate::bootinfo::MemoryRegion;
     use crate::phys::SimPhysMap;
+    use crate::test_fixture::PanicsOver;
     use tairix_sync::Once;
 
     extern crate std;
@@ -2820,7 +2877,8 @@ mod tests {
     fn carved_metadata_lives_in_frames_the_allocator_never_hands_out() {
         static RAM: Once<SimPhysMap> = Once::new();
         let ram = sim_ram(&RAM, 528);
-        let a = FrameAllocator::with_dma_reaches_carved(&small_map(512), &[], ram).unwrap();
+        let a = FrameAllocator::with_dma_reaches_carved(&small_map(512), &[], ram, &PanicsOver)
+            .unwrap();
         // Two bitmaps of 8 words, then 512 links of 16 bytes and 512 tags:
         // 8832 bytes.
         let top = 528 - 3;
@@ -2868,6 +2926,7 @@ mod tests {
             &map_of_runs(&[(16, 256), (1024, 256), (2048, 2)]),
             &[below_the_first_run],
             ram,
+            &PanicsOver,
         )
         .unwrap();
         // A 2034-frame span: 512 bytes of bitmaps, 32544 of links, 2034 of tags.
@@ -2886,6 +2945,7 @@ mod tests {
             &map_of_runs(&[(16, 256), (1024, 256)]),
             &[],
             ram,
+            &PanicsOver,
         )
         .unwrap();
         // A 1264-frame span: 160 bitmap bytes, 20224 of links, 1264 of tags.
@@ -2902,6 +2962,7 @@ mod tests {
             &map_of_runs(&[(16, 256), (1024, 5)]),
             &[],
             ram,
+            &PanicsOver,
         )
         .unwrap();
         assert_eq!(free_runs(&a), [(16, 256)]);
@@ -2909,7 +2970,7 @@ mod tests {
 
         let lone = sim_ram(&LONE, 17);
         assert_eq!(
-            FrameAllocator::with_dma_reaches_carved(&small_map(1), &[], lone).err(),
+            FrameAllocator::with_dma_reaches_carved(&small_map(1), &[], lone, &PanicsOver).err(),
             Some(AllocError::OutOfMemory),
             "RAM that only holds its own metadata has no frame to hand out"
         );
@@ -2922,13 +2983,19 @@ mod tests {
         let wide = sim_ram(&WIDE, 1001);
         // A 985-frame span needs 5 frames of metadata; neither run has them.
         assert_eq!(
-            FrameAllocator::with_dma_reaches_carved(&map_of_runs(&[(16, 1), (1000, 1)]), &[], wide)
-                .err(),
+            FrameAllocator::with_dma_reaches_carved(
+                &map_of_runs(&[(16, 1), (1000, 1)]),
+                &[],
+                wide,
+                &PanicsOver
+            )
+            .err(),
             Some(AllocError::MetadataAllocFailed)
         );
         let narrow = sim_ram(&NARROW, 64);
         assert_eq!(
-            FrameAllocator::with_dma_reaches_carved(&small_map(512), &[], narrow).err(),
+            FrameAllocator::with_dma_reaches_carved(&small_map(512), &[], narrow, &PanicsOver)
+                .err(),
             Some(AllocError::MetadataAllocFailed)
         );
     }

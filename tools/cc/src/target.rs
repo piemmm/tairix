@@ -13,7 +13,7 @@ use std::path::Path;
 pub enum CTarget {
     /// `riscv64gc-unknown-none-elf` (the `virt` board; the first vertical).
     Riscv64,
-    /// `aarch64-unknown-none`.
+    /// `aarch64-tairix-none`.
     Aarch64,
     /// `x86_64-tairix-none`.
     X86_64,

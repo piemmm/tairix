@@ -1414,7 +1414,7 @@ a later change does not re-derive them:
   with the divisor decision hoisted off the per-channel path — the shape a
   packed `uqadd`/`uqsub` would need. `box_blur` did not move (11.29 → 11.28
   ns/px at r12), and the emitted code carries **no** vector register on either
-  the host *or* `aarch64-unknown-none`: the `u32`→`u64` reciprocal multiply per
+  the host *or* aarch64: the `u32`→`u64` reciprocal multiply per
   channel is what neither NEON nor SSE2 has an instruction for. Reverted rather
   than kept as complexity a measurement does not support. A packed blur is F.2
   intrinsics work, not an F.1 source shape.
@@ -1465,10 +1465,9 @@ the delivered set is already the same on every run.
   baseline's saturating arithmetic is defined, so it takes the baseline
   (`accel::blur_for`). Neither candidate rounds differently from the baseline
   anywhere.
-- **Structure loads and stores only, on NEON.** `aarch64-unknown-none` builds
-  with strict alignment, under which a plain vector load of a pixel or a sum is
-  split into its bytes, so the NEON candidates reach memory only through
-  `LD4`/`ST4`, which need no more than their element's alignment; `Pixel` and
+- **Structure loads and stores, on NEON.** The candidates work a channel at a
+  time, so they reach memory through `LD4`/`ST4`, which part a pixel's channels as
+  they load it and need no more than their element's alignment; `Pixel` and
   `PixelSum` are `#[repr(C)]`, so a span's bytes are its pixels and a run of
   sums its lanes.
 - **AVX2 is not taken.** SSE2 is measured first; a 256-bit candidate is added
@@ -1543,7 +1542,7 @@ against 6.10, a frosted one at 7.47 against 16.6 (5.65 against 14.1 for a drag
 frame), a translucent blit at 0.72 against 3.05, `frost_region` at 4.9 against
 9.7, `box_blur` at 7.7 against 10.6, and an opaque stack at 0.45 against 0.55.
 The NEON candidates are held by their disassembly rather than a figure: the
-bench runs on the host, and on `aarch64-unknown-none` every load and store of
+bench runs on the host, and on aarch64 every load and store of
 theirs is a single `LD4`/`ST4`.
 
 ---
@@ -1839,8 +1838,9 @@ and to a heap refusing everything (`a_bake_takes_nothing_from_the_heap`).
 A fade over the whole screen changes every pixel for as long as it runs, and it
 must not be paid for by drawing the screen again at each step.
 
-**The wallpaper's dissolve** (`userland/gui/wm/src/desktop.rs`). The session
-paints the desktop once over the arriving ground; `Compositor::dissolve_desktop`
+**The wallpaper's dissolve** (`userland/gui/wm/src/desktop.rs`). The arriving layer is
+the picture, copied where it was decoded, with the icons drawn on it by the session
+(`Paper`); one with margins is laid by the session whole. `Compositor::dissolve_desktop`
 keeps the layer on screen beside it, and a row of the desktop is then the two
 mixed (`DesktopRow::Dissolving`, `lib/raster`'s `mix_span`), inside the banded
 composite and beneath the frosts and shadows that read it. A step so paints

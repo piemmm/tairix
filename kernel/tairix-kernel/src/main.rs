@@ -84,7 +84,7 @@ mod kernel {
     }
 }
 
-// --- Freestanding production bin (`aarch64-unknown-none`) -------------
+// --- Freestanding production bin (`aarch64-tairix-none`) -------------
 //
 // `plans/PI.md` Stage P1. A thin wrapper around
 // [`tairix_kernel::aarch64::boot::boot`]: it supplies the

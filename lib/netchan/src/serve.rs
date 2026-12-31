@@ -19,8 +19,11 @@
 //!   single notify;
 //! * a **room** wake, armed only while a notify the stack's port refused for
 //!   room or for this driver's budget is owed, offers it again
-//!   ([`Notifier`]); one the kernel had no memory for is offered again on a
-//!   timed retry, the one timeout the loop parks with.
+//!   ([`Notifier`]).
+//!
+//! It parks with a timeout for two things nothing wakes it for: a notify the
+//! kernel had no memory for, and the link of a device whose interrupt does not
+//! tell of it ([`Net::link_look_ns`]).
 //!
 //! # Why the interrupt path harvests, and why it masks first
 //!
@@ -208,9 +211,19 @@ impl<N: Net> NetChannel<N> {
     }
 
     /// How long the loop may park for this channel, the room member armed
-    /// while a notify waits on room and the losses recorded. Unbounded but
-    /// for a notify waiting on kernel memory, whose retry falls due.
+    /// while a notify waits on room, the losses recorded and a link that is to
+    /// be looked at looked at. Unbounded but for the next such look, and for a
+    /// notify waiting on kernel memory, whose retry falls due.
     pub fn timeout(&mut self) -> u64 {
+        let link = self.server.watch_link(tairix_rt::clock_get);
+        if link.looked {
+            self.follow_link();
+        }
+        self.notify_timeout().min(link.wait_ns)
+    }
+
+    /// How long the loop may park for the notify owed, if any.
+    fn notify_timeout(&mut self) -> u64 {
         loop {
             // The clock is read only while a notify waits on kernel memory.
             let timeout = if self.notifier.starved() {
@@ -252,10 +265,10 @@ impl<N: Net> NetChannel<N> {
         self.harvest();
     }
 
-    /// Tell the stack of a link the device moved with no interrupt to say so
-    /// — a radio's control opening or closing its port — draining as an
-    /// interrupt would. Reads the device's facts, so a device answers them
-    /// from its own state.
+    /// Tell the stack of a link that moved with no interrupt to say so — a
+    /// radio's control opening or closing its port, a cable the PHY alone saw —
+    /// draining as an interrupt would. Reads the device's facts, so a device
+    /// answers them from its own state.
     pub fn follow_link(&mut self) {
         // Detached, the stack hears the link when it attaches.
         if self.region.is_some() && self.server.link_moved() {
@@ -460,7 +473,7 @@ pub fn serve<N: Net>(net: N, irq_handle: u64) -> i32 {
         let timeout = channel.timeout();
         let token = match tairix_rt::waitset_wait(set, timeout) {
             Ok(Some(token)) => token,
-            // A memory retry fell due, offered on the next turn.
+            // A memory retry or a look at the link fell due: the next turn's.
             Ok(None) => continue,
             Err(_) => {
                 return end(

@@ -3067,6 +3067,7 @@ dependencies = [
  "tairix-procinfo",
  "tairix-reclaim",
  "tairix-rt",
+ "tairix-theme",
  "tairix-visible",
  "tairix-vt",
 ]
@@ -3514,6 +3515,7 @@ dependencies = [
  "tairix-greeter-service",
  "tairix-itest-witness",
  "tairix-log",
+ "tairix-login",
 ]
 
 [[package]]
@@ -6732,10 +6734,12 @@ dependencies = [
  "tairix-appload",
  "tairix-display",
  "tairix-itest-boot-chassis",
+ "tairix-itest-desktop-witness",
  "tairix-itest-finisher",
  "tairix-itest-witness",
  "tairix-kernel-ipc",
  "tairix-log",
+ "tairix-login",
 ]
 
 [[package]]
@@ -10817,6 +10821,8 @@ dependencies = [
  "tairix-desktop-session",
  "tairix-devids",
  "tairix-devmatch",
+ "tairix-devmgr",
+ "tairix-discoveryd",
  "tairix-display",
  "tairix-drv-audio-bcm2711-i2s",
  "tairix-drv-audio-bcm2711-pwm",
@@ -10885,12 +10891,14 @@ dependencies = [
  "tairix-help",
  "tairix-icon",
  "tairix-image",
+ "tairix-init",
  "tairix-input",
  "tairix-itest-harness",
  "tairix-itest-witness",
  "tairix-kernel-ipc",
  "tairix-kernel-syscall",
  "tairix-log",
+ "tairix-login",
  "tairix-machines",
  "tairix-mix",
  "tairix-mkimage",

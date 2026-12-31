@@ -32,7 +32,7 @@ pub mod stream;
 pub mod streaming;
 pub mod topology;
 
-use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey};
+use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey, CLASS_BIND_PRIORITY};
 
 /// The control interface of a version 1.0 function: class audio, sub-class
 /// control, no protocol.
@@ -42,13 +42,10 @@ pub const AUDIO_CONTROL_V1: u32 = 0x01_01_00;
 /// `IP_VERSION_02_00`.
 pub const AUDIO_CONTROL_V2: u32 = 0x01_01_20;
 
-/// A class match, so a driver naming an exact device outranks it.
-const BIND_PRIORITY: u16 = 5;
-
 /// Every audio function's control interface, any vendor and product.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, AUDIO_CONTROL_V1)),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, AUDIO_CONTROL_V2)),
+    DriverBindKey::new(CLASS_BIND_PRIORITY, HwMatchKey::usb(0, 0, AUDIO_CONTROL_V1)),
+    DriverBindKey::new(CLASS_BIND_PRIORITY, HwMatchKey::usb(0, 0, AUDIO_CONTROL_V2)),
 ];
 
 /// The capability set the driver runs under, and the one its manifest

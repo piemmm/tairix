@@ -1446,8 +1446,11 @@ impl AnonHolding {
 /// Where a page of a process's anonymous memory stands for a fault on it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AnonPage {
-    /// Held: the fault backs it.
-    Held,
+    /// Held, with `pages` of them held in a row from it: the fault backs it.
+    Held {
+        /// How many, itself among them.
+        pages: u64,
+    },
     /// Taken by a release in flight, which holds it again if it fails.
     Releasing,
     /// Neither held nor being released.
@@ -1894,27 +1897,6 @@ impl Retire for SnapshotRetire<'_> {
     }
 }
 
-/// Apply `publish` to every page of the `page_count`-page region based at
-/// `base`, reporting whether all of them were published.
-///
-/// The one walk a region's mapping and its teardown share, so they can never
-/// disagree about which pages it holds. Every page is attempted, because a
-/// snapshot that refuses one delta must still receive the rest before the
-/// caller falls back; a page whose address overflows reports unpublished.
-pub(crate) fn fold_region_pages(
-    base: u64,
-    page_count: u64,
-    mut publish: impl FnMut(Page) -> bool,
-) -> bool {
-    (0..page_count).fold(true, |published, index| {
-        let page = index
-            .checked_mul(PAGE_SIZE as u64)
-            .and_then(|offset| base.checked_add(offset))
-            .and_then(|va| Page::from_addr(VirtAddr::new(va)).ok());
-        page.is_some_and(&mut publish) && published
-    })
-}
-
 impl Default for AddressSpaceRegistry {
     fn default() -> Self {
         Self::new()
@@ -2055,27 +2037,60 @@ impl AddressSpaceRegistry {
     /// on an unmap) — returning `true` when the snapshot absorbed it.
     ///
     /// This is how every caller that knows *which* pages changed publishes
-    /// them: the demand-fault resolver backs one page per fault, and a
-    /// released region drops its own pages. Updating just those entries keeps
-    /// the work O(log n) per page instead of re-freezing the whole address
-    /// space — a re-freeze walks the page table and allocates a fresh node
-    /// for every resident page of the task, which makes touching a large
-    /// mapping O(N²), tens of seconds under emulation, inside one
-    /// non-preemptible syscall. A snapshot that cannot absorb an in-place
-    /// delta (the host double), or a task with no entry, returns `false` and
-    /// the caller falls back to a full re-freeze — so this is a pure
-    /// optimisation, never a correctness dependency. The physical map is
-    /// untouched (it is the shared kernel direct map).
+    /// them. Updating just those entries costs a descent a page instead of a
+    /// re-freeze of the whole address space, which walks the page table for
+    /// every resident page of the task and makes touching a large mapping
+    /// O(N²), tens of seconds under emulation, inside one non-preemptible
+    /// syscall. A snapshot that cannot absorb an in-place delta (the host
+    /// double), or a task with no entry, returns `false` and the caller falls
+    /// back to a full re-freeze — so this is a pure optimisation, never a
+    /// correctness dependency. The physical map is untouched (it is the
+    /// shared kernel direct map).
     pub fn note_faulted_page(
         &mut self,
         task: ProcessId,
         page: Page,
         mapping: Option<(Frame, MapFlags)>,
     ) -> bool {
-        // A suspended snapshot still takes the delta, but answers `false` so
-        // its caller re-freezes it rather than leave it suspended.
+        self.note_pages(task, |space| space.apply_page_delta(page, mapping))
+    }
+
+    /// [`Self::note_faulted_page`] for each of the `page_count` pages based at
+    /// `base`, mapped as `mapping` answers: the one walk a region's mapping and
+    /// its teardown share, so they can never disagree about which pages it
+    /// holds. A page whose address overflows is one the snapshot could not
+    /// absorb.
+    pub fn note_region_pages(
+        &mut self,
+        task: ProcessId,
+        base: u64,
+        page_count: u64,
+        mut mapping: impl FnMut(Page) -> Option<(Frame, MapFlags)>,
+    ) -> bool {
+        self.note_pages(task, |space| {
+            // Every page is shown: a snapshot that refuses one must still
+            // receive the rest before the caller falls back.
+            (0..page_count).fold(true, |shown, index| {
+                let page = index
+                    .checked_mul(PAGE_SIZE as u64)
+                    .and_then(|offset| base.checked_add(offset))
+                    .and_then(|va| Page::from_addr(VirtAddr::new(va)).ok());
+                page.is_some_and(|page| space.apply_page_delta(page, mapping(page))) && shown
+            })
+        })
+    }
+
+    /// Show `task`'s snapshot what `apply` changes in it, answering whether
+    /// the snapshot is current for it. A suspended one still takes the
+    /// change, but answers `false` so its caller re-freezes it rather than
+    /// leave it suspended.
+    fn note_pages(
+        &mut self,
+        task: ProcessId,
+        apply: impl FnOnce(&mut (dyn UserAddressSpace + Send + Sync)) -> bool,
+    ) -> bool {
         match self.tasks.get_mut(&task) {
-            Some(entry) => entry.space.apply_page_delta(page, mapping) && !entry.suspended,
+            Some(entry) => apply(&mut *entry.space) && !entry.suspended,
             None => false,
         }
     }
@@ -2084,9 +2099,7 @@ impl AddressSpaceRegistry {
     /// in-place deltas, returning whether it absorbed them all; the caller
     /// re-freezes one that did not from the task's own live space.
     pub fn forget_region_pages(&mut self, task: ProcessId, base: u64, page_count: u64) -> bool {
-        fold_region_pages(base, page_count, |page| {
-            self.note_faulted_page(task, page, None)
-        })
+        self.note_region_pages(task, base, page_count, |_| None)
     }
 
     /// [`Self::forget_region_pages`] for pages whose frames are about to be
@@ -3793,7 +3806,7 @@ impl AddressSpaceRegistry {
     /// not.
     #[must_use]
     pub fn anon_region_covers(&self, task: ProcessId, va: u64) -> bool {
-        self.anon_page(task, va) == AnonPage::Held
+        matches!(self.anon_page(task, va), AnonPage::Held { .. })
     }
 
     /// Where the anonymous page at `va` stands for `task`: held, taken by a
@@ -3808,8 +3821,11 @@ impl AddressSpaceRegistry {
         let Some(holding) = self.anon_regions.get(&task) else {
             return AnonPage::Unheld;
         };
-        if holding.pages.contains(va) {
-            AnonPage::Held
+        if let Some(extent) = holding.pages.covering(va) {
+            let page = va & !(PAGE_SIZE as u64 - 1);
+            AnonPage::Held {
+                pages: (extent.end - page) / PAGE_SIZE as u64,
+            }
         } else if holding.releasing.covering(va).is_some() {
             AnonPage::Releasing
         } else {
@@ -5007,6 +5023,74 @@ mod tests {
         assert!(flags.contains(MapFlags::USER));
         // The original page is untouched.
         assert_eq!(space.translate(page(1)).expect("page 1").0, Frame(100));
+    }
+
+    #[test]
+    fn a_region_s_pages_are_each_shown_as_they_are_mapped() {
+        let mut reg = AddressSpaceRegistry::new();
+        reg.register(ProcessId(6), frozen_space(1, 100), sim())
+            .expect("registration succeeds");
+        let frame_of = |at: Page| Frame(200 + usize::try_from(at.number() % 1000).expect("small"));
+        // Page 3 is part of the region and not mapped.
+        let mapped = |at: Page| (at != page(3)).then(|| (frame_of(at), MapFlags::USER));
+        let base = page(1).start().as_u64();
+        assert!(reg.note_region_pages(ProcessId(6), base, 4, mapped));
+        let shown = |reg: &AddressSpaceRegistry, at: Page| {
+            let (space, _) = reg.resolve(ProcessId(6)).expect("registered");
+            space.translate(at).map(|(frame, _)| frame)
+        };
+        for at in [1, 2, 3, 4].map(page) {
+            assert_eq!(shown(&reg, at), mapped(at).map(|(frame, _)| frame));
+        }
+
+        // A page past the address space is not shown; the one before it is.
+        let last = Page::from_addr(VirtAddr::new(!(PAGE_SIZE as u64 - 1))).expect("aligned");
+        assert!(!reg.note_region_pages(ProcessId(6), last.start().as_u64(), 2, mapped));
+        assert_eq!(shown(&reg, last), Some(frame_of(last)));
+        assert!(
+            !reg.note_region_pages(ProcessId(7), base, 1, mapped),
+            "no such task"
+        );
+    }
+
+    /// A snapshot that refuses the first change shown it and takes the rest.
+    #[derive(Default)]
+    struct RefusesFirst {
+        refused: bool,
+        taken: Vec<Page>,
+    }
+
+    impl UserAddressSpace for RefusesFirst {
+        fn translate(&self, page: Page) -> Option<(Frame, MapFlags)> {
+            self.taken
+                .contains(&page)
+                .then_some((Frame(1), MapFlags::USER))
+        }
+
+        fn mapped_pages(&self) -> usize {
+            self.taken.len()
+        }
+
+        fn apply_page_delta(&mut self, page: Page, _: Option<(Frame, MapFlags)>) -> bool {
+            let takes = core::mem::replace(&mut self.refused, true);
+            if takes {
+                self.taken.push(page);
+            }
+            takes
+        }
+    }
+
+    #[test]
+    fn a_region_s_pages_reach_a_snapshot_that_refused_one_before_them() {
+        let mut reg = AddressSpaceRegistry::new();
+        reg.register(ProcessId(6), Box::new(RefusesFirst::default()), sim())
+            .expect("registration succeeds");
+        let base = page(1).start().as_u64();
+        let mapped = |_| Some((Frame(1), MapFlags::USER));
+        assert!(!reg.note_region_pages(ProcessId(6), base, 3, mapped));
+        let (space, _) = reg.resolve(ProcessId(6)).expect("registered");
+        let shown = [1, 2, 3].map(|n| space.translate(page(n)).is_some());
+        assert_eq!(shown, [false, true, true]);
     }
 
     #[test]
@@ -8422,7 +8506,10 @@ mod tests {
         // A release that failed puts its pages back: the holding is whole.
         reg.end_anon_release(ProcessId(2), 0x20_2000, 2, false);
         assert!(reg.anon_region_holds(ProcessId(2), 0x20_0000, 8));
-        assert_eq!(reg.anon_page(ProcessId(2), 0x20_2000), AnonPage::Held);
+        assert_eq!(
+            reg.anon_page(ProcessId(2), 0x20_2fff),
+            AnonPage::Held { pages: 6 }
+        );
         // One that went through leaves them gone, and the rest held.
         release_anon(&mut reg, ProcessId(2), 0x20_2000, 2);
         assert!(!reg.anon_region_holds(ProcessId(2), 0x20_2000, 1));

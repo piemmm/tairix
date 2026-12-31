@@ -23,9 +23,10 @@
 //! [`DESKTOP_REVEALED`]: until
 //! then the desktop is on screen but dark, so "a frame was presented" is not
 //! yet "a user can see the desktop". The record says in how many frames it came,
-//! the longest any was waited for, and how long the screen stood dark before the
-//! first, so a log tells an arrival that stuttered or kept its user waiting from one
-//! that did not, on a board nothing models. A departure never announces it; the
+//! the longest any was waited for, how long the screen stood dark before the
+//! first, and how long after it the wallpaper came, so a log tells an arrival that
+//! stuttered or kept its user waiting from one that did not, on a board nothing
+//! models. A departure never announces it; the
 //! witness says the desktop became visible, not that it stopped being. Nor does
 //! a screen still waiting for its first backdrop: the wallpaper is prepared on a
 //! worker thread, and a frame carrying the backdrop colour in its place is not
@@ -86,6 +87,8 @@ struct Steps {
     began_ns: u64,
     /// How long the screen had stood dark before the first.
     dark_ns: u64,
+    /// How long after they began the wallpaper came, or zero where it was there.
+    papered_ns: u64,
     shown: u64,
     /// The longest one was waited for after the one before, and how long after
     /// they began that wait did.
@@ -109,12 +112,13 @@ impl Steps {
         self.moving_since_ns = moving.then_some(now_ns);
     }
 
-    fn fields(&self) -> [Field<'static>; 4] {
+    fn fields(&self) -> [Field<'static>; 5] {
         [
             ("frames", self.shown),
             ("longest_us", self.longest_ns / 1000),
             ("longest_from_us", self.longest_from_ns / 1000),
             ("dark_us", self.dark_ns / 1000),
+            ("papered_us", self.papered_ns / 1000),
         ]
         .map(|(key, value)| Field {
             key,
@@ -201,6 +205,11 @@ impl ScreenFade {
     #[must_use]
     pub fn park_deadline_ns(&self, now_ns: u64, park_ns: u64, refresh: RefreshRate) -> u64 {
         park_within(park_ns, self.fade.next_frame_in(now_ns, refresh))
+    }
+
+    /// The wallpaper came at `now_ns`, into an arrival already under way.
+    pub fn papered(&mut self, now_ns: u64) {
+        self.steps.papered_ns = now_ns.saturating_sub(self.steps.began_ns);
     }
 
     /// Note whether the desktop's first backdrop is still being prepared.

@@ -76,6 +76,7 @@ use alloc::sync::Arc;
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 use tairix_drvrt::Recorder;
 use tairix_gpu::{Depth, Device};
@@ -102,13 +103,10 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
 ];
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table, the one source its signed manifest and
 /// the autoload match are built from: the V3D's node.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(V3D_COMPATIBLE),
 )];
 

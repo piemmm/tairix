@@ -192,34 +192,50 @@ pub unsafe fn physmap_slice(phys: u64, len: usize) -> Option<&'static [u8]> {
 /// is not a power of two.
 #[must_use]
 pub fn write_back(phys: u64, len: usize, line: u64) -> bool {
-    let Ok(len) = u64::try_from(len) else {
+    let (Ok(bytes), Ok(stride)) = (u64::try_from(len), usize::try_from(line)) else {
         return false;
     };
-    if !line.is_power_of_two() || !physmap_holds(phys, len) {
+    if !line.is_power_of_two() || !physmap_holds(phys, bytes) {
         return false;
     }
+    let first = phys & !(line - 1);
+    let (Ok(start), Ok(count)) = (
+        usize::try_from(physmap_virt(first)),
+        usize::try_from((phys + bytes).div_ceil(line) - first / line),
+    ) else {
+        return false;
+    };
+    flush_lines(start, stride, count);
+    true
+}
+
+/// Write the line each of `count` addresses lies in, the first `first` and each `stride`
+/// bytes past the last, back to memory and drop it from every cache. Stores before the
+/// call reach memory before any access after it.
+///
+/// The addresses are the caller's to map: the instruction takes a page fault as a load
+/// does.
+pub fn flush_lines(first: usize, stride: usize, count: usize) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
-        let stop = physmap_virt(phys + len);
-        let mut addr = physmap_virt(phys & !(line - 1));
         // SAFETY: `mfence` orders memory accesses only. The first keeps the
         // flushes below behind the stores that wrote the lines, the second
         // keeps whatever the caller does next behind the flushes.
         unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
-        while addr < stop {
-            // SAFETY: `addr` is a direct-map address below `physmap_virt(end)`,
-            // which the check above placed inside the live direct map;
-            // `clflush` writes the line back and invalidates it, changing no
-            // byte of memory.
+        let mut addr = first;
+        for _ in 0..count {
+            // SAFETY: `clflush` writes the line back and invalidates it, changing no
+            // byte of memory, at an address the caller has mapped.
             unsafe {
                 core::arch::asm!("clflush [{}]", in(reg) addr, options(nostack, preserves_flags));
             }
-            addr += line;
+            addr = addr.wrapping_add(stride);
         }
         // SAFETY: as the fence above.
         unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
     }
-    true
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    let _ = (first, stride, count);
 }
 
 /// `true` when the part maps 1 GiB pages at PDPT level (CPUID

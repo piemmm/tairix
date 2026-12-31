@@ -10,9 +10,11 @@
 //! one per region.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_collections::{OrderedMap, TryReserveError};
 use tairix_util::fallible;
+use tairix_writeback::RUN_BYTES;
 
 use crate::header::HEADER_LEN;
 
@@ -159,6 +161,22 @@ impl BlockCache {
         self.entries.get(&page).map(|e| e.payload.as_slice())
     }
 
+    /// The resident pages holding unwritten changes that lie against `page` and one
+    /// another, `page` among them: what one request writes back with it, no more
+    /// than a request carries.
+    pub(crate) fn dirty_run(&self, page: u64) -> Range<u64> {
+        let most = (RUN_BYTES / (HEADER_LEN + self.payload_len)) as u64;
+        let dirty = |page: u64| self.entries.get(&page).is_some_and(|entry| entry.dirty);
+        let mut run = page..page + 1;
+        while run.end - run.start < most && dirty(run.end) {
+            run.end += 1;
+        }
+        while run.end - run.start < most && run.start > 0 && dirty(run.start - 1) {
+            run.start -= 1;
+        }
+        run
+    }
+
     /// Lowest-address resident page holding unwritten changes.
     pub(crate) fn first_dirty(&self) -> Option<u64> {
         self.entries
@@ -235,6 +253,26 @@ mod tests {
         let (page, dirty) = cache.eviction_candidate().expect("full");
         assert_eq!(page, 0);
         assert!(dirty);
+    }
+
+    /// A page is written back with the changed ones that lie against it on either side,
+    /// up to the first that has none, and no more than one request carries.
+    #[test]
+    fn a_page_is_written_back_with_the_changed_ones_beside_it() {
+        let mut cache = BlockCache::new(BS);
+        for page in (0..3).chain(5..9).chain(20..60) {
+            cache.insert_dirty(page, Vec::new()).expect("room");
+        }
+        cache.mark_written(7);
+        assert_eq!(cache.dirty_run(1), 0..3, "from the first page of all");
+        assert_eq!(cache.dirty_run(5), 5..7);
+        assert_eq!(cache.dirty_run(6), 5..7);
+        assert_eq!(cache.dirty_run(8), 8..9);
+        let most = (RUN_BYTES / BS) as u64;
+        assert_eq!(cache.dirty_run(20), 20..20 + most);
+        assert_eq!(cache.dirty_run(59), 60 - most..60, "laid from its end down");
+        let small = BlockCache::new(512);
+        assert_eq!(small.dirty_run(4), 4..5, "one alone");
     }
 
     #[test]

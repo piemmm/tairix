@@ -1342,6 +1342,20 @@ impl<S: DirectorySource> Desktop<S> {
     /// nowhere else.
     pub fn text_landed(&self, layout: &GridView, damage: &mut Region) {
         self.halos.set(Halos::default());
+        self.mark_icons(layout, damage);
+    }
+
+    /// Add to `damage` everywhere the desktop draws over its ground: the shown icons,
+    /// and the band a drag is drawing.
+    pub fn mark_drawn(&self, layout: &GridView, damage: &mut Region) {
+        self.mark_icons(layout, damage);
+        if let Some(band) = self.band() {
+            damage.add(band);
+        }
+    }
+
+    /// Add every shown icon to `damage`.
+    fn mark_icons(&self, layout: &GridView, damage: &mut Region) {
         for (_, rect) in self.shown(layout).bottom_up() {
             damage.add(rect);
         }

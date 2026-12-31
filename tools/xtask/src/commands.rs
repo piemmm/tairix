@@ -77,6 +77,7 @@ mod spirv;
 mod static_mut;
 mod supply_chain;
 mod target_clippy;
+mod transcript;
 mod unicode;
 mod wasm_tests;
 
@@ -2211,7 +2212,7 @@ enum KernelBoots {
 }
 
 impl KernelBuild {
-    const TRIPLE: &str = "aarch64-unknown-none";
+    const TRIPLE: &str = PieArch::Aarch64.target_triple();
 
     /// The kernel the flashable image of `profile` carries.
     fn image(ctx: &Context, profile: tairix_mkimage::ImageProfile) -> Self {
@@ -2243,7 +2244,8 @@ impl KernelBuild {
         let mut cmd = ctx.cargo();
         cmd.args(["build", "--locked"])
             .args(cargo_profile(self.profile).args())
-            .args(["-p", KERNEL_PACKAGE, "--target", Self::TRIPLE])
+            .args(["-p", KERNEL_PACKAGE])
+            .args(tairix_itest_harness::pie::cargo_target_args(Self::TRIPLE))
             .arg("--target-dir")
             .arg(&self.target_dir)
             .args(kernel_diag_feature_args(self.profile))
@@ -3544,10 +3546,12 @@ mod tests {
                     let at = args.iter().position(|arg| *arg == flag).expect("named");
                     Path::new(args[at + 1])
                 };
+                // Cargo names a spec's directory for the file's stem.
+                let target = after("--target").file_stem().expect("a target");
                 assert_eq!(
                     build.elf(),
                     after("--target-dir")
-                        .join(after("--target"))
+                        .join(target)
                         .join(cargo_profile(profile).dir())
                         .join(after("-p"))
                 );

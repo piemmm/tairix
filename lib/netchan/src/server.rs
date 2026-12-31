@@ -53,8 +53,19 @@ use tairix_abi::driver::net_ring::{FrameRings, LinkReport, RingGeometry, Service
 use tairix_abi::driver::BufferClass;
 use tairix_abi::net::from_network_stack;
 use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
+use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::{Errno, Origin, ProcId};
 use tairix_net::rxfilter::RxClassifier;
+
+/// What [`NetChannelServer::watch_link`] did, and when it is next wanted.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LinkWatch {
+    /// The device's link was looked at.
+    pub looked: bool,
+    /// How long until it is to be again, in nanoseconds; [`NO_TIMEOUT_NS`]
+    /// where it never is.
+    pub wait_ns: u64,
+}
 
 /// What a driver's drain loop should do next, given the service report it
 /// just saw.
@@ -311,6 +322,9 @@ pub struct NetChannelServer<N: Net> {
     reported: LinkReport,
     /// The pre-filter count the last service reported.
     reported_filtered: u64,
+    /// When the device's link is next to be looked at, once it has been asked
+    /// for.
+    look_due_ns: Option<u64>,
     /// The receive pre-filter the harvest path applies. Until the stack
     /// publishes an address set this admits everything, so nothing is ever
     /// dropped for want of a policy.
@@ -327,6 +341,7 @@ impl<N: Net> NetChannelServer<N> {
             // default: a device that cannot sense its link reports `Up`.
             reported: LinkReport::default(),
             reported_filtered: 0,
+            look_due_ns: None,
             filter: RxClassifier::new(RxFilterPolicy::admit_all()),
         }
     }
@@ -513,9 +528,40 @@ impl<N: Net> NetChannelServer<N> {
         self.reported
     }
 
+    /// Look at the link of a device whose interrupt does not tell of it, once it
+    /// is time to by the clock `now_ns` reads. The clock is read for no other
+    /// device.
+    pub fn watch_link(&mut self, now_ns: impl FnOnce() -> u64) -> LinkWatch {
+        let Some(every_ns) = self.net.link_look_ns() else {
+            return LinkWatch {
+                looked: false,
+                wait_ns: NO_TIMEOUT_NS,
+            };
+        };
+        let now_ns = now_ns();
+        let due_ns = *self
+            .look_due_ns
+            .get_or_insert(now_ns.saturating_add(every_ns));
+        if now_ns < due_ns {
+            return LinkWatch {
+                looked: false,
+                wait_ns: due_ns - now_ns,
+            };
+        }
+        // A fault has nowhere to be reported from here: the next service meets
+        // it, and answers it.
+        let _ = self.net.look_at_link();
+        let wait_ns = self.net.link_look_ns().unwrap_or(every_ns);
+        self.look_due_ns = Some(now_ns.saturating_add(wait_ns));
+        LinkWatch {
+            looked: true,
+            wait_ns,
+        }
+    }
+
     /// Whether the device's facts state a link other than the one the stack
-    /// last heard: a radio's control moves its port with no service to
-    /// report it.
+    /// last heard: a radio's control moves its port, and a [look at
+    /// it](Self::watch_link) finds it moved, with no service to report it.
     #[must_use]
     pub fn link_moved(&self) -> bool {
         self.net

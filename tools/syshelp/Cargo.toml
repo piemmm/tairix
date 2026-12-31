@@ -20,14 +20,15 @@ path = "src/lib.rs"
 walk = []
 # The shipped sounds' authoring contract (`sound`), host-only: the encoder
 # holds a master to it, and the guest fixture never decodes a sound.
-sound = ["dep:tairix-abi", "dep:tairix-sound", "dep:tairix-soundtheme"]
+sound = ["dep:tairix-sound", "dep:tairix-soundtheme"]
 
 # `no_std`, so the host image builder and the freestanding QEMU image fixture
 # consume it unchanged. The partition-table encoder is the one both disk
-# authors lay their MBR through.
+# authors lay their MBR through, and the ABI names the stores a boot reads
+# first.
 [dependencies]
+tairix-abi = { path = "../../lib/abi", version = "=0.0.0" }
 tairix-partition = { path = "../../lib/partition", version = "=0.0.0" }
-tairix-abi = { path = "../../lib/abi", version = "=0.0.0", optional = true }
 tairix-sound = { path = "../../lib/sound", version = "=0.0.0", optional = true }
 tairix-soundtheme = { path = "../../lib/soundtheme", version = "=0.0.0", optional = true }
 

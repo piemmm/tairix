@@ -370,6 +370,13 @@ tairix-colour = { path = "../../lib/colour", version = "=0.0.0", features = ["te
 # surface against the one shared definition of each — never a hand-copied
 # literal (plans/APPWIN.md AW3/AW5, plans/NEW-TASKBAR.md T5).
 tairix-desktop-session = { path = "../../userland/gui/session", version = "=0.0.0" }
+# The records a boot's transcript is held to: what the device manager handed each
+# service and when the service manager started one, and the errors of the login
+# and discovery services that some verticals provoke.
+tairix-devmgr = { path = "../../userland/system/devmgr", version = "=0.0.0", default-features = false }
+tairix-init = { path = "../../userland/system/init", version = "=0.0.0" }
+tairix-login = { path = "../../userland/session/login", version = "=0.0.0" }
+tairix-discoveryd = { path = "../../userland/net/discoveryd", version = "=0.0.0", default-features = false }
 # The login screen's readiness message, which a vertical logging in through it
 # waits on before typing.
 tairix-greeter-service = { path = "../../userland/session/greeter", version = "=0.0.0", default-features = false }

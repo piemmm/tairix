@@ -73,7 +73,10 @@ use tairix_abi::driver::audio_ring::PcmRing;
 use tairix_abi::driver::virtio::VirtioHost;
 use tairix_abi::driver::BufferClass;
 use tairix_abi::time::{MonotonicClock, Time64, NANOS_PER_SEC_U64};
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey,
+    EXACT_BIND_PRIORITY,
+};
 use tairix_virtio::{
     BounceBuffer, ChainSegment, Direction, RequestQueue, SplitQueue, Status, Transport, UsedToken,
     VirtioError, TRANSPORT_FEATURES,
@@ -87,13 +90,6 @@ pub const VIRTIO_SND_DEVICE_ID: u32 = 25;
 
 /// Per-driver `DriverHandle` marker returned by [`register`].
 const REGISTER_HANDLE_MARKER: u64 = 0x5653_4E44_0000_0001; // "VSND"
-
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// A virtio device-id match is exact — the discovered node's probed device id
-/// either is `virtio-snd` or it is not — so it ranks at the exact-match tier
-/// alongside the other concrete-identity drivers.
-const BIND_PRIORITY: u16 = 10;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the register window, the period buffers, the device interrupt, the mixer's
@@ -118,7 +114,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// transport detail: the same driver binds the device however it is attached,
 /// because the bus-agnostic transport abstracts the bus.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     HwMatchKey::virtio(VIRTIO_SND_DEVICE_ID),
 )];
 

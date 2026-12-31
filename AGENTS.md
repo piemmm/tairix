@@ -31,7 +31,10 @@ Do not "just make it work".**
   - `x86_64-tairix-none` (BIOS + UEFI PCs) — a first-party hard-float target
     spec in `.cargo/`, because rustc's `x86_64-unknown-none` is soft-float and
     a target's float ABI cannot be changed through `-C target-feature`
-  - `aarch64-unknown-none` (Raspberry Pi 3/4/5, generic ARMv8)
+  - `aarch64-tairix-none` (Raspberry Pi 3/4/5, generic ARMv8) — a first-party
+    target spec in `.cargo/`, because rustc's `aarch64-unknown-none` forbids any
+    memory access not aligned to its width, which every ARMv8 core may make once
+    translation is on, as it is before any Rust runs
   - `riscv64gc-unknown-none-elf` (QEMU virt, SiFive boards)
   - `wasm32-unknown-unknown` (browser, Chrome-class environment)
 - **Focus:** Security, correctness, performance, multi-user, multi-core,
@@ -551,6 +554,7 @@ tairix/
 ├── deny.toml            # License + advisory rules for `cargo deny`.
 ├── supply-chain.toml    # Supply-chain pin/audit policy.
 ├── .cargo/config.toml   # Per-target build settings.
+├── .cargo/aarch64-tairix-none.json  # First-party aarch64 target spec: unaligned access allowed.
 ├── .cargo/x86_64-tairix-none.json  # First-party hard-float x86_64 target spec.
 │
 ├── kernel/              # The microkernel. One crate per architecture-neutral

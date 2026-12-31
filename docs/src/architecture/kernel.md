@@ -42,7 +42,7 @@ break the boot-timeline they key off (`AGENTS.md` §5.4, §2.4).
 |---|---------|---------------------------------------------------------------------------------------|
 | 0 | —       | `BootStarted` event emitted; `BootInfo::validate` runs.                               |
 | 1 | `log`   | `tairix_log::set_max_level(boot.log_level)`.                                          |
-| 2 | `mem`   | The end of the bootstrap heap boot will not need joins the memory map as usable RAM; the early-boot RAM self-test (`tairix_kernel_core::memtest`, drawing the `TAIRiX <version> <RAM>MiB` line on the boot console) proves every usable region before it is trusted, halting on a fault; then `tairix_kernel_mem::FrameAllocator::new(&boot.memory_map)`. See [the memory page](./memory.md#1a-early-boot-ram-self-test-ramtest). |
+| 2 | `mem`   | The end of the bootstrap heap boot will not need joins the memory map as usable RAM; all of RAM is told apart (`tairix_kernel_core::memtest`, drawing the `TAIRiX <version> <RAM>MiB` line on the boot console) before anything is kept in it, halting on a fault; then `tairix_kernel_mem::FrameAllocator`, which proves each 2 MiB before it is first handed out, CPUs with nothing to run the rest. See [the memory page](./memory.md#1a-ram-self-test-ramtest). |
 | 3 | `sec`   | `boot.identity.verify(boot.audit_sink)` → `IdentityTable`.                            |
 | 4 | `sched` | `crate::sched::Scheduler::new(boot.scheduler_config, Arc::clone(&boot.arch))` — the build-time-selected policy (§17.1). |
 | 5 | `irq`   | `arch.irq_routing()` returns the architecture-installed `IrqRouting`; the kernel core builds `tairix_kernel_irq::IrqTable::new(routing.max_line)` and stores `routing.controller` in `KernelState`. Immediately after the leak, `arch.install_irq_dispatch(&state.irq)` publishes the `'static` table reference into the arch port's external-IRQ dispatcher slot (Stage 4.D Item 2-tail.2). |
@@ -942,7 +942,11 @@ completed-input marker off the tail) followed by a blank line, so the login
 `Username:` that follows is cleanly separated.
 
 While the Supervisor window waits, a separate kernel task reads what the root
-mount will read (`root_mount::prefetch_root`, `plans/NEW-SUPERVISOR.md`). Its
+mount will read (`root_mount::prefetch_root`, `plans/NEW-SUPERVISOR.md`). It and
+every program asked for ahead of its launch wait first for console 0's key source, or
+5 s for one that may never come (`AppStore::hold_ahead`, `await_ahead`): the window
+opens with that source and the boot goes on behind it, so its drivers have the disk to
+themselves. The prefetch's
 admission is recorded with its task (`4182` `ROOT_PREFETCH_ADMITTED`) and its
 end with how long it ran (`4183` `ROOT_PREFETCH_FINISHED`, `elapsed_ms`), so a
 boot log shows whether it overlapped the `/System` readers it shares the disk
@@ -1027,7 +1031,7 @@ stays at 3.3 V, so DMA and 1.8 V signalling are proven on metal.
 
 `DRIVER_STORE_SCANNED` reports the boot-time enumeration of the
 `/System/Drivers/` signed-driver store
-(`tairix_kernel_core::driver_store::enumerate_driver_store`, `AGENTS.md`
+(`tairix_kernel_core::driver_store::StoreWalk`, `AGENTS.md`
 §18.3 / §18.6, `plans/PI.md` P10 Stage 4.HW item 5 / design B). Mirroring
 the users-database read, it walks a mounted volume's `FilesystemRead` +
 `FilesystemSecurity` driver under the uid-0 bootstrap identity (no §5.1
@@ -1036,9 +1040,11 @@ bypass), starting at a `store_root` taken relative to that volume's own root
 `/Drivers`, on the design-B read-only `/System` volume scanned before
 unlock), collecting the `Run` image of every bundle beneath it — a bundle's
 other files, its `Firmware/` among them, are never taken for an image — the
-candidate paths the user-space scan
-(`tairix_drvhost::store::scan_store`) reads, bind-decodes, and hands to the
-`devmgr` autoloader. It only finds paths; it never reads, parses, or trusts
+candidate paths the scan
+(`tairix_drvhost::store::DriverStore::scan`) reads, bind-decodes, and hands to the
+`devmgr` autoloader. It gives a folder of the store at a time, those of the drivers a
+boot goes on from first, so that they are scanned before the rest is looked for. It
+only finds paths; it never reads, parses, or trusts
 a bundle — the load gate (`tairix_drvhost::Host::load`) verifies a bundle
 only when it wins a node (§18.6). The walk is bounded
 (`MAX_STORE_DEPTH` / `MAX_STORE_DRIVERS`, §24.4) and fail-closed: a missing

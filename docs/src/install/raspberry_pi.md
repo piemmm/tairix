@@ -40,7 +40,9 @@ graphics assets — icon masters, wallpapers and cursor sets — planted under
 `/System/Graphics` (`AGENTS.md` §16.2, §10). All of it is discovered from its
 own on-disk sources at build time (`tools/syshelp`) and planted by one shared
 walk, so a new help document, resource or graphics asset ships without
-editing the image builder. Each asset is validated against its own family's
+editing the image builder. The walk plants the drivers first and the services
+next, each settled on the medium before the next: a boot reads those before
+anything else, and what is read together then lies together. Each asset is validated against its own family's
 contract as it is discovered, so an unresolvable name or an over-large file
 fails the image build closed rather than shipping artwork that would silently
 render as a fallback glyph or never be offered.

@@ -218,7 +218,7 @@ pub(crate) mod test_store;
 mod reclaim_integration_tests;
 
 pub use appspawn::{
-    app_error_errno, bundle_run_path, AnchorVerifier, AppStore, BundleRunPath, FsBundleStore,
+    app_error_errno, bundle_run_path, AnchorVerifier, AppStore, BundleRunPath, FsBundleStore, Pace,
 };
 pub use aspace::{AddressSpaceRegistry, AspaceError, StackSpan};
 pub use audit::AuditEvent;
@@ -243,9 +243,8 @@ pub use dispatch_slot::{
     UserFaultOutcome,
 };
 pub use driver_store::{
-    enumerate_driver_store, DriverImageError, DriverImageReader, DRIVER_STORE_PATH,
-    MAX_DRIVER_IMAGE_LEN, MAX_STORE_DEPTH, MAX_STORE_DRIVERS, SYSTEM_VOLUME_DEFAULTS_PATH,
-    SYSTEM_VOLUME_STORE_PATH,
+    DriverImageError, DriverImageReader, StoreWalk, DRIVER_STORE_PATH, MAX_DRIVER_IMAGE_LEN,
+    MAX_STORE_DEPTH, MAX_STORE_DRIVERS, SYSTEM_VOLUME_DEFAULTS_PATH, SYSTEM_VOLUME_STORE_PATH,
 };
 pub use filemap::{FileMap, NullFileMap, NULL_FILE_MAP};
 pub use forever::forever;
@@ -278,6 +277,7 @@ pub use kthread::{
 };
 pub use kthread_irq::{CooperativeYield, KthreadIrqWaiter};
 pub use launch_cache::LaunchCache;
+pub use launch_load::FirstRead;
 pub use live_producer::{LiveDmaAlloc, LiveMemMap, LiveMmioMap, LiveSharedMem};
 pub use memmap::{MemMap, NullMemMap, NULL_MEM_MAP};
 pub use msimux::{MsiMuxLines, MsiMuxLinesError};

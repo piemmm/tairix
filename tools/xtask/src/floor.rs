@@ -195,9 +195,7 @@ pub fn base_rustflags(triple: &str) -> &'static [&'static str] {
             "-C",
             "force-frame-pointers=yes",
         ],
-        "aarch64-unknown-none" | "riscv64gc-unknown-none-elf" => {
-            &["-C", "force-frame-pointers=yes"]
-        }
+        "aarch64-tairix-none" | "riscv64gc-unknown-none-elf" => &["-C", "force-frame-pointers=yes"],
         // wasm32 and any other triple carry no base rustflags.
         _ => &[],
     }
@@ -296,7 +294,7 @@ mod tests {
             target_cpu: Some("cortex-a72"),
             target_features: &["+aes", "+sha2"],
             rationale: "test",
-            triple: "aarch64-unknown-none",
+            triple: PieArch::Aarch64.target_triple(),
         };
         assert_eq!(
             floor.floor_tokens(),
@@ -318,7 +316,7 @@ mod tests {
             target_cpu: None,
             target_features: &["+crc"],
             rationale: "test",
-            triple: "aarch64-unknown-none",
+            triple: PieArch::Aarch64.target_triple(),
         };
         assert_eq!(
             floor.rustflags(),
@@ -338,6 +336,48 @@ mod tests {
             floor.encoded_rustflags(),
             "-C\u{1f}force-frame-pointers=yes"
         );
+    }
+
+    /// The lines of a target spec, each without the comma what follows it
+    /// decides.
+    fn spec_lines(spec: &str) -> Vec<&str> {
+        spec.lines()
+            .map(|line| line.trim().trim_end_matches(','))
+            .collect()
+    }
+
+    /// The aarch64 spec is rustc's own but for the feature that forbids any
+    /// access at an address not aligned to its width, and for what describes
+    /// it.
+    #[test]
+    fn the_aarch64_spec_is_rustcs_own_without_its_alignment_rule() {
+        let out = std::process::Command::new("rustc")
+            .args(["-Zunstable-options", "--print", "target-spec-json"])
+            .args(["--target", "aarch64-unknown-none"])
+            .output()
+            .expect("run rustc --print target-spec-json");
+        assert!(
+            out.status.success(),
+            "rustc --print target-spec-json: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let theirs = String::from_utf8_lossy(&out.stdout);
+        let ours = std::fs::read_to_string(PieArch::Aarch64.cargo_target_spec())
+            .expect("the first-party spec");
+        let ours = spec_lines(&ours);
+        let dropped: Vec<&str> = spec_lines(&theirs)
+            .into_iter()
+            .filter(|line| !ours.contains(line))
+            .collect();
+        assert_eq!(
+            dropped,
+            [
+                r#""features": "+v8a,+strict-align,+neon""#,
+                r#""description": "Bare ARM64, hardfloat""#,
+                r#""tier": 2"#,
+            ]
+        );
+        assert!(ours.contains(&r#""features": "+v8a,+neon""#));
     }
 
     /// Whether building for `floor` lets the compiler emit VEX encodings.

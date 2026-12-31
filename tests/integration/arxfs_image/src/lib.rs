@@ -423,7 +423,8 @@ pub fn build_users_root_image_keyed(
     let text = users_db_text().map_err(|_| DriverError::Unsupported)?;
     let groups_text = groups_db_text().map_err(|_| DriverError::Unsupported)?;
     let dev = VecBlock::new(sectors);
-    let mut fs = ARXFS::format(dev, INODE_COUNT, keying, &mut FixtureEntropy { next: 1 })?;
+    let mut fs =
+        ARXFS::format(dev, INODE_COUNT, keying, &mut FixtureEntropy { next: 1 })?.for_author()?;
     let root = fs.root();
     for name in tairix_abi::stored_root_entries() {
         let node = fs.create(root, name.as_bytes(), NodeKind::Directory, &SYSTEM_DIR)?;
@@ -551,11 +552,9 @@ fn own_home_document(
     fs.set_security(node, HOME_FILE)
 }
 
-/// Re-export of the single store-planting helper. The
-/// definition lives in the arxfs driver (`tairix_drv_fs_arxfs`) so the
-/// image builder (`tools/mkimage`) and these fixtures share one routine that
-/// gives the autoload scan an identical on-disk shape.
-pub use tairix_drv_fs_arxfs::plant_nested_file;
+/// The driver's own planting helpers, which the image builder (`tools/mkimage`)
+/// lays a volume out with too, so the autoload scan finds one on-disk shape.
+pub use tairix_drv_fs_arxfs::{plant_nested_file, plant_nested_folder};
 
 impl VecBlock {
     /// Consume the device, yielding its raw image bytes.

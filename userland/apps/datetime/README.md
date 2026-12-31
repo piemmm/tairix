@@ -39,5 +39,4 @@ so a refused change is an answer the dialog states, never a failure it hides.
 chooser's rows and the window: its layout under every theme, ladder and scale,
 the keyboard's walk, network time taking the hand-set controls away, a chosen
 day and a typed time made the user's own and set, and the damage a tick
-reports. The freestanding `Run` body is linted with
-`cargo clippy -p tairix-datetime --target aarch64-unknown-none -- -D warnings`.
+reports. The freestanding `Run` body is linted with `cargo xtask clippy`.

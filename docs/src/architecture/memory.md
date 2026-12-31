@@ -160,22 +160,43 @@ permanently while `free_frames` still reports plenty. It stays marked
 reserved, exactly like firmware-reserved RAM, and is excluded from
 `usable_frames`.
 
-## 1a. Early-boot RAM self-test (`ramtest`)
+## 1a. RAM self-test (`ramtest`)
 
-Before the frame allocator hands out a single frame, the kernel proves the
-installed RAM actually stores what is written to it. `kernel/mem`'s
-architecture-neutral [`ramtest`] engine walks every **usable** region of the
-[`BootMemoryMap`] through the port's direct [`PhysMap`] (§3b) and, on the
-first mismatch, returns a `RamFault` naming the physical address. The
-kernel-core half (`tairix_kernel_core::memtest`) drives it during the
-`Phase::Mem` boot step and shows the result on the boot console.
+The kernel proves that the installed RAM stores what is written to it before it
+keeps anything there. `kernel/mem`'s architecture-neutral [`ramtest`] engine writes
+and reads back **usable** RAM of the [`BootMemoryMap`] through the port's direct
+[`PhysMap`] (§3b), and a mismatch is a `RamFault` naming the physical address. It
+is used in two steps:
 
-It runs *before* `FrameAllocator::new` on purpose: usable regions are, by
-definition, RAM nothing is using yet (the kernel image, its stack, the boot
-page tables and the device tree all sit in reserved regions), so the test may
-write to them freely. It is a **boot sanity check, not an exhaustive march
-test** — it must finish in a couple of seconds on many gigabytes — so it does
-not touch every byte and does not scrub whole regions. The few cells it does
+- **All of RAM is told apart** in the `Phase::Mem` boot step, before the frame
+  allocator exists (`ramtest::prove_apart`, driven by `tairix_kernel_core::memtest`):
+  a stamp in the first word of every 2 MiB, read back once the last is written, so
+  memory that answers at two addresses — a machine that reports more than it has, or
+  an address line broken above 2 MiB — shows one stamp in another's place. It costs a
+  word per 2 MiB, and the `TAIRiX <version> <RAM>MiB` line is drawn once it passes.
+- **Each 2 MiB section is proven before a frame of it is first handed out**, whatever
+  has it proven first (`frame::proof`): a draw proves the sections it takes from, and
+  a CPU with nothing to run asks for the next before it waits
+  (`FrameAllocator::prove_next`), returning to the scheduler after each. So a boot
+  does not wait for the whole of RAM to be read, which on a large machine takes
+  minutes, and nothing is ever kept in memory that was not.
+
+A section owed its proof has never had a frame handed out, so every usable frame of it
+is free and may be written. An idle CPU takes a whole section out of the free lists
+while it proves it, so the pool serves others meanwhile; its frames still count as
+free, and a draw that finds no memory while one is out waits for it rather than be
+refused. A section only partly usable, and one a draw meets, is proven under the
+pool's lock, a tenth of a millisecond on a small machine. What the pool's own metadata
+lies in is proven before that is laid. Once nothing is left the totals are recorded
+(`4005`), with RAM the direct map does not reach counted as `unreachable_bytes`: left
+untested, never called proven.
+
+A fault, however late it is met, ends the machine: the failing MiB is drawn in red
+with the address and the mismatch, on the screen whoever had it, and every CPU is
+stopped.
+
+It is a **sanity check, not an exhaustive march test** — a draw waits for it — so it
+does not touch every byte and does not scrub whole regions. The few cells it does
 write are restored to zero, and the allocator takes nothing about RAM it has
 never handed out for granted: a frame's first drawer clears it (§1).
 
@@ -189,74 +210,62 @@ self-test would write into the live tree and the later root-storage bind and dev
 discovery would find it unreadable — the concrete failure this reservation
 prevents.
 
-Two complementary passes (after Michael Barr, *"Software-Based Memory
-Testing"*, 2000) are applied to each progress-sized window:
+Two passes (after Michael Barr, *"Software-Based Memory Testing"*, 2000) prove a
+section:
 
-- a whole-window **address-line** test that stamps offset 0 and every
+- an **address-line** test of its first page, which stamps offset 0 and every
   power-of-two offset with its own marker and reads them all back, catching
   an address bit that is stuck or shorted (a write that lands in the wrong
-  cell) in `O(log n)` accesses — the textbook quick address-line walk,
-  covering the address decode across the full span, and
+  cell), and
 - a sampling **device** test that proves **one word per 4 KiB** holds both a
-  `1` and a `0` (writing `0xAA…` then its complement `0x55…` and reading each
-  back), catching a stuck data bit, row, column, or bank.
+  `1` and a `0` (writing a marker then its complement and reading each
+  back), catching a stuck data bit, row, column, or bank. No two pages' markers
+  are alike and all of a section's are written before any is read, so two pages
+  that share a cell are caught as well.
 
 The device test deliberately does **not** touch every cell — that is the
-`O(all bytes)` write-back-and-verify cost this boot check exists to avoid.
+`O(all bytes)` write-back-and-verify cost this check exists to avoid.
 The faults that occur in practice — a stuck cell, row, column, or bank — span
 far more than 4 KiB and are hit by the sample many times over; the coverage
 traded away is a lone single-cell fault that falls between two samples, which
-is `memtest86`'s job, not the boot path's. Only the address pass's handful of
-offsets and the device pass's periodic sample (one word per page) are ever
-written, read, or flushed, so the whole test costs
+is `memtest86`'s job. So the whole test costs
 `O(usable_bytes / sample_interval)` cache-line accesses rather than
-`O(usable_bytes)` — the difference between a few seconds and many minutes on a
-large machine, quicker still on real silicon than under QEMU/TCG.
+`O(usable_bytes)`. A draw may wait for it, so its inner loops are the window's
+own (`WordWindow`'s operations on a run of cells): one bounds check a run, then
+nothing for a cell but the store, the eviction or the load it is there for, and
+the time goes to the memory's own round trips.
 
 **Defeating the cache.** Reads and writes go through the *cacheable* direct
 map, so a naive write-then-read could be served from the CPU cache and never
-reach the DRAM cell under test. Before reading sampled cells back the engine
-flushes just their cache lines via [`PhysMap::clean_invalidate_each`], which
-writes the dirty lines back to DRAM and drops the cached copies, so each read
-observes what the DRAM actually holds — per-word flushes, never a
-whole-window one that would pay to write back RAM the test never reads. The
-cells are driven and flushed 64 at a time under one barrier: on aarch64 a
+reach the DRAM cell under test. Before reading cells back the engine has just
+their cache lines written back and dropped (`PhysMap::evict_strided`: `dc civac`
+on aarch64, `clflush` on x86_64), so each read
+observes what the DRAM actually holds. That is asked apart from the clean a
+device needs, which on an I/O-coherent port is rightly nothing. The
+cells are evicted 128 at a time under one barrier: a
 barrier waits out every write-back before it, so one per sampled page
-serialised a DRAM round trip per page, where a batch overlaps them. On an
-I/O-coherent host or the `SimPhysMap` test double the flush is a documented
-no-op and the model is identical, which is what makes the engine fully
-host-testable (healthy RAM, an injected stuck-low/stuck-high bit, and a
-shorted address line are all exercised on the host).
+would serialise a DRAM round trip per page, where a run overlaps them. A port
+with no instruction for it — riscv64, whose cache-block extension the port does
+not yet use — reads back no more than its caches hold, and the boot record says
+so (`read_from`). The engine is fully
+host-testable over a window whose cache hides what is written until it is
+evicted (healthy RAM, a stuck-low or stuck-high bit, a shorted address line and
+memory there twice over are all exercised on the host).
 
-**What it could not reach.** A span the direct map does not cover is left
-untested rather than trusted, so a run reports two totals: the bytes
-`verified` and the bytes left `unreachable`. The console counter cannot show
-the difference — it settles on the machine's advertised size either way — so
-the totals go to the log as `KERNEL_RAM_SELF_TEST`, at `Warn` when anything
-was unreachable, because a kernel that cannot address some of its own RAM by
-pointer will fail closed on every consumer that draws such a frame. Frame
-zero is skipped, exactly as the frame allocator never enrols it: under an
-identity map it translates to the null pointer, so a window that began
-there would fail to map and take the whole first chunk of low RAM with it.
+**What it could not reach.** The two totals are recorded as
+`KERNEL_RAM_SELF_TEST`, at `Warn` when anything was unreachable, because a kernel
+that cannot address some of its own RAM by pointer will fail closed on every
+consumer that draws such a frame. Frame zero is left out, exactly as the frame
+allocator never enrols it.
 
-**On the console.** The `TAIRiX <version> <RAM>MiB` identity line is drawn
-here — the figure starts at zero and climbs to the installed total in
-**yellow** while the test is still running (RAM being verified but not yet
-proven), then, once every region has passed, settles on the installed figure
-redrawn in **light green**. The engine reports progress every couple of MiB,
-but the driver coalesces those into at most a few hundred in-place redraws
-spread across installed RAM, so the counter animates just as smoothly on
-256 MiB as on 64 GiB without thousands of framebuffer blits dominating the
-test's run time. It is drawn on *every* boot console — the framebuffer screen and the
+**On the console.** The `TAIRiX <version> <RAM>MiB` identity line is drawn as soon
+as all of RAM has been told apart, its figure the installed total in **light
+green**. It is drawn on *every* boot console — the framebuffer screen and the
 serial line alike — so a headless boot shows the same line a graphical one
 does; when a port makes the framebuffer its sole console and keeps the UART
 for the debug log alone (the aarch64 `VIDEO_ONLY_CONSOLES` case), the line
 lands on that one console, i.e. the screen. Userland `init` adds only the
-processor line beneath it and never repeats the version or RAM figure. A
-detected fault redraws the number in
-**red** as the MiB offset of the failing location, prints a diagnostic
-naming the physical address and the mismatch, and **halts the boot**: TAIRiX
-never runs on memory it could not trust (fail closed, fail loud). A port with
+processor line beneath it and never repeats the version or RAM figure. A port with
 no direct physical map (the host / `wasm32` environment) cannot reach
 physical RAM and skips the test rather than faking a pass.
 
@@ -312,13 +321,17 @@ so `kernel/mem` names only the HAL vocabulary (`AGENTS.md` §2.2,
 | `root_phys()` | Physical address of the root translation table. |
 | `flush_page(vaddr)` | Per-CPU TLB invalidation (no-op on host). |
 | `flush_range(vaddr, pages)` | Contiguous-range invalidation; zero pages is a no-op. |
+| `publish_mappings(vaddr, pages)` | Make fresh leaves reachable, invalidating nothing where the port caches no absent entry. |
 
 `flush_page` and `flush_range` invalidate only the *calling* CPU unless a port's
 architecture makes a broadcast operation cheaper and equally sound (aarch64
-uses one inner-shareable all-translation invalidation for a range). The
+uses one inner-shareable all-translation invalidation for a range). Only an
+`unmap` flushes. A `map` puts a leaf where there was none, so it publishes it: on
+aarch64 a barrier, where a flush is a broadcast every CPU has to answer, once for each
+page a program first touches. The
 `AddressSpace::map_contiguous` façade validates a complete virtual/physical
 extent before editing it, rolls every leaf back on a backend refusal, and then
-issues one range synchronization. Shared-memory windows use this operation per
+publishes the range once. Shared-memory windows use this operation per
 physically contiguous buddy chunk, so a display frame containing hundreds of
 4 KiB pages does not pay hundreds of serial TLB barrier sequences.
 
@@ -1108,18 +1121,49 @@ the address-space registry (`AddressSpaceRegistry::record_anon_region`).
 Each page then faults in lazily on first touch: a user data abort inside a
 reserved region — read or write, offered *after* stack growth and *before*
 the write-fatal file rule (§7o) — is resolved by
-`resolve_anon_fault`, which backs the single covering page with one fresh
-zeroed `RW|USER` frame through the `mem_map` producer's single-page commit
-— asking the registry whether a region still holds the page while it holds
+`resolve_anon_fault`, which backs the covering page, and the few after it a
+program working up through the region looks to want next, each with a fresh
+zeroed `RW|USER` frame through the `mem_map` producer
+— asking the registry how many pages from it a region still holds while it holds
 the live space's lock (`MemMap::map_held`), so a sibling's `mem_unmap` cannot
-take the page between the check and the mapping — and publishes that one page into the registry snapshot as an in-place
-delta (`AddressSpaceRegistry::note_faulted_page`). Per-fault kernel work is
-therefore **one page**, so a task touching a large mapping is preemptible
+take one between the check and the mapping — and publishes them into the
+registry snapshot as in-place
+deltas (`AddressSpaceRegistry::note_region_pages`). Per-fault kernel work is
+therefore **a few pages**, so a task touching a large mapping is preemptible
 between faults; this is what replaced the earlier eager commit, whose single
 `mem_map` syscall zeroed and mapped the whole region in one
 non-preemptible pass and, under a memory-stress workload (`stress --vm`),
 monopolised the CPU for the entire loop and starved every interrupt (the
 serial console stuttered and the machine appeared to lock up).
+
+**A walk up through fresh memory is backed in runs.** Most of what a fault for one
+page costs is not the page: the exception, the lookups that decide what the address
+is, and the registry's lock are the same for one page as for several, and a
+program filling a buffer takes a fault for every page of it. So
+`LiveUserSpace::back_anonymous` backs with the touched page as many in all as are
+resident of the eight just below it: 1, 1, 2, 4, 8 and then 8 at a time. They are
+counted, gaps and all, so a walk that passes over pages, as one down the columns of
+a picture does, is backed in runs as well: 7 at a time where it uses every other
+page, 5 where it uses every fourth. The space's own record of its pages says how far
+a program has come, so there is nothing more to keep, and any number of buffers are
+filled side by side. A page touched with nothing resident below it is backed alone,
+so memory used here and there is not multiplied. A run never passes what the caller
+holds, a page already resident, or one the compressed tier keeps, whose contents a
+fresh page would lose; and away from the `Normal` pressure band the touched page is
+backed alone.
+Every page of a run was promised a frame when the region was reserved, so
+backing it early spends nothing that was not already set aside; what a program
+stops short of using is at most seven pages a walk, which the cold-page scan takes
+back as it does any page left alone.
+
+**A space's pages are indexed by number.** What an `AddressSpace` has mapped,
+and what its snapshot answers, are each a radix tree by page number
+(`tairix_collections::RadixTree`), so finding, adding or removing a page costs
+the tree's height — five or six nodes — whether the program holds a hundred
+pages or a million. Sixty-four pages share a node: a byte each in the space's
+record, and one word each in the snapshot, the frame's address over its flags as
+a page-table entry holds them. A removal keeps the nodes it empties, so a
+compression the tier refuses puts its page back with nothing allocated.
 
 **Publishing to the snapshot costs the pages that changed, never the whole
 address space.** The registry holds a frozen, `Send + Sync` snapshot of the
@@ -1146,7 +1190,8 @@ put it in the snapshot meanwhile:
 | `mem_unmap`, `file_unmap`, `dma_free`, a thread stack's release | the resident pages of the region it released, retired before any of their frames is freed |
 | `shm_create`, `shm_create_dma`, `shm_map`, `mmio_map`, `dma_alloc` | the pages of the region it mapped |
 | `shm_unmap`, `mmio_unmap` | the pages of what it unmapped, a region's before the reference holding their frames is dropped |
-| anonymous / file / compressed-page fault | the one page it backed |
+| anonymous fault | the run of pages it backed |
+| file / compressed-page fault | the one page it backed |
 | stack growth | the pages the walk backed |
 | a direct-reclaim sweep | each page it compresses out, retired before the page is read |
 | a compressed-tier restore (warm or cluster) | several pages at once with no list reported, so these — and only these — re-freeze |
@@ -1956,7 +2001,9 @@ re-verifies its Ed25519 signature; with it, once per boot.
   invalidate across.
 - **A launch fills it, and so does a program asked for ahead of its launch**
   (`spawn_prepare`), so that the launch waits for no disk. Nobody is waiting for
-  such a load, so it reads 256 KiB at a time and only once the disk has been left
+  such a load, so it begins only once the boot has found what it goes on from
+  ([the key source its Supervisor window opens with](kernel.md)), reads 256 KiB at a
+  time, and only once the disk has been left
   alone for 2 ms, looking at a busy one ever less often
   (`BlkIoStatsAtomic::await_quiet`). It takes the place of what was started before
   it, the services a boot starts once say, and never of another still waiting for
@@ -1969,6 +2016,14 @@ re-verifies its Ed25519 signature; with it, once per boot.
   load that stood aside does so no longer once somebody waits for it. One that
   fails may have failed for a reason of its loader's own, so each that waited for it
   then loads the bundle for itself.
+- **Those somebody waits for read one at a time**, in the order they were asked for
+  (`Loading::stand_in_line`), which at a boot is the order PID 1 starts its services
+  in, asked for before there is a store to read: were a step of each read in turn, the
+  first would be ready no sooner than the last. A load reads at most 1 MiB before
+  those behind it do. What a boot or a new device goes on from, a driver's image and
+  the first folders of the driver store, is read before them all
+  (`AppStore::read_first`), and the rest of that store behind the one reading then
+  (`AppStore::read_next`).
 - **A hit carries no caller authority.** The cached ceiling is the
   manifest request itself (the spawn path loads under the full-word
   intersection identity before inserting, making the result
@@ -2233,14 +2288,22 @@ calling task across a completion interrupt.
 
   *Whole pages.* A miss of 32 KiB or less is widened to the pages it lies in: what
   is kept is kept by the page, and a filesystem's map nodes lie several to one.
+- **Reading about a miss.** A filesystem's own maps lie together and are read a node
+  at a time in no order to follow, ARXFS's downward from the volume's end, so each
+  would cost a command. A miss of a page or less that no stream leads to is therefore
+  read with the 64 KiB stretch of the disk it lies in, where it is within 128 KiB of
+  one of the latest 32 asks. A command to an SD card takes about as long for one block
+  as for the stretch. The first read about a place still brings its page alone, so
+  reads scattered over a large volume are not multiplied, and a cache too small to hold
+  eight stretches reads nothing about any miss.
 
-  It changes how often the disk is asked and never what a read answers. A wider
+  Neither changes what a read answers, only how often the disk is asked. A wider
   read that faults, or that the heap has no room for, is read again exactly as
   asked, so a bad block nobody asked for is nobody's error; one that finds the
-  disk gone is not, so its patience is waited out once. No later window
-  reaches into the blocks a wider read failed over until a stream has read past
-  them, so a stream nearing a bad block reads it once ahead of time, not once per
-  request.
+  disk gone is not, so its patience is waited out once. No later read is widened
+  over the blocks a wider one failed over until a stream has read past
+  them, and the latest sixteen such failures are remembered, so each bad place is met
+  ahead of time once, not once per request.
   Prefetched blocks still pass the pressure/budget admission gate.
 - **Secret hygiene.** `BufferClass::Sensitive` reads and writes (key
   slots, credentials) bypass the cache entirely *and* erase any cached
@@ -2266,12 +2329,14 @@ against a request the budget cannot hold streaming through),
 sequential readahead (a streaming read collapsing to a handful of device
 round-trips at 512-byte and 4 KiB sectors alike, a file still read ahead of with
 its filesystem's maps read between its runs and with other files read beside it,
-a small read widened to its pages, byte-correctness,
+a small read widened to its pages, maps read a node at a time costing a command a
+stretch, only the latest asks looked near, nothing read about a lone miss nor by a
+small cache, byte-correctness,
 prefetch-served-from-cache, no window ahead of random access, no read widened
 over a block handled as sensitive,
 a window clamped to what the budget retains,
-coalesced-fault fallback, and a bad block read once ahead of a stream
-rather than once per request), LRU eviction with
+coalesced-fault fallback, and each of several bad blocks read once ahead of
+time rather than once per request), LRU eviction with
 hysteresis, per-band growth/shrink/drain enforcement with recovery,
 zero-backing refusal, a page the heap cannot index served from the device
 and not kept, uncacheable-geometry poisoning with the device still

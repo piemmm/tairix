@@ -896,7 +896,7 @@ fn bind_table_matches_a_virtio_block_node() {
     // One entry at the declared exact-match priority, matching a
     // discovered virtio node whose probed device id is `virtio-blk`.
     assert_eq!(BIND_KEYS.len(), 1);
-    assert_eq!(BIND_KEYS[0].priority, BIND_PRIORITY);
+    assert_eq!(BIND_KEYS[0].priority, EXACT_BIND_PRIORITY);
     let blk = HwMatchKey::virtio(VIRTIO_BLK_DEVICE_ID);
     assert!(BIND_KEYS[0].key.matches(&blk));
 

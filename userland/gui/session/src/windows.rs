@@ -1485,12 +1485,12 @@ impl SessionWindows {
     }
 
     /// Put a drained window back on the identification list because its
-    /// application's picture is still being decoded.
+    /// application is still to be told, or its picture still being decoded.
     ///
-    /// A window is otherwise offered for identification once. One whose
-    /// artwork was not ready keeps its place instead, so the pass the landing
-    /// decode drives pictures it — rather than the window wearing the shared
-    /// application glyph for as long as it stays open.
+    /// A window is otherwise offered for identification once. One of these
+    /// keeps its place instead, so the pass the landing walk or decode drives
+    /// identifies it — rather than the window wearing the shared application
+    /// glyph, or none, for as long as it stays open.
     pub fn defer_identity(&mut self, wm: WindowId, owner: ProcId) {
         self.opened_owners.push((wm, owner));
     }
@@ -1892,7 +1892,9 @@ pub fn window_control_alternate_event(
 /// A window whose owner carries no attested application identity, or whose
 /// bundle the installed-store index cannot resolve, is left with no identity,
 /// so its title keeps the whole band rather than wearing a badge for an
-/// application that cannot be named. An identified bundle whose declared artwork is absent,
+/// application that cannot be named; one opened before the walk that fills the
+/// index has ended is offered again, since the walk may yet find its bundle.
+/// An identified bundle whose declared artwork is absent,
 /// refused, or undecodable keeps the identity and loses only the picture,
 /// falling back to the shared application-bundle artwork and then to the
 /// built-in glyph. Resolution never fails a window; it is already open.
@@ -1910,12 +1912,18 @@ pub fn resolve_window_identities<F>(
     F: Fn(ProcId) -> Option<AttestedApp>,
 {
     for (wm, owner) in windows.take_opened_owners() {
-        let Some(bundle) = app_of(owner).and_then(|app| bundles.path_of(&app)) else {
+        let Some(app) = app_of(owner) else {
             continue;
         };
         // An undecorated window draws no identity slot and reports no side,
         // so there is nothing to resolve for it.
         let Some(side) = compositor.window_title_icon_side(wm) else {
+            continue;
+        };
+        let Some(bundle) = bundles.path_of(&app) else {
+            if !bundles.is_whole() {
+                windows.defer_identity(wm, owner);
+            }
             continue;
         };
         let (artwork, pending) = bundle_artwork(shell, bundle, side);
@@ -2950,8 +2958,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         // A transparent surface is in the stack from the start, which the
         // stacking and terrain paths want anyway, and its shaped hit test
         // catches nothing until the client has drawn into it.
-        let Some(blank) = Surface::filled(surface.width_px, surface.height_px, Pixel::TRANSPARENT)
-        else {
+        let Some(blank) = Surface::new(surface.width_px, surface.height_px) else {
             self.windows
                 .layers
                 .note(LayerDecision::Refused(Errno::OutOfMemory));

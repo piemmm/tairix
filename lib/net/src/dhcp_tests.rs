@@ -446,8 +446,15 @@ fn selecting_retransmits_discover_with_growing_backoff() {
     let mut client = DhcpClient::new(MAC);
     client.poll(secs(0), &mut rng);
     let first = client.next_deadline().expect("armed");
+    // About a second, for a message lost as the link came up.
+    assert!(
+        (750_000_000..=1_250_000_000).contains(&first.total_nanos()),
+        "{first:?}"
+    );
     // No work before the deadline.
-    assert!(client.poll(secs(1), &mut rng).is_empty());
+    assert!(client
+        .poll(Duration64::from_nanos(700_000_000), &mut rng)
+        .is_empty());
     // At the deadline a fresh DISCOVER goes out and the next deadline grows.
     let acts = client.poll(first, &mut rng);
     assert_eq!(one_send(&acts).spec.message_type, MessageType::Discover);
@@ -828,13 +835,15 @@ fn a_new_attachment_soon_after_a_discover_waits_for_its_pace() {
     let mut client = DhcpClient::new(MAC);
     client.poll(secs(0), &mut rng);
     let old = client.transaction_id();
-    assert!(client.rejoin(secs(1), &mut rng).is_empty());
+    let soon = Duration64::from_nanos(500_000_000);
+    assert!(client.rejoin(soon, &mut rng).is_empty());
     let xid = client.transaction_id();
     assert_ne!(xid, old, "a reply meant for the old attachment is dropped");
     let due = client
         .next_deadline()
         .expect("the opening DISCOVER is armed");
-    assert!(nanos(due) >= 3 * ONE_SEC_NANOS && nanos(due) <= 5 * ONE_SEC_NANOS);
+    let initial = u128::from(INITIAL_BACKOFF_SECS) * ONE_SEC_NANOS;
+    assert!(nanos(due) >= initial * 3 / 4 && nanos(due) <= initial * 5 / 4);
     let discover = one_send(&client.poll(due, &mut rng));
     assert_eq!(discover.spec.message_type, MessageType::Discover);
     assert_eq!(discover.spec.xid, xid);
@@ -856,7 +865,7 @@ fn a_link_flapping_through_a_reboot_is_asked_at_the_checks_pace() {
         last = requests.len();
         requests.extend(sends(&client.rejoin(now, &mut rng)).map(|s| (nanos(now), s.spec.xid)));
     }
-    let floor = u128::from(INITIAL_BACKOFF_SECS - 1) * ONE_SEC_NANOS;
+    let floor = u128::from(INITIAL_BACKOFF_SECS) * ONE_SEC_NANOS * 3 / 4;
     assert!(
         requests
             .windows(2)
@@ -864,8 +873,8 @@ fn a_link_flapping_through_a_reboot_is_asked_at_the_checks_pace() {
         "{requests:?}"
     );
     assert!(
-        requests.len() <= 7,
-        "twenty seconds of flapping: {requests:?}"
+        requests.len() <= 27,
+        "twenty seconds of forty flaps: {requests:?}"
     );
 
     let xid = client.transaction_id();

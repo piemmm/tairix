@@ -17,7 +17,7 @@
 //! write reach) and, for every subdirectory that carries a readable
 //! `FontFamily` manifest, opens its declared face files — without reading
 //! their bytes yet — and keeps the open handles for the service's life. A
-//! face's bytes are read, once, the first time a request actually needs that
+//! face's bytes are read, once, the first time a glyph is drawn from that
 //! face: a session that never draws a script never pays for the face that
 //! covers it. Discovery then binds the well-known
 //! [`FONT_ENDPOINT`](tairix_abi::font_ipc::FONT_ENDPOINT) (a reserved
@@ -27,6 +27,11 @@
 //! reply, reply. The endpoint is unrestricted-sender: drawing text is not a
 //! security boundary, so any process may ask, and the reply path validates
 //! every field and fails closed.
+//!
+//! Before it blocks for the first time it draws the text a login screen and a
+//! desktop show first ([`interface_text`](tairix_fontd::interface_text)), a
+//! request's worth at a time and only while none is waiting, so whichever
+//! comes up finds its letters drawn. A machine short of memory is spared it.
 //!
 //! If the store cannot be listed, no family in it is usable, or the endpoint
 //! cannot be bound, the service records `SERVICE_UNAVAILABLE` and exits
@@ -63,10 +68,11 @@ mod program {
     use tairix_fontd::events::{
         READINESS_REFUSED, SERVICE_READY, SERVICE_READY_MESSAGE, SERVICE_UNAVAILABLE,
     };
-    use tairix_fontd::FontService;
+    use tairix_fontd::{interface_text, FontService};
     use tairix_fontface::FAMILY_MANIFEST;
     use tairix_log::{Event, EventId, Level};
     use tairix_procinfo::IpcTransport;
+    use tairix_reclaim::PressureBand;
     use tairix_rt::{File, LogSink};
 
     /// Calls one client may hold at the endpoint (a fail-closed memory bound,
@@ -257,18 +263,29 @@ mod program {
     fn serve(service: &mut FontService<'_>, set: u64) -> i32 {
         let mut request = [0u8; FontRequest::WIRE_LEN];
         let mut reply = alloc::vec![0u8; FONT_MAX_GLYPH_REPLY];
+        let mut ahead = Some(interface_text());
         loop {
-            // The wait stays indefinite: a cache-report change the rate
-            // limiter is holding back only ever *tightens* it to the moment
-            // it may be sent, and folds back to indefinite once it has gone
-            // out. The service never polls for either of its two sources.
-            let timeout_ns = tairix_rt::cachereport::fold_wait_deadline_ns(u64::MAX);
+            // Text still to draw ahead is work in hand, so the loop only looks
+            // for a request. Otherwise the wait stays indefinite: a cache-report
+            // change the rate limiter is holding back only ever *tightens* it to
+            // the moment it may be sent, and folds back to indefinite once it
+            // has gone out.
+            let timeout_ns = if ahead.is_some() {
+                0
+            } else {
+                tairix_rt::cachereport::fold_wait_deadline_ns(u64::MAX)
+            };
             let token = match tairix_rt::waitset_wait(set, timeout_ns) {
                 Ok(Some(token)) => token,
-                // The held-back report is the only bounded wait this loop
-                // arms: send it and park again.
                 Ok(None) => {
-                    tairix_rt::cachereport::publish_if_due();
+                    let more = ahead.as_mut().is_some_and(|text| {
+                        tairix_rt::pressure::gauge().band() == PressureBand::Normal
+                            && service.draw_ahead(text)
+                    });
+                    if !more {
+                        ahead = None;
+                        tairix_rt::cachereport::publish_if_due();
+                    }
                     continue;
                 }
                 Err(_) => {

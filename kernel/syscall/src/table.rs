@@ -867,7 +867,7 @@ pub trait SyscallHandlers {
 
     /// Have the program whose entry point is the `path_len` bytes at `path`
     /// read and verified for a later [`Self::spawn`], reading the disk only
-    /// while others leave it alone.
+    /// while others leave it alone, and not before the boot lets it.
     ///
     /// The dispatcher has already checked the caller holds
     /// [`CapabilityId::PROC_SPAWN`] and that `path` is non-null.

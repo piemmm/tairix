@@ -11,10 +11,10 @@
 //!
 //! This module is the one object that offers both: [`SystemFileService`]
 //! owns a window onto the mounted `/System` volume's filesystem driver and
-//! exposes [`SystemFileService::list_store`] (the store-directory walk) and
+//! exposes [`SystemFileService::walk_store`] (the store-directory walk) and
 //! the [`ImageSource`] read the signed-load pipeline pulls each bundle's
 //! bytes through. It consolidates the two helpers the boot path previously
-//! wired ad hoc — [`tairix_kernel_core::enumerate_driver_store`] for the
+//! wired ad hoc — [`tairix_kernel_core::StoreWalk`] for the
 //! listing and the now-removed `VfsImageSource` for the reads — behind a
 //! single seam, so D2b-2 wraps *this* service in the
 //! `IPC_RECV` loop rather than re-deriving the read path.
@@ -51,20 +51,18 @@ use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::Errno;
 use tairix_drvhost::ImageSource;
 use tairix_kernel_core::{
-    enumerate_driver_store, DriverImageError, DriverImageReader, VfsError,
-    SYSTEM_VOLUME_DEFAULTS_PATH,
+    DriverImageError, DriverImageReader, StoreWalk, VfsError, SYSTEM_VOLUME_DEFAULTS_PATH,
 };
-use tairix_log::Sink;
 
 /// A read-only file service over the mounted `/System` volume: it lists the
 /// signed `/System/Drivers/` store and reads a bundle's bytes through the
 /// kernel's root-backed VFS.
 ///
-/// Construct one with [`SystemFileService::open`], then [`list_store`] the
+/// Construct one with [`SystemFileService::open`], then [`walk_store`] the
 /// store paths and hand `&service` (an [`ImageSource`]) to
-/// `tairix_drvhost::store::scan_store` and the signed-load pipeline.
+/// `tairix_drvhost::store::DriverStore::scan` and the signed-load pipeline.
 ///
-/// [`list_store`]: SystemFileService::list_store
+/// [`walk_store`]: SystemFileService::walk_store
 pub struct SystemFileService<'a, F: ?Sized> {
     /// The root-backed VFS reader, its private root mount built once. Every read goes through its-checked,
     /// fail-closed delegation.
@@ -104,16 +102,27 @@ where
         })
     }
 
-    /// List the installed `/System/Drivers/` bundle paths by walking the
-    /// store directory off the mounted volume.
+    /// Begin a walk of the installed driver store.
     ///
     /// This is a structural walk only: it grants no authority and verifies
     /// no signature, and is fail-closed — a missing, unreadable, or empty
-    /// store yields fewer (or zero) paths and audits its own outcome
-    /// through `audit`, never an error.
+    /// store yields fewer (or zero) paths, never an error.
     #[must_use]
-    pub fn list_store(&self, audit: &dyn Sink) -> Vec<String> {
-        enumerate_driver_store(&mut **self.fs.borrow_mut(), self.store_root, audit)
+    pub fn walk_store(&self) -> StoreWalk {
+        StoreWalk::begin(&mut **self.fs.borrow_mut(), self.store_root)
+    }
+
+    /// The bundle paths in the next folder of `walk`; `None`, once there is no other.
+    pub fn next_folder(&self, walk: &mut StoreWalk) -> Option<Vec<String>> {
+        walk.next_folder(&mut **self.fs.borrow_mut())
+    }
+
+    /// The store's folder the bundle at `path` lies in, or `None` for a path outside
+    /// the store.
+    #[must_use]
+    pub fn folder_of<'p>(&self, path: &'p str) -> Option<&'p str> {
+        let below = path.strip_prefix(self.store_root)?.strip_prefix('/')?;
+        below.split('/').next()
     }
 
     /// Read the image's default of one settings document off the mounted
@@ -243,7 +252,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::NullSink;
 
     use alloc::vec;
     use tairix_kernel_core::SYSTEM_VOLUME_STORE_PATH;
@@ -251,15 +259,19 @@ mod tests {
     use crate::test_support::MockRootFs;
 
     #[test]
-    fn list_store_walks_the_mounted_store_directory() {
+    fn a_walk_finds_every_bundle_of_the_mounted_store_and_the_folder_of_each() {
         let mut fs = MockRootFs::new();
         fs.add_file("/System/Drivers/input/kbd/Run", b"K");
         fs.add_file("/System/Drivers/storage/blk/Run", b"B");
         let service =
             SystemFileService::open(&mut fs, "/System/Drivers").expect("root mount builds");
 
-        let mut paths = service.list_store(&NullSink);
-        paths.sort();
+        let mut walk = service.walk_store();
+        let paths: Vec<String> = core::iter::from_fn(|| service.next_folder(&mut walk))
+            .flatten()
+            .collect();
+        assert_eq!(service.folder_of(&paths[0]), Some("input"));
+        assert_eq!(service.folder_of("/System/Settings/network.conf"), None);
         assert_eq!(
             paths,
             vec![
@@ -315,12 +327,12 @@ mod tests {
     }
 
     #[test]
-    fn list_store_of_an_empty_store_is_not_an_error() {
+    fn a_walk_of_an_empty_store_is_not_an_error() {
         // A volume with no store directory yields no paths and never errors — the same service still reads cleanly.
         let mut fs = MockRootFs::new();
         let service =
             SystemFileService::open(&mut fs, "/System/Drivers").expect("root mount builds");
-        assert!(service.list_store(&NullSink).is_empty());
+        assert_eq!(service.next_folder(&mut service.walk_store()), None);
     }
 
     #[test]

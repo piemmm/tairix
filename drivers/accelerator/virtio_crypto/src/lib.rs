@@ -57,7 +57,10 @@ use tairix_abi::driver::accelerator::{
     CipherJob,
 };
 use tairix_abi::driver::BufferClass;
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey,
+    EXACT_BIND_PRIORITY,
+};
 use tairix_virtio::{
     scrub, BounceBuffer, ChainSegment, Direction, DmaSlab, RequestQueue, SplitQueue, Status,
     Transport, VirtioError, VirtioHost, TRANSPORT_FEATURES,
@@ -71,14 +74,6 @@ const REGISTER_HANDLE_MARKER: u64 = 0x5643_5259_0000_0001; // "VCRY"
 /// node whose probed device id is 20 binds this driver and nothing else.
 pub const VIRTIO_CRYPTO_DEVICE_ID: u32 = 20;
 
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// A virtio device-id match is *exact* — the discovered node's probed device
-/// id either is `virtio-crypto` or it is not, there being no wildcard — so it
-/// ranks at the same exact-match tier as the other concrete-identity virtio
-/// drivers.
-const BIND_PRIORITY: u16 = 10;
-
 /// This driver's hardware bind table: a virtio crypto device, matched by its
 /// virtio device id ([`VIRTIO_CRYPTO_DEVICE_ID`]).
 ///
@@ -87,7 +82,7 @@ const BIND_PRIORITY: u16 = 10;
 /// no transport detail, so the one bundle binds the device however it is
 /// attached.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     HwMatchKey::virtio(VIRTIO_CRYPTO_DEVICE_ID),
 )];
 

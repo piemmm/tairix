@@ -306,6 +306,8 @@ pub(crate) const GICD_TYPER_ITLINES_MASK: u32 = 0x1F;
 const GROUP1_ALL: u32 = 0xFFFF_FFFF;
 /// `GICD_IGROUPR<n>`: a clear bit is Group 0, signalled as FIQ.
 pub(crate) const GICD_IGROUPR: usize = 0x080;
+/// The most `GICD_IGROUPR` words `ITLinesNumber` counts.
+const IGROUPR_WORDS: usize = GICD_TYPER_ITLINES_MASK as usize + 1;
 pub(crate) const GICD_ISENABLER: usize = 0x100;
 pub(crate) const GICD_ICENABLER: usize = 0x180;
 pub(crate) const GICD_ISPENDR: usize = 0x200;
@@ -627,14 +629,17 @@ impl<M: GicMmio> Gicv2<M> {
             .gicd_write(GICD_SGIR, sgir_value(intid, target_list));
     }
 
-    /// Put `intid` in Group 0, or back in Group 1; a private interrupt on the
-    /// calling CPU.
-    pub fn set_group(&self, intid: u32, group0: bool) {
-        let off = igroupr_offset(intid);
-        let word = self.mmio.gicd_read(off);
-        let bit = isenabler_bit(intid);
-        self.mmio
-            .gicd_write(off, if group0 { word & !bit } else { word | bit });
+    /// Whether `intid`'s group is this kernel's to choose. A GIC with two
+    /// Security states keeps the choice for the Secure one: this level reads the
+    /// word as zero and writes it to no effect.
+    #[must_use]
+    pub fn owns_group(&self, intid: u32) -> bool {
+        let (word, bit) = (igroupr_offset(intid), isenabler_bit(intid));
+        let found = self.mmio.gicd_read(word);
+        self.mmio.gicd_write(word, found | bit);
+        let took = self.mmio.gicd_read(word) & bit != 0;
+        self.mmio.gicd_write(word, found);
+        took
     }
 
     fn igroupr_word_count(&self) -> usize {
@@ -648,10 +653,16 @@ impl<M: GicMmio> Gicv2<M> {
     /// acknowledgeable through `GICC_IAR`. Group words past the first are
     /// distributor-wide; the first is banked, so every CPU calls this.
     pub fn route_selfsample_fiq(&self, fiq_intid: u32) {
+        let fiq_word = igroupr_offset(fiq_intid);
         for word in 0..self.igroupr_word_count() {
-            self.mmio.gicd_write(GICD_IGROUPR + word * 4, GROUP1_ALL);
+            let word = GICD_IGROUPR + word * 4;
+            let group0 = if word == fiq_word {
+                isenabler_bit(fiq_intid)
+            } else {
+                0
+            };
+            self.mmio.gicd_write(word, GROUP1_ALL & !group0);
         }
-        self.set_group(fiq_intid, true);
         let cpu = self.mmio.gicc_read(GICC_CTLR)
             | GICC_CTLR_ENABLE_GRP0
             | GICC_CTLR_ENABLE_GRP1
@@ -663,27 +674,49 @@ impl<M: GicMmio> Gicv2<M> {
         self.mmio.gicd_write(GICD_CTLR, dist);
     }
 
-    /// `GICC_CTLR`.
+    /// What [`Self::route_selfsample_fiq`] changes, to put back with
+    /// [`Self::restore_fiq`].
     #[must_use]
-    pub fn read_gicc_ctlr(&self) -> u32 {
-        self.mmio.gicc_read(GICC_CTLR)
+    pub fn fiq_route(&self) -> FiqRoute {
+        let mut groups = [0; IGROUPR_WORDS];
+        for (word, held) in groups
+            .iter_mut()
+            .take(self.igroupr_word_count())
+            .enumerate()
+        {
+            *held = self.mmio.gicd_read(GICD_IGROUPR + word * 4);
+        }
+        FiqRoute {
+            cpu: self.mmio.gicc_read(GICC_CTLR),
+            distributor: self.mmio.gicd_read(GICD_CTLR),
+            groups,
+        }
     }
 
-    /// Write `GICC_CTLR`.
-    pub fn write_gicc_ctlr(&self, val: u32) {
-        self.mmio.gicc_write(GICC_CTLR, val);
+    /// Undo [`Self::route_selfsample_fiq`] from the state saved before it: an
+    /// interrupt left in a group no longer forwarded would never arrive again.
+    pub fn restore_fiq(&self, saved: &FiqRoute) {
+        // Before the groups, or what returns to Group 0 is signalled as FIQ.
+        self.mmio.gicc_write(GICC_CTLR, saved.cpu);
+        for (word, &held) in saved
+            .groups
+            .iter()
+            .take(self.igroupr_word_count())
+            .enumerate()
+        {
+            self.mmio.gicd_write(GICD_IGROUPR + word * 4, held);
+        }
+        self.mmio.gicd_write(GICD_CTLR, saved.distributor);
     }
+}
 
-    /// `GICD_CTLR`.
-    #[must_use]
-    pub fn read_gicd_ctlr(&self) -> u32 {
-        self.mmio.gicd_read(GICD_CTLR)
-    }
-
-    /// Write `GICD_CTLR`.
-    pub fn write_gicd_ctlr(&self, val: u32) {
-        self.mmio.gicd_write(GICD_CTLR, val);
-    }
+/// What a fault-sample route changed on a GICv2, so a probe that found the
+/// route undelivered can put it back.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FiqRoute {
+    cpu: u32,
+    distributor: u32,
+    groups: [u32; IGROUPR_WORDS],
 }
 
 /// An acknowledged interrupt.
@@ -1596,20 +1629,15 @@ pub fn end_of_fiq(acknowledged: Acknowledged) {
 ))]
 #[derive(Copy, Clone, Debug)]
 pub enum SelfSampleRoute {
-    /// A GICv2's CPU-interface and distributor control.
-    V2 {
-        /// `GICC_CTLR`.
-        cpu: u32,
-        /// `GICD_CTLR`.
-        distributor: u32,
-    },
+    /// A GICv2's CPU-interface and distributor control, and its groups.
+    V2(FiqRoute),
     /// A GICv3's distributor control and Group 0 enable.
     V3(crate::gicv3::FiqRoute),
 }
 
-/// Whether this kernel may route an interrupt as FIQ: a GICv3 with two
-/// Security states keeps Group 0 for the Secure world, whose firmware traps
-/// this level's accesses to its controls.
+/// Whether this kernel may route the private interrupt `fiq_intid` as FIQ: a
+/// GIC with two Security states keeps Group 0 for the Secure world, and a
+/// GICv3's firmware traps this level's accesses to its controls.
 ///
 /// # Safety
 ///
@@ -1620,9 +1648,9 @@ pub enum SelfSampleRoute {
     feature = "watchdog-diagnostics"
 ))]
 #[must_use]
-pub unsafe fn selfsample_fiq_reachable() -> bool {
+pub unsafe fn selfsample_fiq_reachable(fiq_intid: u32) -> bool {
     match version() {
-        GicVersion::V2 => true,
+        GicVersion::V2 => v2().owns_group(fiq_intid),
         GicVersion::V3 => v3().single_security_state(),
     }
 }
@@ -1640,13 +1668,7 @@ pub unsafe fn selfsample_fiq_reachable() -> bool {
 #[must_use]
 pub unsafe fn selfsample_route() -> SelfSampleRoute {
     match version() {
-        GicVersion::V2 => {
-            let gic = v2();
-            SelfSampleRoute::V2 {
-                cpu: gic.read_gicc_ctlr(),
-                distributor: gic.read_gicd_ctlr(),
-            }
-        }
+        GicVersion::V2 => SelfSampleRoute::V2(v2().fiq_route()),
         GicVersion::V3 => SelfSampleRoute::V3(v3().fiq_route()),
     }
 }
@@ -1677,8 +1699,8 @@ pub unsafe fn route_selfsample_fiq(fiq_intid: u32) -> Result<(), GicError> {
     Ok(())
 }
 
-/// Put `fiq_intid` back in Group 1 and the routing state `saved` names back
-/// in force.
+/// Put the routing state `saved` before `fiq_intid` was made a FIQ back in
+/// force.
 ///
 /// # Errors
 ///
@@ -1694,12 +1716,7 @@ pub unsafe fn route_selfsample_fiq(fiq_intid: u32) -> Result<(), GicError> {
 ))]
 pub unsafe fn restore_selfsample(fiq_intid: u32, saved: SelfSampleRoute) -> Result<(), GicError> {
     match saved {
-        SelfSampleRoute::V2 { cpu, distributor } => {
-            let gic = v2();
-            gic.set_group(fiq_intid, false);
-            gic.write_gicc_ctlr(cpu);
-            gic.write_gicd_ctlr(distributor);
-        }
+        SelfSampleRoute::V2(route) => v2().restore_fiq(&route),
         SelfSampleRoute::V3(route) => {
             let rd = local_redistributor().ok_or(GicError::UnknownCpu)?;
             v3().restore_fiq(rd, fiq_intid, route)?;

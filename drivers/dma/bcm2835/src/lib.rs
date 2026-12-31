@@ -43,6 +43,7 @@ mod model_memory;
 use tairix_abi::driver::dmaengine::DMA_MAX_CHANNELS;
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 
 /// The channels every per-channel table in the driver holds.
@@ -84,15 +85,12 @@ pub const DMA_COMPATIBLE: &[u8] = b"brcm,bcm2835-dma";
 /// Device-tree `compatible` string of the BCM2711's DMA4 engines.
 pub const DMA4_COMPATIBLE: &[u8] = b"brcm,bcm2711-dma";
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from — in
 /// [`Engine`] order.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(DMA_COMPATIBLE)),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(DMA4_COMPATIBLE)),
+    DriverBindKey::new(EXACT_BIND_PRIORITY, compatible_key!(DMA_COMPATIBLE)),
+    DriverBindKey::new(EXACT_BIND_PRIORITY, compatible_key!(DMA4_COMPATIBLE)),
 ];
 
 /// Which engines a node holds, as its matched bind key names them.

@@ -144,10 +144,10 @@ fn reclaim<P: PageTable>(
 /// stale bytes are ever user-visible. Pages are mapped [`ANON_FLAGS`] —
 /// `RW|USER`, never executable (W^X).
 ///
-/// The map is all-or-nothing: if any page cannot be backed or mapped, every
-/// page already mapped by this call is unmapped, its frame cleared and
-/// returned to `free_frame`, and the original error is returned, leaving
-/// `space` unchanged.
+/// The map is all-or-nothing: a range any page of which is mapped already
+/// draws no frame, and if any page cannot be backed or mapped, every page
+/// already mapped by this call is unmapped, its frame cleared and returned to
+/// `free_frame`, and the original error is returned, leaving `space` unchanged.
 ///
 /// # Errors
 ///
@@ -178,39 +178,44 @@ where
         return Err(AnonError::Unaligned);
     }
 
+    let (first, last) = (page_at(base_va, 0)?, page_at(base_va, page_count - 1)?);
+    // Another CPU may have answered this fault first.
+    if space.next_live(first, last).is_some() {
+        return Err(AnonError::Map(PageTableError::AlreadyMapped));
+    }
     for page_index in 0..page_count {
-        let page = match page_at(base_va, page_index) {
-            Ok(page) => page,
-            Err(err) => {
-                reclaim(space, physmap, base_va, page_index, &mut free_frame);
-                return Err(err);
-            }
-        };
-        // A fault that lost the race to another CPU draws no frame for it.
-        if space.is_mapped(page) {
+        let backed = page_at(base_va, page_index)
+            .and_then(|page| back_page(space, physmap, page, &mut alloc_frame, &mut free_frame));
+        if let Err(err) = backed {
             reclaim(space, physmap, base_va, page_index, &mut free_frame);
-            return Err(AnonError::Map(PageTableError::AlreadyMapped));
-        }
-        let Some(drawn) = alloc_frame() else {
-            reclaim(space, physmap, base_va, page_index, &mut free_frame);
-            return Err(AnonError::OutOfMemory);
-        };
-        let frame = match drawn.zeroed(physmap) {
-            Ok(frame) => frame,
-            Err(unreached) => {
-                free_frame(unreached);
-                reclaim(space, physmap, base_va, page_index, &mut free_frame);
-                return Err(AnonError::PhysUnmapped);
-            }
-        };
-        if let Err(err) = space.map(page, *frame, ANON_FLAGS) {
-            // Never mapped, so never written: it reads as zeros still.
-            free_frame(frame.into());
-            reclaim(space, physmap, base_va, page_index, &mut free_frame);
-            return Err(map_errno(err));
+            return Err(err);
         }
     }
     Ok(())
+}
+
+/// Map `page` to a frame from `alloc_frame` that reads as zeros, or give the
+/// frame back.
+fn back_page<P: PageTable>(
+    space: &mut AddressSpace<P>,
+    physmap: &dyn PhysMap,
+    page: Page,
+    alloc_frame: &mut impl FnMut() -> Option<Pooled<Frame>>,
+    free_frame: &mut impl FnMut(Pooled<Frame>),
+) -> Result<(), AnonError> {
+    let drawn = alloc_frame().ok_or(AnonError::OutOfMemory)?;
+    let frame = match drawn.zeroed(physmap) {
+        Ok(frame) => frame,
+        Err(unreached) => {
+            free_frame(unreached);
+            return Err(AnonError::PhysUnmapped);
+        }
+    };
+    space.map(page, *frame, ANON_FLAGS).map_err(|err| {
+        // Never mapped, so never written: it reads as zeros still.
+        free_frame(frame.into());
+        map_errno(err)
+    })
 }
 
 /// Release the `page_count`-page **demand-paged** region based at `base_va`
@@ -333,8 +338,10 @@ mod tests {
     use crate::phys::{PhysMap, SimPhysMap};
     use crate::retire::Unpublished;
     use crate::uaccess::copy_in;
-    use crate::vmm::{AddressSpace, HostPageTable, MapFlags, Page, VirtAddr};
+    use crate::vmm::{AddressSpace, HostPageTable, MapFlags, Page, PageTableError, VirtAddr};
     use crate::zeroed::Pooled;
+
+    use tairix_arch_api::mmu::{AddressSpace as _, PageFlags};
 
     extern crate std;
     use core::cell::{Cell, RefCell};
@@ -414,6 +421,61 @@ mod tests {
         assert_eq!(page_count_for(PAGE_SIZE), Ok(1));
         assert_eq!(page_count_for(PAGE_SIZE + 1), Ok(2));
         assert_eq!(page_count_for(0), Err(AnonError::ZeroLength));
+    }
+
+    #[test]
+    fn a_range_holding_a_mapped_page_draws_no_frame() {
+        let sim = sim();
+        let frames = Frames::new(8);
+        let mut space = host_space();
+        let base = 0x40_0000;
+        let third = base + 2 * PAGE_SIZE as u64;
+        let mut map = |at, pages| {
+            map_anonymous(
+                &mut space,
+                &sim,
+                at,
+                pages,
+                || frames.alloc(),
+                |frame| frames.free(frame),
+            )
+        };
+        assert_eq!(map(third, 1), Ok(()));
+        let drawn = frames.next.get();
+        let taken = Err(AnonError::Map(PageTableError::AlreadyMapped));
+        assert_eq!(map(base, 4), taken, "in the middle of it");
+        assert_eq!(map(base, 3), taken, "its last page");
+        assert_eq!(map(third, 2), taken, "its first");
+        assert_eq!((frames.next.get(), frames.freed_len()), (drawn, 0));
+        assert_eq!(map(base, 2), Ok(()), "the pages beside it");
+        assert_eq!(space.mapped_pages(), 3);
+    }
+
+    /// A page the table refuses part-way gives its own frame back with those
+    /// of the pages before it.
+    #[test]
+    fn a_page_the_table_refuses_leaves_no_frame_behind() {
+        let sim = sim();
+        let frames = Frames::new(8);
+        let mut space = host_space();
+        let base = 0x40_0000;
+        // A leaf the table holds and the space has no record of.
+        space
+            .table_mut_for_test()
+            .map_page(base + 2 * PAGE_SIZE as u64, 0, PageFlags::READ)
+            .expect("maps");
+        let refused = map_anonymous(
+            &mut space,
+            &sim,
+            base,
+            4,
+            || frames.alloc(),
+            |frame| frames.free(frame),
+        );
+        assert_eq!(refused, Err(AnonError::Map(PageTableError::AlreadyMapped)));
+        assert_eq!(frames.next.get() - SIM_BASE_FRAME, 3, "drawn");
+        assert_eq!(frames.freed_len(), 3, "given back");
+        assert_eq!(space.mapped_pages(), 0);
     }
 
     #[test]

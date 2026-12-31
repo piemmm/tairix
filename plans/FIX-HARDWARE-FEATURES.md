@@ -745,7 +745,7 @@ last and always feature-legal, the mandatory self-verify against that baseline
 over a fixed size/alignment/alpha vector, and host fuzzing.
 
 **Per-target state.** aarch64 and x86_64 are unblocked: NEON is baseline on
-`aarch64-unknown-none`, and x86_64 switches its whole FP/SSE/AVX state per task
+`aarch64-tairix-none`, and x86_64 switches its whole FP/SSE/AVX state per task
 over an SSE2 floor (`plans/FIX-DESKTOP-SPEEDUP.md` Stage G). riscv64 switches
 scalar float per task (`plans/OPEN-DEFECTS.md` D37) but no vector state, so its
 vector candidates wait on that plan's G.2. wasm32 stays baseline-only

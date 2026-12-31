@@ -123,6 +123,13 @@ never baked into the kernel.
   that does not parse is set aside. A scalar that draws nothing
   (`tairix_visible::is_hidden`) is answered empty without consulting a
   face.
+- **Draws the interface's first text before it is asked for.** Printable ASCII in
+  every style the built-in themes set interface text in (`interface_text`), between
+  requests, once the endpoint answers. It is work an idle service does in the time a
+  boot waits for a keystroke and its root, and the first text of a login screen and of a
+  desktop waited for: the interface's face read whole and parsed, and every letter
+  rasterised. It evicts nothing, stops at the first face it cannot read, whose backoff
+  counts the asks of requests, and is not done where memory is short.
 
 ### 2.2 `FONT_ENDPOINT` — the IPC protocol (`lib/abi/src/font_ipc.rs`)
 

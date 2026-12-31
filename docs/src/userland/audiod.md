@@ -242,7 +242,10 @@ the preferred sink and source and the level every endpoint starts at — is
 delivered by the device manager from `system.conf`.
 
 A lost device is never a default and is never listed, and is reaped once no
-stream rides it; its slot is the next bind's. Each change to a device or its
+stream rides it: its slot is the next bind's, and the port its driver woke the
+service on goes back with it, as it does when a driver refuses to be bound. A
+channel already bound is recognised before anything is made for it, so a device
+manager that restarts may offer every channel again. Each change to a device or its
 controls moves a count the `AudioDevices` notice publishes, which the desktop
 session follows to remember its user's choices. The count resumes one past the
 value already on the board (`tairix_rt::changenotice`), so a restarted service's

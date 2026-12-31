@@ -260,11 +260,15 @@ defense-in-depth, not the primary source:
   well under one bit of min-entropy. Conditioning uses `lib/crypto`'s SHA-256
   (never a hand-rolled mixer); the running chain state is kept separate from
   the emitted block and zeroised on the way out.
-* **Health tests fail closed.** A NIST SP 800-90B §4.4.1 repetition-count test
-  and a bounded attempt budget mean a clock with no usable jitter — an emulator
-  with a lockstep counter, a deterministic host test — returns
-  `EntropyError::Unavailable` rather than manufacturing entropy or looping
-  forever. In the mix that simply falls back to the hardware source.
+* **Health tests fail closed.** The two continuous tests of NIST SP 800-90B, the
+  repetition count (§4.4.1) and the adaptive proportion (§4.4.2), and a bounded
+  attempt budget mean a clock with no usable jitter — an emulator with a lockstep
+  counter, one too coarse for the workload it times, a deterministic host test —
+  returns `EntropyError::Unavailable` rather than manufacturing entropy or looping
+  forever. Both take a sample for the same 20/31 of a bit at a false alarm in
+  2^20, and the second refuses a clock most of whose samples are one value within
+  a window or two of 512, however long its runs. In the mix that simply falls back
+  to the hardware source.
 
 `lib/rng` stays architecture-neutral: `JitterSource` is generic over
 `TimeSource`, and the target-specific counter read lives behind the Arch HAL in
@@ -447,7 +451,9 @@ Maurer's universal statistical test — over `FastRng` and `CsRng`.
 * Timing jitter: a varying clock yields non-zero, request-to-request-distinct
   output that spans multiple SHA-256 blocks; a lockstep (deterministic) clock
   fails closed rather than manufacturing entropy; the repetition-count health
-  test trips on a constant delta and resets on change. In `kernel/core`, the
+  test trips on a constant delta and resets on change; the proportion test trips
+  at its cutoff and judges each window afresh, and refuses a coarse clock within
+  a few windows of samples. In `kernel/core`, the
   mixed reserve seeds from hardware alone when jitter is unavailable, from
   jitter alone when the hardware source is dead, and fails closed when both
   are dead.

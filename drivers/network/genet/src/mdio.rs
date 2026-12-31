@@ -38,17 +38,10 @@ pub const MDIO_TIMEOUT_US: u64 = 20_000;
 /// Microseconds between `START_BUSY` polls.
 const MDIO_POLL_INTERVAL_US: u32 = 10;
 
-/// Microseconds allowed for autonegotiation to complete.
-///
-/// IEEE 802.3 clause 28 bounds a link-negotiation attempt at roughly 1.6 s
-/// and permits several attempts; 4 s covers a slow partner without leaving
-/// bring-up open-ended. Expiry is **not** an error — it means "no link
-/// partner yet", so the interface comes up link-down and the PHY's link-up
-/// interrupt re-resolves it later.
-pub const AUTONEG_TIMEOUT_US: u64 = 4_000_000;
-
-/// Microseconds between autonegotiation-completion polls.
-const AUTONEG_POLL_INTERVAL_US: u32 = 10_000;
+/// Microseconds within which a partner on the wire has negotiated a link:
+/// IEEE 802.3 clause 28 bounds an attempt at roughly 1.6 s and permits
+/// several.
+pub const AUTONEG_US: u64 = 5_000_000;
 
 /// Microseconds allowed for the PHY to clear its self-clearing reset bit.
 /// Clause 22 requires the reset to complete within 500 ms.
@@ -72,12 +65,16 @@ const GBSR: u8 = 0x0A;
 
 /// `BMCR`: self-clearing PHY reset.
 const BMCR_RESET: u16 = 1 << 15;
+/// `BMCR`: what is sent is heard back, and not from the wire.
+const BMCR_LOOPBACK: u16 = 1 << 14;
 /// `BMCR`: enable autonegotiation.
 const BMCR_ANEG_ENABLE: u16 = 1 << 12;
 /// `BMCR`: restart autonegotiation (self-clearing).
 const BMCR_ANEG_RESTART: u16 = 1 << 9;
-/// `BMCR`: electrical isolation / power down.
+/// `BMCR`: power down.
 const BMCR_POWER_DOWN: u16 = 1 << 11;
+/// `BMCR`: electrical isolation from the MAC.
+const BMCR_ISOLATE: u16 = 1 << 10;
 
 /// `BMSR`: autonegotiation complete.
 const BMSR_ANEG_COMPLETE: u16 = 1 << 5;
@@ -210,6 +207,48 @@ fn transact<R: GenetRegs, D: Delay>(
     }
 }
 
+/// The link the PHY has, or, where it has none worth keeping, nothing and one
+/// being negotiated.
+///
+/// A PHY negotiates from the moment it is powered, so by the time a driver comes
+/// to it there is as a rule a link, and a new negotiation would take the
+/// interface off the wire for seconds. It is kept where it was made offering all
+/// that the MAC can carry, and made again otherwise.
+///
+/// # Errors
+///
+/// As [`read`], and those of a reset the PHY does not complete.
+pub fn start<R: GenetRegs, D: Delay>(
+    regs_io: &mut R,
+    delay: &D,
+    phy: u8,
+) -> Result<Option<Link>, DriverError> {
+    let standing = standing_link(regs_io, delay, phy)?;
+    if standing.is_none() {
+        negotiate(regs_io, delay, phy)?;
+    }
+    Ok(standing)
+}
+
+/// The link the PHY has, where a new negotiation could make no better one.
+fn standing_link<R: GenetRegs, D: Delay>(
+    regs_io: &mut R,
+    delay: &D,
+    phy: u8,
+) -> Result<Option<Link>, DriverError> {
+    const UNUSABLE: u16 = BMCR_RESET | BMCR_LOOPBACK | BMCR_POWER_DOWN | BMCR_ISOLATE;
+    let control = read(regs_io, delay, phy, BMCR)?;
+    if control & (UNUSABLE | BMCR_ANEG_ENABLE) != BMCR_ANEG_ENABLE
+        || read(regs_io, delay, phy, ANAR)? & ANAR_ADVERTISE != ANAR_ADVERTISE
+        || read(regs_io, delay, phy, GBCR)? & GBCR_ADV_1000_FULL == 0
+    {
+        return Ok(None);
+    }
+    // The first read answers for a link that was ever down since the last.
+    read(regs_io, delay, phy, BMSR)?;
+    resolve(regs_io, delay, phy)
+}
+
 /// Reset the PHY, publish this driver's full 10/100/1000 advertisement, and
 /// start autonegotiation.
 ///
@@ -218,7 +257,7 @@ fn transact<R: GenetRegs, D: Delay>(
 /// As [`read`]: a PHY that never answers, or never clears its self-clearing
 /// reset within the clause-22 500 ms bound, is refused with
 /// [`DriverError::DeviceFault`] rather than driven blind.
-pub fn start_autoneg<R: GenetRegs, D: Delay>(
+fn negotiate<R: GenetRegs, D: Delay>(
     regs_io: &mut R,
     delay: &D,
     phy: u8,
@@ -250,44 +289,15 @@ pub fn start_autoneg<R: GenetRegs, D: Delay>(
     write(regs_io, delay, phy, BMCR, bmcr)
 }
 
-/// Wait — bounded by [`AUTONEG_TIMEOUT_US`] — for autonegotiation to
-/// complete, then resolve the link.
-///
-/// [`None`] means there is no link: either negotiation did not finish inside
-/// the bound (no partner on the wire) or it finished with the link down.
-/// That is a normal state, not a failure — the interface comes up link-down
-/// and the PHY's link-change interrupt drives [`resolve`] again later.
-///
-/// # Errors
-///
-/// As [`read`].
-pub fn await_link<R: GenetRegs, D: Delay>(
-    regs_io: &mut R,
-    delay: &D,
-    phy: u8,
-) -> Result<Option<Link>, DriverError> {
-    let deadline = delay.now_us().saturating_add(AUTONEG_TIMEOUT_US);
-    loop {
-        let status = read(regs_io, delay, phy, BMSR)?;
-        if status & BMSR_ANEG_COMPLETE != 0 && status & BMSR_LINK_UP != 0 {
-            return resolve(regs_io, delay, phy);
-        }
-        if delay.now_us() >= deadline {
-            return Ok(None);
-        }
-        delay.delay_us(AUTONEG_POLL_INTERVAL_US);
-    }
-}
-
 /// Resolve the current link from the PHY's status registers, without
 /// waiting.
 ///
 /// Returns [`None`] when the link is down or negotiation has not completed.
-/// Otherwise the highest-common-denominator mode of this driver's
-/// advertisement and the partner's abilities: gigabit from the 1000BASE-T
-/// status register first, then 100, then 10, full duplex preferred at each
-/// rate. Because the advertisement published by [`start_autoneg`] is the
-/// complete set, the partner's abilities alone decide the outcome.
+/// Otherwise the highest-common-denominator mode of the PHY's advertisement
+/// and the partner's abilities: gigabit from the 1000BASE-T status register
+/// first, then 100, then 10, full duplex preferred at each rate. A link kept
+/// from before ([`start`]) offered every mode but, it may be, half-duplex
+/// gigabit, so for that one alone the advertisement is asked too.
 ///
 /// # Errors
 ///
@@ -308,7 +318,9 @@ pub fn resolve<R: GenetRegs, D: Delay>(
             full_duplex: true,
         }));
     }
-    if gigabit & GBSR_LP_1000_HALF != 0 {
+    if gigabit & GBSR_LP_1000_HALF != 0
+        && read(regs_io, delay, phy, GBCR)? & GBCR_ADV_1000_HALF != 0
+    {
         return Ok(Some(Link {
             speed: LinkSpeed::Thousand,
             full_duplex: false,

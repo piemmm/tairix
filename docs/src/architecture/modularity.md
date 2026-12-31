@@ -330,9 +330,11 @@ property is proven *through the HAL*.
 The `TlbShootdown` slice (`kernel/arch/api::tlb`) gives the kernel one
 name for per-CPU single-page TLB invalidation, whose instruction differs
 per target: x86_64 `invlpg`, aarch64 `tlbi vaae1is` (with `dsb`/`isb`
-barriers), riscv64 `sfence.vma`. `kernel/mem`'s per-process map/unmap
-path calls `TlbShootdown::flush_page` after editing a leaf so the next
-access re-walks the updated table. A flush only ever *discards* cached
+barriers), riscv64 `sfence.vma`. `kernel/mem`'s per-process `unmap`
+calls `TlbShootdown::flush_page` after clearing a leaf so the next
+access re-walks the updated table, and its `map` calls `publish_mappings`, which
+invalidates nothing on a port that never caches an absent entry. A flush only ever
+*discards* cached
 state, so it is infallible by construction; `tlb::conformance::run_all`
 proves the observable half on the host (object-safe, panic-free for any
 address, including misaligned and zero) for every port — the real

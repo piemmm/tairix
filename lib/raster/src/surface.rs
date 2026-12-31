@@ -277,7 +277,8 @@ impl Surface {
     /// refuses the pixels, so the caller fails closed rather than panicking.
     #[must_use]
     pub fn new(width: u32, height: u32) -> Option<Self> {
-        Self::filled(width, height, Pixel::TRANSPARENT)
+        let pixels = fallible::zeroed(pixel_count(width, height)?)?;
+        Some(Self::holding(width, height, Store::Owned(pixels)))
     }
 
     /// Allocate a `width`×`height` surface with every pixel set to
@@ -288,14 +289,19 @@ impl Surface {
     /// of memory refuses: the pixels are reserved before they are written.
     #[must_use]
     pub fn filled(width: u32, height: u32, fill: Pixel) -> Option<Self> {
-        let count = pixel_count(width, height)?;
-        Some(Self {
+        let pixels = fallible::filled(pixel_count(width, height)?, fill)?;
+        Some(Self::holding(width, height, Store::Owned(pixels)))
+    }
+
+    /// A surface of `pixels`, which hold a `width`×`height` picture's.
+    fn holding(width: u32, height: u32, pixels: Store) -> Self {
+        Self {
             width,
             height,
             clip: ClipRect::whole(width, height),
             origin: Origin::default(),
-            pixels: Store::Owned(fallible::filled(count, fill)?),
-        })
+            pixels,
+        }
     }
 
     /// A `width`×`height` surface drawing into `memory`, whose leading pixels
@@ -307,13 +313,7 @@ impl Surface {
     #[must_use]
     pub fn lent(width: u32, height: u32, memory: Box<dyn PixelMemory>) -> Option<Self> {
         let pixels = Store::lent(memory, pixel_count(width, height)?)?;
-        Some(Self {
-            width,
-            height,
-            clip: ClipRect::whole(width, height),
-            origin: Origin::default(),
-            pixels,
-        })
+        Some(Self::holding(width, height, pixels))
     }
 
     /// This surface's pixel buffer reused as a `width`×`height` surface
@@ -334,7 +334,7 @@ impl Surface {
                 }
             }
             Store::Lent { .. } => {
-                self.pixels = Store::Owned(fallible::filled(count, Pixel::TRANSPARENT)?);
+                self.pixels = Store::Owned(fallible::zeroed(count)?);
             }
         }
         self.width = width;
@@ -539,13 +539,31 @@ impl Surface {
     /// rather than drawing part of a picture.
     #[must_use]
     pub fn write_rgba8(&mut self, rgba: &[u8]) -> bool {
-        let whole = pixel_count(self.width, self.height)
-            .filter(|count| count.checked_mul(4) == Some(rgba.len()));
-        if whole.is_none() {
+        self.pixels.len().checked_mul(4) == Some(rgba.len()) && self.write_rgba8_rows(0, rgba)
+    }
+
+    /// [`write_rgba8`](Self::write_rgba8) for the rows `rgba` holds, from `first_row`
+    /// down: a picture that arrives a run of rows at a time is written where it belongs
+    /// as it comes, never held whole beside the surface.
+    ///
+    /// Answers `false`, writing nothing, where `rgba` is not whole rows or runs past the
+    /// bottom.
+    #[must_use]
+    pub fn write_rgba8_rows(&mut self, first_row: u32, rgba: &[u8]) -> bool {
+        let Some(start) = pixel_count(self.width, first_row) else {
             return false;
-        }
-        let (quads, _remainder) = rgba.as_chunks::<4>();
-        for (slot, &[r, g, b, a]) in self.pixels.iter_mut().zip(quads) {
+        };
+        let (quads, remainder) = rgba.as_chunks::<4>();
+        let whole_rows = remainder.is_empty()
+            && usize::try_from(self.width).is_ok_and(|width| quads.len().is_multiple_of(width));
+        let slots = start
+            .checked_add(quads.len())
+            .and_then(|end| self.pixels.get_mut(start..end))
+            .filter(|_| whole_rows);
+        let Some(slots) = slots else {
+            return false;
+        };
+        for (slot, &[r, g, b, a]) in slots.iter_mut().zip(quads) {
             *slot = Color::rgba(r, g, b, a).premultiply();
         }
         true

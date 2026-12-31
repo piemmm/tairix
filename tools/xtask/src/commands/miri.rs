@@ -580,9 +580,10 @@ pub const TARGETS: &[Target] = &[
         scope: Scope::LibModules {
             modules: &["accel::", "lent::", "columns::"],
             reason: "the crate denies `unsafe` outside its two kernel modules, the lent-memory \
-                     view and the column bands, whose own tests drive all of it, the bands' \
-                     threaded one putting their disjointness before the data-race detector; \
-                     the rest of the library reaches the same kernels through dispatch at \
+                     view, the column bands and the pixel's claim to be made of zeroed memory, \
+                     which the bands' surfaces are; their own tests drive all of it, the bands' \
+                     threaded one putting their disjointness before the data-race detector. \
+                     The rest of the library reaches the same kernels through dispatch at \
                      image size and borrows owned surfaces as safe slices, hours interpreted \
                      for no path these do not already take",
         },
@@ -639,16 +640,11 @@ pub const TARGETS: &[Target] = &[
         features: &[],
         scope: Scope::LibExcept {
             skip: &[
-                "ramtest::tests::a_window_flushes_its_samples_a_batch_per_barrier",
-                "ramtest::tests::a_stuck_cell_past_the_first_batch_is_named",
                 "ramzip::tier::tests::band_cap_is_enforced_and_escalation_is_deterministic",
             ],
-            reason: "the two RAM-test windows are more than one batch of samples because the \
-                     batching is their assertion, half a mebibyte of model cells and nearly \
-                     three minutes each interpreted, through safe code the smaller windows \
-                     beside them reach too. The compressed tier's cap test compresses page after \
-                     page until a two-page compressed cap refuses one, the count being its \
-                     assertion: eight minutes interpreted, through the compressor's safe code \
+            reason: "the compressed tier's cap test compresses page after page until a two-page \
+                     compressed cap refuses one, the count being its assertion: eight minutes \
+                     interpreted, through the compressor's safe code \
                      and the frame accesses the tier's round-trip tests reach. The crate's \
                      integration targets are excluded too: the loom model does not build under \
                      the interpreter and the fuzz harnesses are budgeted elsewhere",

@@ -216,7 +216,7 @@ pub(crate) struct EntryState {
     pub(crate) favourite: Option<Neighbours>,
     /// The account has a record of using it.
     pub(crate) used: bool,
-    /// The console has an elevation broker to authorise an account.
+    /// It can be run as an administrator.
     pub(crate) elevation: bool,
 }
 

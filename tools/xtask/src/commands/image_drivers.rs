@@ -4,7 +4,7 @@
 //! `tools/mkimage` is a pure library: it plants bundle *bytes* into the
 //! read-only `/System` store but never drives `cargo`. This module is the
 //! orchestration half — it builds each user-space driver crate
-//! position-independent for the freestanding `aarch64-unknown-none` target,
+//! position-independent for the freestanding `aarch64-tairix-none` target,
 //! converts the linked PIE ELF to an `rxe` image (relocated for the
 //! production user-image bias and stamped with the kernel's compiled-in
 //! syscall CFI tag), and wraps that `rxe` as the signed payload of a
@@ -2255,7 +2255,6 @@ mod tests {
     use tairix_abi::{DriverBindKey, Errno, HwMatchKey, SIMPLE_FRAMEBUFFER_COMPATIBLE};
     use tairix_devmatch::{resolve, MatchResolution};
     use tairix_drv_network_virtio_net::VIRTIO_NET_DEVICE_ID;
-    use tairix_drvhost::store::scan_store;
     use tairix_drvhost::{DriverStore, ImageSource};
 
     use crate::commands::driver_exits::collect_manifests;
@@ -2369,8 +2368,12 @@ mod tests {
     /// Scan the whole store, candidate indices pinned by scan order (input 0,
     /// display 1, virtio-net 2, GENET 3, PL031 4, display engine 5).
     fn scanned_store(source: &BundleSource) -> DriverStore {
-        let paths: Vec<&str> = source.all().iter().map(|(p, _)| p.as_str()).collect();
-        scan_store(source, &paths, &DiscardSink)
+        let mut store = DriverStore::default();
+        let mut image = Vec::new();
+        for (path, _) in source.all() {
+            store.scan(source, path, &mut image, &DiscardSink);
+        }
+        store
     }
 
     #[test]

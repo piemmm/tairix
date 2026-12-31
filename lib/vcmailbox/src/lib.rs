@@ -53,6 +53,7 @@ use tairix_abi::driver::pci::CLASS_USB_XHCI;
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, HwMatchKey, RegisterWindow,
+    EXACT_BIND_PRIORITY,
 };
 
 #[cfg(test)]
@@ -162,16 +163,12 @@ pub const VL805_KEY: HwMatchKey = HwMatchKey::pci(0x1106, 0x3483, CLASS_USB_XHCI
 /// the board wires it.
 pub const VL805_FIRMWARE_DEV_ADDR: u32 = 0x0010_0000;
 
-/// The bind priority [`BIND_KEYS`] carries. An exact `compatible`-string
-/// match ranks above a generic class-wildcard driver.
-const BIND_PRIORITY: u16 = 10;
-
 /// The `VideoCore` mailbox service driver's hardware bind table: the BCM2711 firmware mailbox, matched by its device-tree
 /// [`MAILBOX_COMPATIBLE`] string. The single source of truth the signed
 /// `vcmailbox` bundle's bind table is authored from and `devmgr` resolves a
 /// discovered mailbox node against.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(MAILBOX_COMPATIBLE),
 )];
 

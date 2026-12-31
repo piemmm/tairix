@@ -302,10 +302,13 @@ image mounts fast.
 **64 pages per region** (`MAX_CACHED_PAGES`, shared with the
 reconcile scratch arrays of §12),
 volume-independent: a cache miss costs one block read, never a failure, so
-several 100 TB+ volumes mount together on a 1 GiB machine. A changed page
-moves out of that cache when it enters the shared dirty set, so
-staging never retains a second page-sized copy; its drain window is bounded
-below the cache footprint. Other write-path-only structures — the map's
+several 100 TB+ volumes mount together on a 1 GiB machine. A sync moves each
+changed page out of that cache as it enters the shared dirty set, so
+staging the map never holds it twice. A page the cache has no more room for is
+written back with the changed pages that lie against it, in one request of up to
+the 64 KiB run every drain gathers, and those stay resident: a volume grown onto a
+larger disk so writes the map it lays in runs, not a page at a time.
+Other write-path-only structures — the map's
 allocation/metadata cursors, the per-transaction bookkeeping, the
 pending-discard queue (capped at `MAX_PENDING_DISCARD_RUNS`, a dropped run
 merely stays un-discarded until a future free, trim pass, or rebuild requeues
@@ -905,7 +908,8 @@ the same footprint.
   so an interrupted pass leaks nothing. Like the allocation map it is
   single-copy and updated in place, never copy-on-written.
 - Every page is nonetheless **sealed** with the ordinary block header,
-  and the pass **writes every page before it reads any**, so a page that fails
+  and the pass **writes every page before it reads any**, a 64 KiB run to a
+  request as its later write-backs are, so a page that fails
   to authenticate at its own address under its array's owner is a device fault.
   The array's contents drive corrections to authoritative refcounts, so
   "unauthenticated bytes read as zero" would be a fail-open path.
@@ -1057,9 +1061,10 @@ After power loss, mount selects the highest valid committed root. A partial
 transaction is ignored. Full `arxfs check` is not required for ordinary crash
 recovery.
 
-**The ring scan writes nothing until it has chosen.** Every slot and its root
-are read and authenticated first; only then is a bad primary of the chosen
-slot or of its root rewritten from the companion. A superseded generation's
+**The ring scan writes nothing until it has chosen.** Every slot is read and
+authenticated, and then roots from the newest slot down until one holds, so an
+older root is read only where the newest did not commit; only then is a bad
+primary of the chosen slot or of its root rewritten from the companion. A superseded generation's
 root blocks were freed by the commit after it, so the live volume may hold data
 there beside a companion that still authenticates: repairing that root would
 overwrite the data. A repair the device refuses does not fail the mount — the
@@ -1514,6 +1519,10 @@ beyond the new EOF through the normal path; removed holes need no physical
 free. A partial write that makes the whole resulting logical record zero
 becomes a hole (the read-modify-write reconstructs the full record, so
 `store_block` sees the zeros).
+
+**Length.** A file may be as long as a signed 64-bit offset reaches, whatever its
+volume's size: the volume bounds what a file stores (`NoSpace`), and its holes
+store nothing.
 
 **Interaction with the other layers.** Scrub, check, and rescue iterate the
 extent runs only, so a hole is never read, never faulted on, and needs no

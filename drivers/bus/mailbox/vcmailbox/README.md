@@ -85,7 +85,7 @@ It runs in user space (no `CAP_DRV_KERNEL`).
 ## Install
 
 `cargo xtask image --target aarch64-rpi` cross-compiles this crate
-position-independent for `aarch64-unknown-none` (its own `Run.ld`), converts
+position-independent for `aarch64-tairix-none` (its own `Run.ld`), converts
 the linked PIE ELF to an `rxe`, and wraps it as a signed `kind = UserSpace`
 `DriverManifest` (the capabilities above, the crate's `lib/vcmailbox::BIND_KEYS`
 bind table, signed with the kernel's driver-signing seed). The bundle is

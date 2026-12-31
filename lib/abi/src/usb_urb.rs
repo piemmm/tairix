@@ -965,21 +965,16 @@ impl IsoGrant {
     }
 }
 
-/// High tag of a class driver's isochronous notify-port id.
-const ISO_NOTIFY_ENDPOINT_TAG: u64 = 0x5553_0000_0000_0000;
-
 /// The notify port a class driver binds for its stream on `endpoint`
 /// (a `bEndpointAddress`), from its own kernel-attested `pid`.
 ///
 /// The HCD derives the same id from the caller's attested origin, so a class
 /// driver cannot name another process's port and make the HCD a relay for
 /// wakes it never asked for. The id is unreserved, so binding it needs no
-/// privilege; `pid` takes the 40 bits [`crate::PID_MAX`] spans and the
-/// endpoint address the low byte, so the fields tile the word and no pid
-/// reaches the tag.
+/// privilege, and the endpoint address is its slot.
 #[must_use]
 pub const fn iso_notify_endpoint_for(pid: u64, endpoint: u8) -> u64 {
-    crate::ipc::tagged_port(ISO_NOTIFY_ENDPOINT_TAG, pid, endpoint as u64)
+    crate::ipc::ProcessPorts::UsbStream.port(pid, endpoint as u64)
 }
 
 /// Magic opening every [`IsoNotify`]: `"USBN"`.

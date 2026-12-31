@@ -26,15 +26,16 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_abi::driver_store::FIRST_FOLDER_RANK;
 use tairix_abi::hwlink::LinkRole;
-use tairix_abi::{Errno, HwNode};
+use tairix_abi::{Errno, HwDeviceClass, HwNode};
 use tairix_devmatch::{resolve, DriverCandidate, MatchResolution};
 use tairix_log::{Field, Level, Sink};
 use tairix_util::fmt::{format_hex_u64, format_i32};
 use tairix_util::retry::RestartPacer;
 
 use crate::events::{audit_node, audit_unbound, enumerated, NodeEvent};
-use crate::store::{load_driver, unload_driver, CatalogueDriver, DriverStoreCall};
+use crate::store::{load_driver, unload_driver, Catalogue, DriverStoreCall};
 
 /// The last match decision reported for a node, so an unchanged decision is
 /// **not** re-logged when the reactive loop re-evaluates the tree.
@@ -257,20 +258,47 @@ fn never_serves(report: Option<&NodeReport>) -> bool {
 /// it serves or is refused, and a supplier may sit later in the tree than its
 /// consumer, so a pass that bound or refused something is followed by
 /// another.
+///
+/// While `whole` is false `catalogue` is only what has been read of the store, and
+/// what a driver still to be read might match better is left undecided: a node is
+/// bound to a driver whose match outranks any other's
+/// ([`FIRST_FOLDER_RANK`]), and none is said to have no driver.
+///
+/// Drivers load one after another, a bus's first, then an input device's, a display's
+/// last, and one just loaded may find a device more urgent than those still in
+/// line. So before each of these after the first, `moved` is asked whether the tree
+/// has, and if it has this breaks off, answering `true`: something is left to load,
+/// over the tree read again.
+#[must_use]
+// The inputs of a pass are the loop's own, each its own type; a struct would only
+// rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn match_and_load<C: DriverStoreCall + ?Sized>(
     nodes: &[HwNode],
-    catalogue: &[CatalogueDriver],
+    catalogue: &Catalogue,
     candidates: &[DriverCandidate<'_>],
     store: &mut C,
     reply_buf: &mut [u8],
     state: &mut AutoloadState,
     sink: &dyn Sink,
-) {
+    moved: &mut dyn FnMut() -> bool,
+) -> bool {
     loop {
         let before = decided(state);
-        match_and_load_once(nodes, catalogue, candidates, store, reply_buf, state, sink);
+        let pass = Pass::new(nodes, candidates, catalogue.whole, state);
+        let unbound = decide_unloaded(&pass, state, sink);
+        for (loaded, at) in pass.in_line(unbound, state, sink).into_iter().enumerate() {
+            if loaded > 0 && pass.urgency[at] > Urgency::Bus && moved() {
+                return true;
+            }
+            let Some(MatchResolution::Winner { candidate, .. }) = pass.resolved[at] else {
+                continue;
+            };
+            let bundle_id = catalogue.drivers[candidate].bundle_id;
+            load(&nodes[at], bundle_id, store, reply_buf, state, sink);
+        }
         if decided(state) == before {
-            return;
+            return false;
         }
     }
 }
@@ -289,27 +317,20 @@ fn decided(state: &AutoloadState) -> (usize, usize) {
     (state.bindings.len(), never)
 }
 
-/// One pass of [`match_and_load`] over every node.
-fn match_and_load_once<C: DriverStoreCall + ?Sized>(
-    nodes: &[HwNode],
-    catalogue: &[CatalogueDriver],
-    candidates: &[DriverCandidate<'_>],
-    store: &mut C,
-    reply_buf: &mut [u8],
-    state: &mut AutoloadState,
-    sink: &dyn Sink,
-) {
-    let pass = Pass::new(nodes, candidates, state);
-    for (at, node) in nodes.iter().enumerate() {
+/// Decide every node of `pass` that asks for no load, answering the positions of
+/// those a driver matches and none is bound to.
+fn decide_unloaded(pass: &Pass<'_>, state: &mut AutoloadState, sink: &dyn Sink) -> Vec<usize> {
+    let mut unbound = Vec::new();
+    for (at, node) in pass.nodes.iter().enumerate() {
         if node.is_root() {
             continue;
         }
         let id = node.id();
         match pass.resolved[at] {
-            MatchResolution::Unmatched => {
-                // Before the catalogue arrives, nothing says a device has no
+            None | Some(MatchResolution::Unmatched) => {
+                // Before the whole catalogue arrives, nothing says a device has no
                 // driver.
-                let device = enumerated(node).filter(|_| !candidates.is_empty());
+                let device = enumerated(node).filter(|_| pass.whole);
                 let report = if device.is_some() {
                     NodeReport::Undriven
                 } else {
@@ -319,7 +340,7 @@ fn match_and_load_once<C: DriverStoreCall + ?Sized>(
                     audit_unbound(sink, id, device);
                 }
             }
-            MatchResolution::Tie { priority } => {
+            Some(MatchResolution::Tie { priority }) => {
                 if changed(&mut state.reported, id, NodeReport::TieRejected) {
                     let mut pbuf = [0u8; 12];
                     let priority_str = format_i32(i32::from(priority), &mut pbuf);
@@ -335,83 +356,59 @@ fn match_and_load_once<C: DriverStoreCall + ?Sized>(
                     );
                 }
             }
-            MatchResolution::Winner { candidate, .. } => {
-                let bundle_id = catalogue[candidate].bundle_id;
-                let (handle, bound_at, loaded_ns) = if let Some(&existing) = state.bindings.get(&id)
-                {
-                    if existing.ended(node, state.generation) {
-                        state.bindings.remove(&id);
-                        state.suppliers.remove(&id);
-                        driver_ended(node, &existing, state, sink);
-                        continue;
-                    }
-                    (existing.handle, existing.bound_at, existing.loaded_ns)
-                } else {
-                    let Some(handle) =
-                        load_unbound(&pass, at, bundle_id, store, reply_buf, state, sink)
-                    else {
-                        continue;
-                    };
-                    (handle, state.generation, state.now_ns)
-                };
-                // Record (or refresh) which driver this node is bound to, so
-                // the hot-removal diff can tear it down if the node later
-                // vanishes (see `unload_vanished`). A node re-matched on a
-                // re-evaluation re-records the same binding; the entry is
-                // dropped only when the node disappears or its driver unloads.
-                state.bindings.insert(
-                    id,
-                    NodeDriver {
-                        bundle_id,
-                        handle,
-                        bound_at,
-                        loaded_ns,
-                    },
-                );
-                let named: Vec<u32> = suppliers_of(node).collect();
-                if !named.is_empty() {
-                    state.suppliers.insert(id, named);
+            Some(MatchResolution::Winner { .. }) => match state.bindings.get(&id) {
+                Some(&existing) if existing.ended(node, state.generation) => {
+                    state.bindings.remove(&id);
+                    state.suppliers.remove(&id);
+                    driver_ended(node, &existing, state, sink);
                 }
-                if changed(&mut state.reported, id, NodeReport::Bound) {
-                    let mut hbuf = [0u8; 16];
-                    let handle_str = format_hex_u64(handle, &mut hbuf);
-                    audit_node(
-                        sink,
-                        NodeEvent::Bound,
-                        Level::Info,
-                        id,
-                        &[Field {
-                            key: "handle",
-                            value: tairix_log::FieldValue::Str(handle_str),
-                        }],
-                    );
-                }
-            }
+                Some(&existing) => record_bound(node, existing, state, sink),
+                None => unbound.push(at),
+            },
         }
+    }
+    unbound
+}
+
+/// Record that `driver` is bound to `node`, so the hot-removal diff can tear it down
+/// if the node later vanishes ([`unload_vanished`]); a node re-matched on a
+/// re-evaluation re-records the same binding.
+fn record_bound(node: &HwNode, driver: NodeDriver, state: &mut AutoloadState, sink: &dyn Sink) {
+    let id = node.id();
+    state.bindings.insert(id, driver);
+    let named: Vec<u32> = suppliers_of(node).collect();
+    if !named.is_empty() {
+        state.suppliers.insert(id, named);
+    }
+    if changed(&mut state.reported, id, NodeReport::Bound) {
+        let mut hbuf = [0u8; 16];
+        let handle_str = format_hex_u64(driver.handle, &mut hbuf);
+        audit_node(
+            sink,
+            NodeEvent::Bound,
+            Level::Info,
+            id,
+            &[Field {
+                key: "handle",
+                value: tairix_log::FieldValue::Str(handle_str),
+            }],
+        );
     }
 }
 
-/// Load the winning driver `bundle_id` for the unbound node at `at`, unless
-/// its node will never serve, its restart is not yet due, or a supplier holds
-/// it, answering the loaded driver's handle.
-fn load_unbound<C: DriverStoreCall + ?Sized>(
-    pass: &Pass<'_>,
-    at: usize,
-    bundle_id: u32,
-    store: &mut C,
-    reply_buf: &mut [u8],
-    state: &mut AutoloadState,
-    sink: &dyn Sink,
-) -> Option<u64> {
+/// Whether the winning driver of the unbound node at `at` is to be loaded now: not
+/// where its node will never serve, its restart is not yet due, or a supplier holds
+/// it.
+fn loadable(pass: &Pass<'_>, at: usize, state: &mut AutoloadState, sink: &dyn Sink) -> bool {
     let id = pass.nodes[at].id();
     // A changed device is republished under a new id, so a failed load or an
     // ended driver is never worth repeating for this one.
     if never_serves(state.reported.get(&id)) {
-        return None;
+        return false;
     }
     if let Some(restart) = state.restarts.get_mut(&id) {
         if restart.due_ns.is_some_and(|due| state.now_ns < due) {
-            return None;
+            return false;
         }
         // Taken now whatever this pass decides, so a held restart waits on
         // its supplier rather than on a deadline already passed.
@@ -432,10 +429,31 @@ fn load_unbound<C: DriverStoreCall + ?Sized>(
                 }],
             );
         }
-        return None;
+        return false;
     }
+    true
+}
+
+/// Load the driver `bundle_id` for `node`.
+fn load<C: DriverStoreCall + ?Sized>(
+    node: &HwNode,
+    bundle_id: u32,
+    store: &mut C,
+    reply_buf: &mut [u8],
+    state: &mut AutoloadState,
+    sink: &dyn Sink,
+) {
+    let id = node.id();
     match load_driver(store, bundle_id, id, reply_buf) {
-        Ok(handle) => Some(handle),
+        Ok(handle) => {
+            let driver = NodeDriver {
+                bundle_id,
+                handle,
+                bound_at: state.generation,
+                loaded_ns: state.now_ns,
+            };
+            record_bound(node, driver, state, sink);
+        }
         Err(errno) => {
             if changed(&mut state.reported, id, NodeReport::LoadFailed) {
                 let (event, level) = load_refusal(errno);
@@ -452,7 +470,6 @@ fn load_unbound<C: DriverStoreCall + ?Sized>(
                     }],
                 );
             }
-            None
         }
     }
 }
@@ -649,22 +666,69 @@ fn links_of(node: &HwNode) -> impl Iterator<Item = (u32, LinkRole)> + '_ {
     })
 }
 
+/// How soon a node's driver is wanted, the first the soonest.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Urgency {
+    /// It leads to more devices, some of which take their own time to come up.
+    Bus,
+    /// Somebody at the machine can do nothing without it.
+    Input,
+    /// It can wait for those.
+    Other,
+    /// A display or a GPU: the boot has the firmware's screen until its driver is up,
+    /// and that driver takes the longest of any to load.
+    Display,
+}
+
+impl Urgency {
+    fn of(node: &HwNode) -> Self {
+        match node.class() {
+            Some(HwDeviceClass::Bus) => Self::Bus,
+            Some(HwDeviceClass::Input) => Self::Input,
+            Some(HwDeviceClass::Display) => Self::Display,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Whether `found` would be the same whatever drivers were matched besides.
+fn outranks_all(found: MatchResolution) -> bool {
+    match found {
+        MatchResolution::Winner { priority, .. } | MatchResolution::Tie { priority } => {
+            priority >= FIRST_FOLDER_RANK
+        }
+        MatchResolution::Unmatched => false,
+    }
+}
+
 /// What one pass derives from the snapshot before it decides any node.
 struct Pass<'n> {
     nodes: &'n [HwNode],
-    /// Each node's match, in `nodes` order.
-    resolved: Vec<MatchResolution>,
+    /// Whether they were matched against every driver installed.
+    whole: bool,
+    /// Each node's match, in `nodes` order: `None` where a driver still to be read
+    /// might change it.
+    resolved: Vec<Option<MatchResolution>>,
     /// Each node's position in `nodes`, by id.
     position: BTreeMap<u32, usize>,
     /// Each node's wait component ([`wait_components`]).
     component: Vec<usize>,
+    /// How soon each node's driver is wanted: a supplier's as soon as that of the
+    /// most urgent node it holds back.
+    urgency: Vec<Urgency>,
 }
 
 impl<'n> Pass<'n> {
-    fn new(nodes: &'n [HwNode], candidates: &[DriverCandidate<'_>], state: &AutoloadState) -> Self {
-        let resolved: Vec<MatchResolution> = nodes
+    fn new(
+        nodes: &'n [HwNode],
+        candidates: &[DriverCandidate<'_>],
+        whole: bool,
+        state: &AutoloadState,
+    ) -> Self {
+        let resolved: Vec<Option<MatchResolution>> = nodes
             .iter()
             .map(|node| resolve(node.match_keys(), candidates))
+            .map(|found| (whole || outranks_all(found)).then_some(found))
             .collect();
         let position = nodes
             .iter()
@@ -673,24 +737,53 @@ impl<'n> Pass<'n> {
             .collect();
         let mut pass = Self {
             nodes,
+            whole,
             resolved,
             position,
             component: Vec::new(),
+            urgency: nodes.iter().map(Urgency::of).collect(),
         };
-        pass.component = wait_components(&pass.waits(state));
+        let waits = pass.waits(state);
+        pass.component = wait_components(&waits);
+        let urgent = |&at: &usize| pass.urgency[at] < Urgency::Display;
+        let mut spreading: Vec<usize> = (0..nodes.len()).filter(urgent).collect();
+        while let Some(at) = spreading.pop() {
+            for &supplier in waits.edges(at) {
+                if pass.urgency[at] < pass.urgency[supplier] {
+                    pass.urgency[supplier] = pass.urgency[at];
+                    spreading.push(supplier);
+                }
+            }
+        }
         pass
     }
 
+    /// Those of the `unbound` nodes whose drivers are to be loaded now, the most
+    /// urgent first and otherwise in the tree's order.
+    fn in_line(
+        &self,
+        mut unbound: Vec<usize>,
+        state: &mut AutoloadState,
+        sink: &dyn Sink,
+    ) -> Vec<usize> {
+        unbound.retain(|&at| loadable(self, at, state, sink));
+        unbound.sort_by_key(|&at| self.urgency[at]);
+        unbound
+    }
+
     /// The position of `supplier` when it is in the tree and holds back the
-    /// consumers it serves in `role`: a driver matches it, it is not yet
-    /// serving, and its load was not refused.
+    /// consumers it serves in `role`: a driver matches it or one still to be read
+    /// may, it is not yet serving, and its load was not refused.
     fn holding_back(&self, supplier: u32, role: LinkRole, state: &AutoloadState) -> Option<usize> {
         if never_serves(state.reported.get(&supplier)) {
             return None;
         }
         let &found = self.position.get(&supplier)?;
         let undecided = !self.nodes[found].serves(role)
-            && matches!(self.resolved[found], MatchResolution::Winner { .. });
+            && matches!(
+                self.resolved[found],
+                None | Some(MatchResolution::Winner { .. })
+            );
         undecided.then_some(found)
     }
 
@@ -851,10 +944,20 @@ pub(crate) const SUPPLIER_KEY: tairix_abi::hwtree::HwMatchKey =
 /// pass holds, rather than a second hand-built copy.
 #[cfg(test)]
 pub(crate) fn linked(id: u32, key: tairix_abi::hwtree::HwMatchKey, suppliers: &[u32]) -> HwNode {
+    linked_as(id, HwDeviceClass::Other, key, suppliers)
+}
+
+/// [`linked`], for a node of `class`.
+#[cfg(test)]
+fn linked_as(
+    id: u32,
+    class: HwDeviceClass,
+    key: tairix_abi::hwtree::HwMatchKey,
+    suppliers: &[u32],
+) -> HwNode {
     use tairix_abi::driver::clock::CLOCK_CONTROLLER_ENDPOINTS;
     use tairix_abi::hwlink::LinkRequest;
-    use tairix_abi::hwtree::HwDeviceClass;
-    let mut node = HwNode::new(id, 1, HwDeviceClass::Other);
+    let mut node = HwNode::new(id, 1, class);
     node.push_match_key(key).expect("key fits");
     for (index, &supplier) in (0u8..).zip(suppliers) {
         let request = LinkRequest::new(
@@ -874,6 +977,7 @@ pub(crate) fn linked(id: u32, key: tairix_abi::hwtree::HwMatchKey, suppliers: &[
 mod tests {
     use super::*;
     use crate::events;
+    use crate::store::CatalogueDriver;
     use crate::testsink::RecordingSink;
 
     use alloc::vec;
@@ -881,7 +985,7 @@ mod tests {
 
     use tairix_abi::driver::DriverEnding;
     use tairix_abi::driver_store::{encode_error_reply, encode_unload_reply, StoreRequest};
-    use tairix_abi::hwtree::{HwDeviceClass, HwMatchKey};
+    use tairix_abi::hwtree::HwMatchKey;
     use tairix_abi::DriverBindKey;
 
     /// A driver-store seam that records every `Unload { handle }` and frames
@@ -1066,41 +1170,48 @@ mod tests {
         };
         let clock = HwMatchKey::compatible(b"vendor,clock").expect("a short string");
         let nodes = [node(2, HwMatchKey::sdio(0x02d0, 0xa9a6)), node(3, clock)];
-        let catalogue = [CatalogueDriver {
-            bundle_id: 7,
-            bind_keys: vec![DriverBindKey::new(5, HwMatchKey::sdio(0x02d0, 0xa9bf))],
-        }];
-        let candidates: Vec<_> = catalogue.iter().map(CatalogueDriver::candidate).collect();
+        let catalogue = |whole| Catalogue {
+            drivers: vec![CatalogueDriver {
+                bundle_id: 7,
+                bind_keys: vec![DriverBindKey::new(5, HwMatchKey::sdio(0x02d0, 0xa9bf))],
+            }],
+            whole,
+        };
         let mut state = AutoloadState::default();
         let mut reply = [0u8; 64];
-        let mut pass = |catalogue: &[CatalogueDriver], candidates: &[DriverCandidate<'_>]| {
+        let mut pass = |catalogue: &Catalogue| {
             let sink = RecordingSink::new();
-            match_and_load(
+            let drivers = catalogue.drivers.iter();
+            let candidates: Vec<_> = drivers.map(CatalogueDriver::candidate).collect();
+            let left = match_and_load(
                 &nodes,
                 catalogue,
-                candidates,
+                &candidates,
                 &mut RefusingStore(Vec::new()),
                 &mut reply,
                 &mut state,
                 &sink,
+                &mut || false,
             );
+            assert!(!left);
             sink
         };
 
-        let before = pass(&[], &[]);
-        assert_ne!(
-            before.level_of(events::NODE_UNBOUND.0),
-            Some(Level::Info),
-            "with no catalogue nothing says the device has no driver"
-        );
-        let told = pass(&catalogue, &candidates);
+        for part in [Catalogue::default(), catalogue(false)] {
+            assert_ne!(
+                pass(&part).level_of(events::NODE_UNBOUND.0),
+                Some(Level::Info),
+                "with no more than a part of the catalogue nothing says the device has no driver"
+            );
+        }
+        let told = pass(&catalogue(true));
         assert_eq!(told.ids(), [events::NODE_UNBOUND.0], "the card alone");
         assert_eq!(told.level_of(events::NODE_UNBOUND.0), Some(Level::Info));
         let field = |key| told.field_of(events::NODE_UNBOUND.0, key);
         assert_eq!(field("bus").as_deref(), Some("sdio"));
         assert_eq!(field("vendor_hex").as_deref(), Some("02d0"));
         assert_eq!(field("device_hex").as_deref(), Some("a9a6"));
-        assert!(pass(&catalogue, &candidates).ids().is_empty(), "once");
+        assert!(pass(&catalogue(true)).ids().is_empty(), "once");
     }
 
     #[test]
@@ -1112,11 +1223,14 @@ mod tests {
             node
         };
         let nodes = [input(2), input(3), input(4)];
-        let catalogue = [CatalogueDriver {
-            bundle_id: 7,
-            bind_keys: vec![DriverBindKey::new(5, key)],
-        }];
-        let candidates: Vec<_> = catalogue.iter().map(CatalogueDriver::candidate).collect();
+        let catalogue = Catalogue {
+            drivers: vec![CatalogueDriver {
+                bundle_id: 7,
+                bind_keys: vec![DriverBindKey::new(5, key)],
+            }],
+            whole: true,
+        };
+        let candidates = [catalogue.drivers[0].candidate()];
         let mut store = RefusingStore(vec![
             (2, Errno::DeviceOffline),
             (3, Errno::Busy),
@@ -1126,7 +1240,7 @@ mod tests {
         let mut state = AutoloadState::default();
         let mut reply = [0u8; 64];
 
-        match_and_load(
+        let left = match_and_load(
             &nodes,
             &catalogue,
             &candidates,
@@ -1134,7 +1248,9 @@ mod tests {
             &mut reply,
             &mut state,
             &sink,
+            &mut || false,
         );
+        assert!(!left);
 
         assert_eq!(
             sink.ids(),
@@ -1174,6 +1290,8 @@ mod tests {
     struct LoadingStore {
         refuse: Vec<u32>,
         loads: Vec<u32>,
+        /// The bundle each of `loads` was asked of.
+        bundles: Vec<u32>,
         unloads: Vec<u64>,
     }
 
@@ -1182,6 +1300,7 @@ mod tests {
             Self {
                 refuse: refuse.to_vec(),
                 loads: Vec::new(),
+                bundles: Vec::new(),
                 unloads: Vec::new(),
             }
         }
@@ -1190,8 +1309,9 @@ mod tests {
     impl DriverStoreCall for LoadingStore {
         fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
             match StoreRequest::decode(request)? {
-                StoreRequest::Load { node_id, .. } => {
+                StoreRequest::Load { node_id, bundle_id } => {
                     self.loads.push(node_id);
+                    self.bundles.push(bundle_id);
                     if self.refuse.contains(&node_id) {
                         return encode_error_reply(reply, Errno::PermissionDenied);
                     }
@@ -1258,25 +1378,176 @@ mod tests {
         state: &mut AutoloadState,
         sink: &RecordingSink,
     ) {
-        let catalogue: Vec<CatalogueDriver> = (1u32..)
+        let left = react_while(nodes, served, store, state, sink, &mut || false);
+        assert!(!left, "a tree that stands still");
+    }
+
+    /// [`react`] over a tree that has `moved`, answering whether drivers are left to
+    /// load.
+    fn react_while(
+        nodes: &[HwNode],
+        served: &[HwMatchKey],
+        store: &mut LoadingStore,
+        state: &mut AutoloadState,
+        sink: &RecordingSink,
+        moved: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let drivers = (1u32..)
             .zip(served)
             .map(|(bundle_id, &key)| CatalogueDriver {
                 bundle_id,
                 bind_keys: vec![DriverBindKey::new(5, key)],
             })
             .collect();
-        let candidates: Vec<_> = catalogue.iter().map(CatalogueDriver::candidate).collect();
+        let whole = true;
+        load_from(
+            &Catalogue { drivers, whole },
+            nodes,
+            store,
+            state,
+            sink,
+            moved,
+        )
+    }
+
+    /// Run one reaction over `nodes` with what `catalogue` holds of the store.
+    fn load_from(
+        catalogue: &Catalogue,
+        nodes: &[HwNode],
+        store: &mut LoadingStore,
+        state: &mut AutoloadState,
+        sink: &RecordingSink,
+        moved: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let drivers = catalogue.drivers.iter();
+        let candidates: Vec<_> = drivers.map(CatalogueDriver::candidate).collect();
         let mut reply = [0u8; 64];
         tairix_log::set_max_level(Level::Trace);
         match_and_load(
             nodes,
-            &catalogue,
+            catalogue,
             &candidates,
             store,
             &mut reply,
             state,
             sink,
+            moved,
+        )
+    }
+
+    /// Node `id` of `class`, which [`CONSUMER_KEY`]'s driver serves.
+    fn plain(id: u32, class: HwDeviceClass) -> HwNode {
+        linked_as(id, class, CONSUMER_KEY, &[])
+    }
+
+    /// While the store is still being read a node is bound to a driver no other can
+    /// outrank and to none besides, whatever it matches; and one a driver still to be
+    /// read may supply is not loaded without its supplier.
+    #[test]
+    fn only_what_no_driver_to_come_could_outrank_is_loaded_before_the_store_is_read() {
+        let [bus, disk, clock] = [2, 3, 4].map(HwMatchKey::virtio);
+        let nodes = [
+            linked_as(2, HwDeviceClass::Bus, bus, &[]),
+            linked_as(3, HwDeviceClass::Storage, disk, &[]),
+            linked_as(5, HwDeviceClass::Bus, bus, &[6]),
+            linked_as(6, HwDeviceClass::Other, clock, &[]),
+        ];
+        let driver = |bundle_id, priority, key| CatalogueDriver {
+            bundle_id,
+            bind_keys: vec![DriverBindKey::new(priority, key)],
+        };
+        let early = vec![driver(1, FIRST_FOLDER_RANK + 10, bus), driver(2, 10, disk)];
+        let mut state = AutoloadState::default();
+        let mut loaded_from = |drivers: Vec<CatalogueDriver>, whole| {
+            let mut store = LoadingStore::refusing(&[]);
+            let catalogue = Catalogue { drivers, whole };
+            let sink = RecordingSink::new();
+            let still = &mut || false;
+            assert!(!load_from(
+                &catalogue, &nodes, &mut store, &mut state, &sink, still
+            ));
+            (store.loads, store.bundles)
+        };
+        assert_eq!(loaded_from(early.clone(), false), (vec![2], vec![1]));
+        let all = [early, vec![driver(3, 20, disk), driver(4, 10, clock)]].concat();
+        assert_eq!(
+            loaded_from(all, true),
+            (vec![6, 3], vec![4, 3]),
+            "a bus's supplier, then the disk by the better driver"
         );
+    }
+
+    #[test]
+    fn what_leads_to_more_devices_loads_first_input_next_and_a_display_last() {
+        let nodes = [
+            plain(2, HwDeviceClass::Display),
+            plain(3, HwDeviceClass::Input),
+            plain(4, HwDeviceClass::Bus),
+            plain(5, HwDeviceClass::Other),
+            plain(6, HwDeviceClass::Bus),
+        ];
+        let mut store = LoadingStore::refusing(&[4]);
+        let mut state = AutoloadState::default();
+        let sink = RecordingSink::new();
+        react(&nodes, &[CONSUMER_KEY], &mut store, &mut state, &sink);
+        assert_eq!(store.loads, [4, 6, 3, 5, 2]);
+    }
+
+    /// A supplier loads as soon as the most urgent node waiting for it, through others
+    /// or not, would.
+    #[test]
+    fn a_supplier_is_as_urgent_as_what_waits_for_it() {
+        let nodes = [
+            plain(2, HwDeviceClass::Input),
+            plain(3, HwDeviceClass::Other),
+            linked_as(4, HwDeviceClass::Bus, CONSUMER_KEY, &[6]),
+            linked(5, SUPPLIER_KEY, &[]),
+            linked(6, SUPPLIER_KEY, &[7]),
+            linked(7, SUPPLIER_KEY, &[]),
+            plain(8, HwDeviceClass::Display),
+            linked_as(9, HwDeviceClass::Display, SUPPLIER_KEY, &[]),
+            linked(10, CONSUMER_KEY, &[9]),
+        ];
+        let drivers = [CONSUMER_KEY, SUPPLIER_KEY];
+        let mut store = LoadingStore::refusing(&[]);
+        let mut state = AutoloadState::default();
+        let sink = RecordingSink::new();
+        react(&nodes, &drivers, &mut store, &mut state, &sink);
+        assert_eq!(store.loads, [7, 2, 3, 5, 9, 8]);
+    }
+
+    /// Loading breaks off for a tree that has moved once something less urgent than a
+    /// bus is next, but never before a first driver has loaded, so it always comes to
+    /// its end.
+    #[test]
+    fn loading_breaks_off_for_what_the_tree_may_have_gained() {
+        let nodes = [
+            plain(2, HwDeviceClass::Other),
+            plain(3, HwDeviceClass::Bus),
+            plain(4, HwDeviceClass::Bus),
+            plain(5, HwDeviceClass::Input),
+        ];
+        let mut store = LoadingStore::refusing(&[]);
+        let mut state = AutoloadState::default();
+        let sink = RecordingSink::new();
+        let mut asked = 0;
+        for loads in [&[3, 4][..], &[3, 4, 5], &[3, 4, 5, 2]] {
+            let left = react_while(
+                &nodes,
+                &[CONSUMER_KEY],
+                &mut store,
+                &mut state,
+                &sink,
+                &mut || {
+                    asked += 1;
+                    true
+                },
+            );
+            assert_eq!(store.loads, loads);
+            assert_eq!(left, loads.len() < nodes.len());
+        }
+        assert_eq!(asked, 2, "once before each that waited");
+        assert_eq!(state.bindings.len(), nodes.len());
     }
 
     #[test]

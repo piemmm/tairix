@@ -92,16 +92,12 @@ pub const GPU_ATTACHED_MAX: u64 = 1 << 30;
 /// not handed a token for.
 pub const GPU_EXPORT_TOKEN_LEN: usize = 16;
 
-/// High tag of a GPU driver's desk port.
-const DESK_ENDPOINT_TAG: u64 = 0x4744_0000_0000_0000;
-
 /// The port a GPU's driver binds for its own threads to rouse the loop that
 /// keeps its device, from its own kernel-attested `pid`. The id is
-/// unreserved, and the driver admits only its own process to it; `pid` takes
-/// the 40 bits [`crate::PID_MAX`] spans, so no pid reaches the tag.
+/// unreserved, and the driver admits only its own process to it.
 #[must_use]
 pub const fn desk_endpoint_for(pid: u64) -> u64 {
-    DESK_ENDPOINT_TAG | (pid & crate::PID_MAX)
+    crate::ipc::ProcessPorts::GpuDesk.port(pid, 0)
 }
 
 /// What a request asks of a served device: one op for each method of the

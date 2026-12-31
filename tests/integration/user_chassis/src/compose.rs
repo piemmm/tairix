@@ -414,7 +414,7 @@ impl Machine<'_> {
     /// Run the production dispatch loop on the boot CPU until `finished`
     /// holds, asked each time the loop regains the CPU.
     pub fn dispatch_until(&self, finished: impl FnMut() -> bool) {
-        tairix_kernel_core::dispatch_until(self.sched, self.arch, BOOT_CPU, finished);
+        tairix_kernel_core::dispatch_until(self.sched, self.arch, BOOT_CPU, finished, || false);
     }
 
     /// How `pid` ended, if it has, reaping it; nothing runs meanwhile.

@@ -643,7 +643,7 @@ reach the running `netstack` process. Done:
   alias — each endpoint bound exactly once across generation bumps, fail-soft
   retry if the stack is not yet up.
 - **The driver's §18.3 bind table** `tairix_drv_network_virtio_net::BIND_KEYS`
-  (`HwMatchKey::virtio(1)`, exact-match `BIND_PRIORITY`): the discovery
+  (`HwMatchKey::virtio(1)`, exact-match `EXACT_BIND_PRIORITY`): the discovery
   identity `devmgr`/the signed-manifest bind table is authored from, so a
   discovered virtio-net node resolves to this driver. Without it the driver
   process was undiscoverable; it lives in the `drivers/network/virtio_net`
@@ -2100,13 +2100,16 @@ device-support crate (§2.22). Key facts for the next worker:
   (`SYS_REV_CTRL`), masks all of `INTRL2_0` *before* programming, resets the
   RBUF and UniMAC under local loopback, programs the MAC and frame limit,
   builds both rings over one 256 KiB carve (64 × 2 KiB per direction),
-  negotiates the PHY, then enables TX/RX and unmasks exactly
+  takes the PHY's link, then enables TX/RX and unmasks exactly
   `{RXDMA done, TXDMA done, link up, link down}`.
 - **PHY** (`mdio.rs`): the UniMAC MDIO master plus generic clause-22
   autonegotiation (BMCR/BMSR/ANAR/ANLPAR + the 1000BASE-T pair) — no vendor
   register. Every handshake is bounded by wall clock and fails closed. A link
-  event re-resolves and re-programs the link on the next service doorbell, so
-  a cable change needs no driver restart.
+  the PHY negotiated before there was a driver is kept; one still to be made is
+  not waited for. The external PHY's link raises no dependable interrupt at the
+  MAC, so the serve loop looks at it on a timer (`Net::link_look_ns`: ten times a
+  second while negotiating, once a second otherwise) and re-programs the MAC on the
+  next service doorbell, so a cable change needs no driver restart.
 - **`Net::service` is non-blocking**: reclaim completed transmits, drain the
   ring into free slots, harvest deliveries. `rx_ring_full` back-pressures with
   the frame left in its descriptor; error/fragmented/malformed descriptors are

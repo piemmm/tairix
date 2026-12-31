@@ -162,6 +162,8 @@ Extending a file with no written data creates a hole between the old EOF and the
 
 For example, setting file size to 10 MiB without writing data creates a 10 MiB logical file backed by no physical data records.
 
+A file's length is bounded by what a signed 64-bit offset reaches and not by its volume: a file of holes may be longer than the volume it is on.
+
 ### 6.5 Truncation
 
 Shrinking a file removes all extents beyond the new EOF. Removed physical data extents are released through the normal COW/refcount/free path. Removed ZERO extents only require metadata updates.

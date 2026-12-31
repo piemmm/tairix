@@ -132,18 +132,22 @@ pub trait MemMap: Sync {
     /// returns [`Errno::NotImplemented`] to mark an inert interface.
     fn map(&self, len: usize, flags: MapFlags, addr_hint: u64) -> Result<u64, Errno>;
 
-    /// Back the one reserved page at `page_va` as [`MemMap::map`] does, but
-    /// only if `holds` — asked under the lock of the caller's own space —
-    /// answers that the caller still holds it. A release takes its range out
-    /// of the holding before it takes that lock to release a page, so none can
-    /// slip between the answer and the mapping and leave a page mapped that no
-    /// record holds.
+    /// Back the reserved page at `page_va` as [`MemMap::map`] does, and with it
+    /// those after it that the caller looks to want next
+    /// ([`LiveUserSpace::back_anonymous`](tairix_kernel_mem::LiveUserSpace::back_anonymous)),
+    /// answering how many were backed.
+    ///
+    /// Never more than `held`, asked under the lock of the caller's own space,
+    /// answers that the caller still holds in a row from it. A release takes its
+    /// range out of the holding before it takes that lock to release a page, so
+    /// none can slip between the answer and the mapping and leave a page mapped
+    /// that no record holds.
     ///
     /// # Errors
     ///
-    /// [`Errno::NotFound`] when `holds` answers no; otherwise as
+    /// [`Errno::NotFound`] when `held` answers none; otherwise as
     /// [`MemMap::map`].
-    fn map_held(&self, page_va: u64, holds: &dyn Fn() -> bool) -> Result<(), Errno>;
+    fn map_held(&self, page_va: u64, held: &dyn Fn() -> u64) -> Result<u64, Errno>;
 
     /// Release the region of `len` bytes based at `base` previously reserved
     /// by [`MemMap::reserve`] from the caller's own address space.
@@ -187,7 +191,7 @@ impl MemMap for NullMemMap {
         Err(Errno::NotImplemented)
     }
 
-    fn map_held(&self, _page_va: u64, _holds: &dyn Fn() -> bool) -> Result<(), Errno> {
+    fn map_held(&self, _page_va: u64, _held: &dyn Fn() -> u64) -> Result<u64, Errno> {
         Err(Errno::NotImplemented)
     }
 

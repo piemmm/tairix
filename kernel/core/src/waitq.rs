@@ -1898,11 +1898,14 @@ pub fn app_store_wake() {
 
 /// The wait-queue of those waiting for a program another task is loading, and
 /// of a task loading one nobody waits for while it leaves the disk to others,
-/// each keyed by the load (`crate::launch_load`).
+/// each keyed by the load (`crate::launch_load`); and, with no key, of whoever
+/// is to read something only for later while the boot wants the disk
+/// ([`crate::appspawn::AppStore::await_ahead`]).
 pub static APP_LOAD_WAITQ: WaitQueue = WaitQueue::new();
 
 /// Wake whoever is parked on the load `key` names: it is over, or somebody now
-/// waits for it. A fail-safe no-op before the arch hook is installed.
+/// waits for it; with no key, whoever the boot now lets read for later. A
+/// fail-safe no-op before the arch hook is installed.
 pub(crate) fn app_load_wake(key: WakeKey) {
     if let Some(arch) = wait_arch() {
         APP_LOAD_WAITQ.wake_key(arch, key);

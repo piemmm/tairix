@@ -13,6 +13,7 @@ extern crate std;
 
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::ptr::NonNull;
 
 use tairix_abi::driver::DmaAccess;
 use tairix_sync::{Once, SpinLock};
@@ -20,9 +21,9 @@ use tairix_sync::{Once, SpinLock};
 use crate::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
 use crate::dma::{DeviceTranslation, DmaCustody, DmaError};
 use crate::error::AllocError;
-use crate::frame::{Chunks, FrameBlock};
-use crate::frame::{FrameAllocator, PhysAddr, PAGE_SIZE};
-use crate::phys::SimPhysMap;
+use crate::frame::{Chunks, FaultyRam, FrameAllocator, FrameBlock, PhysAddr, PAGE_SIZE};
+use crate::phys::{PhysMap, SimPhysMap};
+use crate::ramtest::{RamFault, Word};
 use crate::retire::{RecordedRemote, SpaceTlb, TlbContext};
 
 std::thread_local! {
@@ -340,3 +341,53 @@ macro_rules! translation {
 }
 
 pub(crate) use translation;
+
+/// Stops the test over RAM that does not hold what it is given, naming where.
+pub(crate) struct PanicsOver;
+
+impl FaultyRam for PanicsOver {
+    fn found(&self, fault: RamFault) -> ! {
+        panic!("{:?}", fault.phys)
+    }
+}
+
+/// Memory with a bit of one word stuck low, which shows once that word is taken out
+/// of the caches over it.
+pub(crate) struct StuckMap {
+    pub(crate) sim: SimPhysMap,
+    pub(crate) at: PhysAddr,
+    pub(crate) bit: u32,
+}
+
+impl PhysMap for StuckMap {
+    fn translate(&self, phys: PhysAddr, len: usize) -> Option<NonNull<u8>> {
+        self.sim.translate(phys, len)
+    }
+    fn reverse(&self, _virt: usize) -> Option<PhysAddr> {
+        None
+    }
+    fn clean_invalidate(&self, _phys: PhysAddr, _len: usize) {}
+    fn cleans_caches(&self) -> bool {
+        false
+    }
+    fn evict_lines(&self, first: NonNull<u8>, stride: usize, count: usize) -> bool {
+        let word = self
+            .sim
+            .translate(self.at, size_of::<Word>())
+            .expect("inside");
+        if (0..count).any(|n| first.as_ptr().addr() + n * stride == word.as_ptr().addr()) {
+            let word = word.cast::<[u8; size_of::<Word>()]>();
+            // SAFETY: the simulator's own allocation, which nothing else reads or
+            // writes now.
+            unsafe {
+                let held = Word::from_ne_bytes(word.read_volatile());
+                word.write_volatile((held & !(1 << self.bit)).to_ne_bytes());
+            }
+        }
+        true
+    }
+    fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {}
+    fn fence_instruction_fetch(&self) -> bool {
+        true
+    }
+}

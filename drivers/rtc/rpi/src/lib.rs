@@ -51,7 +51,9 @@
 use tairix_abi::driver::mailbox::MailboxChannel;
 use tairix_abi::driver::rtc::{Rtc, RtcStatus};
 use tairix_abi::time::{Duration64, Time64};
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, EXACT_BIND_PRIORITY,
+};
 use tairix_vcmailbox::{
     decode_rtc_register_response, decode_rtc_register_write_response, encode_rtc_register_query,
     encode_rtc_register_write, MailboxError, RtcRegister, RPI_RTC_KEY,
@@ -65,10 +67,6 @@ mod tests;
 /// handle when binding the driver, and this constant is the on-the-wire
 /// signal that the load-time gate cleared. The bytes spell `"RPRT"`.
 const REGISTER_HANDLE_MARKER: u64 = 0x5250_5254_0000_0001;
-
-/// The bind priority [`BIND_KEYS`] carries. An exact `compatible`-string
-/// match ranks above a generic class-wildcard driver.
-const BIND_PRIORITY: u16 = 10;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the firmware mailbox the clock is reached through, and the
@@ -84,7 +82,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// match data can never drift from the driver. The device is the mailbox
 /// service's own definition of it, so this driver binds exactly the device
 /// its requests are admitted for.
-pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(BIND_PRIORITY, RPI_RTC_KEY)];
+pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(EXACT_BIND_PRIORITY, RPI_RTC_KEY)];
 
 /// Counter value that means the chip has never been programmed since it lost
 /// power. Refused on write as well as disbelieved on read, so the two agree.

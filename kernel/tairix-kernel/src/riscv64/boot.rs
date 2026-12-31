@@ -767,7 +767,7 @@ impl BootError {
 /// remainder is usable — and the device-tree blob itself is reserved out of
 /// that usable span. OpenSBI places the DTB high in RAM (well above the
 /// kernel image), so without this the blob sits in usable memory the frame
-/// allocator would eventually hand out and the early-boot RAM self-test
+/// allocator would eventually hand out and the RAM self-test
 /// (`tairix_kernel_mem::ramtest`) would write into, destroying the tree every later
 /// consumer (device discovery, the QEMU scenarios) still reads. The blob is
 /// live for the life of the kernel, so it is reserved like the kernel image.

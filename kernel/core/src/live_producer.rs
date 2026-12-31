@@ -226,11 +226,10 @@ where
 
     fn map(&self, len: usize, flags: MapFlags, addr_hint: u64) -> Result<u64, Errno> {
         let page_count = page_count_for(len).map_err(anon_errno)?;
-        // The single-page commit the anonymous and stack fault paths use to
-        // back one reserved page with a fresh zeroed `RW|USER` frame. Always
-        // `FIXED` (the faulting page's own base); a non-`FIXED` request asks
-        // the live space's per-task heap-window allocator to choose a base
-        // out of this task's own free user-VA.
+        // The stack fault path backs its reserved pages here one at a time,
+        // each `FIXED` at its own base; a non-`FIXED` request asks the live
+        // space's heap-window allocator to choose a base out of this task's
+        // own free user-VA.
         drawn_in_live_space(self.arch, self.stats, page_count, |space| {
             if flags.is_fixed() {
                 space.map_anonymous(addr_hint, page_count)
@@ -240,16 +239,11 @@ where
         })
     }
 
-    fn map_held(&self, page_va: u64, holds: &dyn Fn() -> bool) -> Result<(), Errno> {
+    fn map_held(&self, page_va: u64, held: &dyn Fn() -> u64) -> Result<u64, Errno> {
         self.stats.relieved(PAGE_SIZE, || {
-            with_current_live_space(self.arch.current_cpu(), |space| {
-                if !holds() {
-                    return Err(Errno::NotFound);
-                }
-                space
-                    .map_anonymous(page_va, 1)
-                    .map(drop)
-                    .map_err(live_errno)
+            with_current_live_space(self.arch.current_cpu(), |space| match held() {
+                0 => Err(Errno::NotFound),
+                held => space.back_anonymous(page_va, held).map_err(live_errno),
             })
             .ok_or(Errno::NotImplemented)?
         })
@@ -1322,7 +1316,7 @@ mod tests {
             ("an eager mapping", &|| {
                 mem.map(PAGES * PAGE, placed, 0).map(drop)
             }),
-            ("a held page", &|| mem.map_held(0x4000, &|| true)),
+            ("a held page", &|| mem.map_held(0x4000, &|| 1).map(drop)),
             ("a file page", &|| mem.map_page(0x4000, &[7])),
             ("a device's carve", &|| {
                 dma.alloc(PAGES * PAGE, 0, test_custodian()).map(drop)

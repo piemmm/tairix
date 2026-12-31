@@ -8,9 +8,7 @@
 //!
 //! Memory is reached only through the structure loads and stores (`LD4`,
 //! `ST4`) and byte loads of coverage (`LD1`), which need no more than their
-//! element's alignment: under the target's strict alignment a plain vector
-//! load of a pixel or a sum is split into its bytes, which costs more than the
-//! arithmetic it feeds.
+//! element's alignment.
 
 use core::arch::aarch64::{
     uint16x8_t, uint32x4_t, uint32x4x4_t, uint8x16_t, uint8x16x4_t, uint8x8_t, vaddhn_u16,
@@ -183,8 +181,7 @@ unsafe fn widen_quads(
         let second = vshrn_n_u16::<8>(vreinterpretq_u16_u64(vzip2q_u64(on, between)));
         let pixels = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(first, second)), alpha);
         // SAFETY: the byte store writes the quad's sixteen bytes and needs no
-        // more than a byte's alignment, which the target's strict alignment
-        // asks of a pixel.
+        // more than a byte's alignment, a pixel's own.
         unsafe { vst1q_u8(quad.as_mut_ptr().cast::<u8>(), vreinterpretq_u8_u32(pixels)) };
         laid += 1;
     }

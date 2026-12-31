@@ -874,13 +874,13 @@ the QEMU vertical is the first consumer.
 The `GICD_ITARGETSR` arithmetic, the `MIN_SPI_INTID` boundary, and the
 set-once dispatch slot build on the host so their unit tests run under
 `cargo test`; the `route_spi` free function, `init_vectors`, the IRQ
-handler, and `VolatileGicMmio` are gated to `aarch64-unknown-none`.
+handler, and `VolatileGicMmio` are gated to `aarch64-tairix-none`.
 
 ### aarch64 QEMU validation (Stage W3-B)
 
 `tests/integration/irq_qemu_aarch64` is the end-to-end regression bound
 for the aarch64 device-IRQ path — the EL1/SPI analogue of the x86_64
-crate above. The freestanding `aarch64-unknown-none` kernel binary:
+crate above. The freestanding `aarch64-tairix-none` kernel binary:
 
 1. Builds a kernel-neutral `IrqTable` and binds the PL031 RTC's GICv2
    SPI (INTID 34 = `MIN_SPI_INTID + 2`) against the synthesised

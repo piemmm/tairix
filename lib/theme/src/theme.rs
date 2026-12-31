@@ -339,7 +339,7 @@ impl Theme {
             Appearance::Dark,
             Palette::DARK,
             common_metrics(),
-            common_fonts(),
+            builtin_fonts(),
             CursorSet::canonical(),
             common_motion(),
             Density::Normal,
@@ -357,7 +357,7 @@ impl Theme {
             Appearance::Light,
             Palette::LIGHT,
             common_metrics(),
-            common_fonts(),
+            builtin_fonts(),
             CursorSet::canonical(),
             common_motion(),
             Density::Normal,
@@ -445,7 +445,8 @@ fn common_motion() -> MotionTheme {
 /// One authored base size drives the whole role ladder, and both appearances
 /// use the same type — the boards change colour between light and dark, never
 /// the type scale.
-fn common_fonts() -> Fonts {
+#[must_use]
+pub fn builtin_fonts() -> Fonts {
     Fonts::ladder(UI_FAMILY, MONOSPACE_FAMILY, BASE_TEXT_SIZE_PX)
 }
 

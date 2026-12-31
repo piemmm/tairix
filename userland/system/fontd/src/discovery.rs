@@ -375,7 +375,7 @@ pub(crate) mod fixtures {
         pub(crate) loads: usize,
         /// Bytes read by position.
         pub(crate) read: usize,
-        /// Positioned reads still to refuse, as a read that fails would.
+        /// Reads still to refuse, whole or by position, as one that fails would.
         pub(crate) refusing: usize,
     }
 
@@ -385,9 +385,22 @@ pub(crate) mod fixtures {
         tally: Rc<Cell<Tally>>,
     }
 
+    impl Tallied<'_> {
+        /// The tally of a read that goes ahead, or the refusal this one is owed.
+        fn admit(&self) -> Result<Tally, Errno> {
+            let mut tally = self.tally.get();
+            if tally.refusing == 0 {
+                return Ok(tally);
+            }
+            tally.refusing -= 1;
+            self.tally.set(tally);
+            Err(Errno::MediumError)
+        }
+    }
+
     impl<'a> FaceLoad<'a> for Tallied<'a> {
         fn load(&mut self) -> Result<&'a [u8], Errno> {
-            let mut tally = self.tally.get();
+            let mut tally = self.admit()?;
             tally.loads += 1;
             self.tally.set(tally);
             Ok(self.bytes)
@@ -398,12 +411,7 @@ pub(crate) mod fixtures {
         }
 
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
-            let mut tally = self.tally.get();
-            if tally.refusing > 0 {
-                tally.refusing -= 1;
-                self.tally.set(tally);
-                return Err(Errno::MediumError);
-            }
+            let mut tally = self.admit()?;
             let filled = read_held(self.bytes, offset, buf);
             tally.read += filled;
             self.tally.set(tally);
@@ -428,7 +436,7 @@ pub(crate) mod fixtures {
                 .unwrap_or_default()
         }
 
-        /// Refuse the face file `face`'s next `reads` positioned reads.
+        /// Refuse the face file `face`'s next `reads` reads.
         pub(crate) fn refuse(&self, face: &str, reads: usize) {
             if let Some((_, tally)) = self.tallies.iter().find(|(name, _)| name == face) {
                 let mut held = tally.get();

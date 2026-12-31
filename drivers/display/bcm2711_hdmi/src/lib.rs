@@ -40,6 +40,7 @@ pub use sink::Ddc;
 
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 use tairix_vcmailbox::ENGINE_OUTPUTS;
 
@@ -57,15 +58,18 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
 ];
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table, the one source its signed manifest and
 /// the autoload match are built from: HDMI0, then HDMI1, the encoders the
 /// display engine's outputs feed.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(ENGINE_OUTPUTS[0].encoder)),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(ENGINE_OUTPUTS[1].encoder)),
+    DriverBindKey::new(
+        EXACT_BIND_PRIORITY,
+        compatible_key!(ENGINE_OUTPUTS[0].encoder),
+    ),
+    DriverBindKey::new(
+        EXACT_BIND_PRIORITY,
+        compatible_key!(ENGINE_OUTPUTS[1].encoder),
+    ),
 ];
 
 /// Each [`BIND_KEYS`] entry's transmitter: only HDMI0 reaches HDMI 2.0 rates

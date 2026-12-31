@@ -55,6 +55,7 @@ use super::audio::{
 };
 use super::audio_ring::PcmGeometry;
 use crate::hwtree::NodeEndpointBlock;
+use crate::ipc::ProcessPorts;
 use crate::le::{put_i32, put_u16, put_u32, put_u64, read_i32, read_u16, read_u32, read_u64};
 use crate::time::Time64;
 use crate::Errno;
@@ -92,54 +93,38 @@ pub const AUDIO_CHANNEL_ENDPOINTS: NodeEndpointBlock = NodeEndpointBlock::tagged
 /// can never drift.
 pub const AUDIOCHAN_NODE_COMPATIBLE: &[u8] = b"tairix,audiochan";
 
-/// High tag of a mixer-owned device-channel notify-port id (see
-/// [`notify_endpoint_for`]).
-const AUDIO_NOTIFY_ENDPOINT_TAG: u64 = 0x4141_0000_0000_0000;
-
 /// The device-channel notify ports one mixer process can name: the slot
 /// field of [`notify_endpoint_for`]'s id is a byte.
-pub const AUDIO_NOTIFY_SLOTS: u64 = crate::ipc::TAGGED_PORT_SLOTS;
+pub const AUDIO_NOTIFY_SLOTS: u64 = ProcessPorts::SLOTS;
 
 /// The notify-mailbox endpoint id the mixer binds for one attached device
 /// channel and passes to the driver in [`AttachParams::notify_endpoint`].
 ///
-/// It packs the mixer's own kernel task id `pid` and the per-channel slot
-/// `index` under a fixed high tag: a distinct, collision-free,
-/// **non-reserved** id, so the mixer `port_bind`s it without
-/// [`CapabilityId::IPC_BIND_PRIVILEGED`](crate::CapabilityId::IPC_BIND_PRIVILEGED)
-/// and two channels can never disagree about the id space. The mailbox is
-/// owner-only to receive, so the driver only needs the number — it cannot
-/// receive the wakes it sends, and a bystander cannot steal them; a spurious
-/// notify at worst costs one extra [`AudioChannelRequest::Service`] doorbell.
-///
-/// `index` occupies the low byte; `pid` occupies the next 40 bits, which is
-/// the whole of [`crate::PID_MAX`], so the three fields tile the word exactly
-/// and no pid can reach the tag. [`None`] for an `index` of
-/// [`AUDIO_NOTIFY_SLOTS`] or more, which would alias a lower slot's port.
+/// It is named for the mixer's own process ([`ProcessPorts`]), so the mixer
+/// `port_bind`s it without
+/// [`CapabilityId::IPC_BIND_PRIVILEGED`](crate::CapabilityId::IPC_BIND_PRIVILEGED).
+/// The mailbox is owner-only to receive, so the driver only needs the number —
+/// it cannot receive the wakes it sends, and a bystander cannot steal them; a
+/// spurious notify at worst costs one extra [`AudioChannelRequest::Service`]
+/// doorbell. [`None`] for an `index` of [`AUDIO_NOTIFY_SLOTS`] or more, which
+/// would alias a lower slot's port.
 #[must_use]
 pub const fn notify_endpoint_for(pid: u64, index: u64) -> Option<u64> {
-    if index >= AUDIO_NOTIFY_SLOTS {
-        return None;
-    }
-    Some(crate::ipc::tagged_port(
-        AUDIO_NOTIFY_ENDPOINT_TAG,
-        pid,
-        index,
-    ))
+    ProcessPorts::AudioChannel.checked_port(pid, index)
 }
 
 /// Whether `id` is a device-channel notify-port id, as [`notify_endpoint_for`]
 /// makes them: the only ports a driver is told to send to.
 #[must_use]
 pub const fn is_audio_notify_endpoint(id: u64) -> bool {
-    id & crate::ipc::TAGGED_PORT_TAG_MASK == AUDIO_NOTIFY_ENDPOINT_TAG
+    ProcessPorts::AudioChannel.contains(id)
 }
 
 /// Whether `id` is one of the notify ports [`notify_endpoint_for`] derives
 /// for `pid`: the only ports a device channel's driver is told to ring.
 #[must_use]
 pub const fn is_audio_notify_endpoint_of(pid: u64, id: u64) -> bool {
-    crate::ipc::is_tagged_port_of(AUDIO_NOTIFY_ENDPOINT_TAG, pid, id)
+    ProcessPorts::AudioChannel.is_port_of(pid, id)
 }
 
 /// Operation discriminants (the request's seventh byte).

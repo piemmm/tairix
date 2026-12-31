@@ -19,6 +19,8 @@ use tairix_kernel_mem::{
 #[derive(Default)]
 pub(crate) struct FakeLive {
     pub(crate) anon_maps: Vec<(u64, u64)>,
+    /// Each page a first touch was backed from, and how many it could have been.
+    pub(crate) anon_backed: Vec<(u64, u64)>,
     pub(crate) anon_placed: Vec<u64>,
     pub(crate) anon_reserves: Vec<u64>,
     pub(crate) anon_commits: Vec<u64>,
@@ -114,6 +116,11 @@ impl LiveUserSpace for FakeLive {
     fn map_anonymous(&mut self, base_va: u64, page_count: u64) -> Result<u64, LiveSpaceError> {
         self.anon_maps.push((base_va, page_count));
         self.draw(page_count).map(|()| base_va)
+    }
+
+    fn back_anonymous(&mut self, page_va: u64, held: u64) -> Result<u64, LiveSpaceError> {
+        self.anon_backed.push((page_va, held));
+        self.draw(1).map(|()| 1)
     }
 
     fn map_anonymous_placed(&mut self, page_count: u64) -> Result<u64, LiveSpaceError> {

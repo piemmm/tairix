@@ -269,6 +269,15 @@ kernel thread's stack on them. Widening the filesystem block size multiplies
 every one of those, so it waits on `plans/KSTACK.md` KS3, which moves that
 staging off the stack — not on raising `MAX_BLOCK_SIZE` and hoping.
 
+**What a 4 KiB block alone gives**, measured over the 1,723 files of the `/System`
+image. A program's load gains: a compression cluster holds 64 KiB, not 7, so a
+573 KB program is 36 reads of the volume for 271 and 380 KB of it for 496. The
+metadata does not: a file's extent tree and a directory each take a mirrored pair
+of whole blocks however little is in them, so it grows from 17 to 42 MiB, and a
+walk of the driver store costs as many requests as before and more bytes. A small
+file's extents and a small directory's entries therefore have to lie in the inode,
+in the same change as the wider block.
+
 **Acceptance.** A 512-byte device formats and mounts with a wider filesystem
 block size and the same correctness suite green; the §5 constants in the spec
 become statements of fact rather than targets, with the §18 stage-19 row ticked;

@@ -262,6 +262,27 @@ fn theme_rgba_converts_to_color_by_field_move() {
 
 // ---- surface ---------------------------------------------------------
 
+/// Made and let go over the same memory, so the second lies where the first
+/// left its colour.
+#[test]
+fn a_new_surface_is_clear_whatever_its_memory_held() {
+    for side in [1, 7, 64] {
+        for _ in 0..4 {
+            let left = Surface::filled(side, side, RED.premultiply()).expect("a surface");
+            assert!(left
+                .pixels()
+                .iter()
+                .all(|&pixel| pixel == RED.premultiply()));
+            drop(left);
+            let made = Surface::new(side, side).expect("a surface");
+            assert!(made
+                .pixels()
+                .iter()
+                .all(|&pixel| pixel == Pixel::TRANSPARENT));
+        }
+    }
+}
+
 #[test]
 fn new_surface_is_transparent() {
     let s = Surface::new(3, 2).expect("allocates");
@@ -550,6 +571,35 @@ fn write_rgba8_gives_exactly_what_from_rgba8_builds() {
     let mut held = Surface::filled(2, 2, RED.premultiply()).expect("allocates");
     assert!(held.write_rgba8(&rgba));
     assert_eq!(held, built);
+}
+
+/// A picture written a run of rows at a time, in any order, is the one written whole,
+/// and rows that are not whole or not the surface's change none of it.
+#[test]
+fn write_rgba8_rows_builds_the_same_picture_a_run_at_a_time() {
+    const WIDTH: u32 = 5;
+    let row = WIDTH as usize * 4;
+    let rgba: [u8; 5 * 7 * 4] =
+        core::array::from_fn(|at| u8::try_from(at * 37 % 256).expect("a level"));
+    let whole = Surface::from_rgba8(WIDTH, 7, &rgba).expect("a picture");
+    let mut pieced = Surface::new(WIDTH, 7).expect("a surface");
+    for (first_row, rows) in [(4, 3), (0, 1), (1, 3)] {
+        let start = first_row as usize * row;
+        assert!(pieced.write_rgba8_rows(first_row, &rgba[start..start + rows * row]));
+    }
+    assert_eq!(pieced, whole);
+
+    let mut kept = whole.clone();
+    for (first_row, bytes) in [
+        (0, row - 4),
+        (0, row + 1),
+        (6, 2 * row),
+        (7, row),
+        (u32::MAX, row),
+    ] {
+        assert!(!kept.write_rgba8_rows(first_row, &rgba[..bytes]));
+    }
+    assert!(kept.write_rgba8_rows(7, &[]) && kept == whole);
 }
 
 #[test]

@@ -27,14 +27,14 @@ pub enum AuditEvent {
     PhaseFailed,
     /// Every init phase finished; control passes to the scheduler.
     BootCompleted,
-    /// The early-boot RAM self-test finished, with the bytes it actually
-    /// verified and the usable bytes the firmware map described.
+    /// Every page of the RAM has been proven or found out of reach, with the
+    /// bytes of each. CPUs with nothing to run do most of it, so the boot has as
+    /// a rule long completed.
     ///
-    /// The test can only reach RAM the port's direct physical map covers, so
-    /// a `verified` short of `usable` means the kernel cannot address some of
-    /// its own RAM by pointer — it is recorded rather than left as a counter
-    /// that silently understates what was proven, and it emits at `Warn`.
-    /// The fields are byte totals; neither is a secret.
+    /// The test can only reach RAM the port's direct physical map covers, so any
+    /// out of reach means the kernel cannot address some of its own RAM by
+    /// pointer, and is recorded at `Warn`. The fields are byte totals; neither is
+    /// a secret.
     RamSelfTest,
     /// The boot path decided whether the kernel heap grows past its bootstrap
     /// arena: `growth` is `installed`, `none` (the port has no direct physical
@@ -225,7 +225,7 @@ pub enum AuditEvent {
     /// The `/System/Drivers/` signed-driver store was enumerated for
     /// autoload candidates (`crate::driver_store`).
     ///
-    /// Emitted by [`crate::driver_store::enumerate_driver_store`] once
+    /// Emitted by [`crate::driver_store::StoreWalk`] once
     /// per scan with the count of bundle image paths found (`drivers`)
     /// and the count of entries refused fail-closed during the bounded
     /// walk (`skipped`). A missing store is not an error — it simply

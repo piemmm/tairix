@@ -250,7 +250,7 @@ encoder has not yet coded, so a recording loses frame rate, never content.
     header was refused — and its index goes into the reservation; `Finished`
     says `DiskFull`, and the reason is stated.
   - Every scratch file left in a capture folder is swept at the next session
-    start.
+    start, from one listing of each folder: there is almost never one to find.
 - **Memory.** A recording commits what it needs at once before `Ready` — the
   encoder at its largest, the room for a coded frame, the sound's queues,
   mixer and batches — and one whose total passes the recorder's address-space

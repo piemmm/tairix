@@ -59,6 +59,9 @@ tairix-font = { path = "../../../lib/font", version = "=0.0.0", default-features
 # cannot drive this service's memory through the size space it is allowed to
 # ask for.
 tairix-reclaim = { path = "../../../lib/reclaim", version = "=0.0.0" }
+# The built-in themes' fonts: the styles the desktop's first text is set in,
+# which the service draws before it is asked for them.
+tairix-theme = { path = "../../../lib/theme", version = "=0.0.0" }
 # The one definition of how many grid columns a scalar occupies. The service
 # draws a monospace family's glyph into that many cells and the client steps
 # the pen by the same count, so both must read the same table.

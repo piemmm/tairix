@@ -18,7 +18,7 @@
 use tairix_abi::driver::thermal::{Millicelsius, ThermalCalibration, ThermalSensor};
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, Errno,
-    RegisterBlock,
+    RegisterBlock, EXACT_BIND_PRIORITY,
 };
 use tairix_partids::bcm2711::THERMAL_COMPATIBLE;
 
@@ -32,8 +32,10 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 ];
 
 /// The driver's canonical bind table: an exact `compatible` match.
-pub const BIND_KEYS: &[DriverBindKey] =
-    &[DriverBindKey::new(10, compatible_key!(THERMAL_COMPATIBLE))];
+pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
+    EXACT_BIND_PRIORITY,
+    compatible_key!(THERMAL_COMPATIBLE),
+)];
 
 /// The temperature status register within the monitor's window.
 const TEMP_STATUS: usize = 0x200;

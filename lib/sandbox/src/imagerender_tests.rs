@@ -688,13 +688,118 @@ fn a_screen_larger_than_the_destination_shrinks_a_tiled_source_before_repeating(
     }
 }
 
+/// A wallpaper's rows come back in runs both sides use one buffer for, however large the
+/// screen. A page's come in as few bands as a frame allows, each being drawn afresh.
 #[test]
-fn wallpaper_row_budget_requires_banding_at_4k_but_not_1080p() {
-    // A 1920-wide row fits comfortably under one frame's row budget; a
-    // 3840-wide (4K) row does not fit the whole 2160-row height in one
-    // band, exactly as `plans/PINBOARD.md` describes.
-    assert!(u64::from(super::rows_per_band(1920)) >= 1080);
-    assert!(u64::from(super::rows_per_band(super::MAX_DESTINATION_WIDTH)) < 2160);
+fn a_wallpapers_rows_travel_in_runs_and_a_pages_in_frames() {
+    for width in [1, 1920, super::MAX_DESTINATION_WIDTH] {
+        for (rows, bound) in [
+            (super::wallpaper_rows_per_band(width), super::TRANSFER_RUN),
+            (super::rows_per_band(width), crate::proto::MAX_FRAME),
+        ] {
+            let reply = |rows| super::BAND_REPLY_HEADER + super::pixel_buffer_len(width, rows);
+            assert!(reply(rows) <= bound && reply(rows + 1) > bound, "{width}");
+        }
+    }
+}
+
+/// A picture that is nowhere the same twice, so a band drawn at the wrong place or from
+/// the wrong rows shows.
+fn varied_png(width: u32, height: u32) -> Vec<u8> {
+    let level = |v: u32| u8::try_from(v % 251).expect("a level");
+    png_with(width, height, |x, y| {
+        [
+            level(x * 7 + y),
+            level(y * 5 + x / 3),
+            level(x ^ (y * 3)),
+            255,
+        ]
+    })
+}
+
+/// Wherever the bands of a wallpaper begin, its rows are those of the whole drawn at
+/// once: placed across the screen or within it, at its own size, scaled, or tiled.
+#[test]
+fn a_wallpapers_bands_are_the_rows_of_the_whole() {
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 401;
+    let mut sandbox = sandbox();
+    for (width, height) in [(WIDTH, HEIGHT), (700, 900), (97, 61)] {
+        let source = varied_png(width, height);
+        for fit in [
+            WallpaperFit::Fill,
+            WallpaperFit::Fit,
+            WallpaperFit::Stretch,
+            WallpaperFit::Centre,
+            WallpaperFit::Tile,
+        ] {
+            let mut service = ImageRenderService::default();
+            load(&mut service, &source);
+            let prepare = super::wallpaper_geometry_request(
+                super::OP_WALLPAPER_PREPARE,
+                (WIDTH, HEIGHT),
+                WIDTH,
+                HEIGHT,
+                fit,
+            );
+            let prepared = service.handle(&prepare.expect("room"));
+            assert_eq!(prepared[0], super::REPLY_WALLPAPER_PREPARED);
+            let held = service.wallpaper.as_ref().expect("held");
+            let mut whole = vec![0u8; super::pixel_buffer_len(WIDTH, HEIGHT)];
+            super::render_wallpaper_band(held, 0, HEIGHT, &mut whole).expect("drawn");
+
+            super::send_document(&mut sandbox, &source).expect("uploads");
+            let planned = super::plan_wallpaper(&mut sandbox, (WIDTH, HEIGHT), WIDTH, HEIGHT, fit)
+                .expect("plans");
+            let mut laid = Vec::new();
+            let mut bands = 0;
+            planned
+                .render_rows(|first_row, rows| {
+                    assert_eq!(super::pixel_buffer_len(WIDTH, first_row), laid.len());
+                    laid.extend_from_slice(rows);
+                    bands += 1;
+                })
+                .expect("renders");
+            assert!(bands > 3, "{bands} bands");
+            assert!(laid == whole, "{width}x{height} {fit:?}");
+        }
+    }
+}
+
+/// Answering a band takes no memory past the run it travels in.
+///
+/// Regression: a screen's rows came back as one frame, which each side made, cleared,
+/// copied and let go whole-screen buffers for, four times over.
+#[test]
+fn a_wallpaper_band_takes_no_memory_past_its_run() {
+    let (width, height) = (super::MAX_DESTINATION_WIDTH, 300);
+    let mut service = ImageRenderService::default();
+    load(&mut service, &varied_png(64, 48));
+    for fit in [WallpaperFit::Stretch, WallpaperFit::Fit] {
+        let screen = (width, height);
+        let prepare = super::wallpaper_geometry_request(
+            super::OP_WALLPAPER_PREPARE,
+            screen,
+            width,
+            height,
+            fit,
+        );
+        if service.wallpaper.is_some() {
+            load(&mut service, &varied_png(64, 48));
+        }
+        let prepared = service.handle(&prepare.expect("room"));
+        assert_eq!(prepared[0], super::REPLY_WALLPAPER_PREPARED);
+        let rows = super::wallpaper_rows_per_band(width);
+        let mut band = Writer::new();
+        band.u8(super::OP_WALLPAPER_BAND);
+        band.u32(height - rows);
+        band.u32(rows);
+        let request = band.finish();
+        let reply = tairix_fuzzseed::meter::refusing_above(super::TRANSFER_RUN, || {
+            service.handle(&request)
+        });
+        assert_eq!(reply[0], super::REPLY_WALLPAPER_BAND, "{fit:?}");
+    }
 }
 
 #[test]
@@ -766,7 +871,7 @@ fn a_wallpaper_far_larger_than_the_destination_prepares_at_a_reduced_scale() {
 fn a_band_before_any_prepare_is_refused() {
     let mut sandbox = sandbox();
     assert_eq!(
-        super::band_wallpaper_into(&mut sandbox, 0, 1, &mut [0u8; 8]),
+        super::band_wallpaper(&mut sandbox, (0, 1), 8, |_| panic!("nothing is held")),
         Err(WallpaperRenderFailure::Refused(
             WallpaperRefusal::NoPreparedSource
         ))
@@ -780,13 +885,13 @@ fn a_band_out_of_range_or_with_zero_rows_is_refused() {
     super::send_document(&mut sandbox, &png).expect("uploads");
     super::prepare_wallpaper(&mut sandbox, (2, 2), 2, 2, WallpaperFit::Stretch).expect("prepares");
     assert_eq!(
-        super::band_wallpaper_into(&mut sandbox, 1, 5, &mut [0u8; 40]),
+        super::band_wallpaper(&mut sandbox, (1, 5), 40, |_| panic!("out of range")),
         Err(WallpaperRenderFailure::Refused(
             WallpaperRefusal::BandOutOfRange
         ))
     );
     assert_eq!(
-        super::band_wallpaper_into(&mut sandbox, 0, 0, &mut [0u8; 0]),
+        super::band_wallpaper(&mut sandbox, (0, 0), 0, |_| panic!("no rows")),
         Err(WallpaperRenderFailure::Refused(
             WallpaperRefusal::BandOutOfRange
         ))
@@ -801,7 +906,7 @@ fn release_makes_a_subsequent_band_fail_closed() {
     super::prepare_wallpaper(&mut sandbox, (2, 2), 2, 2, WallpaperFit::Stretch).expect("prepares");
     assert_eq!(super::release_wallpaper(&mut sandbox), Ok(()));
     assert_eq!(
-        super::band_wallpaper_into(&mut sandbox, 0, 1, &mut [0u8; 8]),
+        super::band_wallpaper(&mut sandbox, (0, 1), 8, |_| panic!("nothing is held")),
         Err(WallpaperRenderFailure::Refused(
             WallpaperRefusal::NoPreparedSource
         ))
@@ -928,8 +1033,16 @@ fn a_plan_costs_the_source_and_a_thumbnail_far_below_a_full_screen() {
     let thumbnail = super::plan_wallpaper(&mut sandbox, (128, 64), 128, 64, WallpaperFit::Fill)
         .expect("plans")
         .peak_bytes();
-    assert!(full >= jpeg.len() as u64 + 1024 * 512 * 4);
-    assert!(thumbnail * 16 < full, "{thumbnail} against {full}");
+    let picture = 1024 * 512 * 4;
+    assert!(full >= jpeg.len() as u64 + picture);
+    // The rows travel in runs, so the finished picture is never held a second time.
+    assert!(full < 2 * picture, "{full}");
+    // The run a source is pushed in is the same for both.
+    let pushed = super::TRANSFER_RUN as u64;
+    assert!(
+        (thumbnail - pushed) * 16 < full - pushed,
+        "{thumbnail} against {full}"
+    );
 }
 
 /// A layered document whose canvas is past every limit, tiled, is refused
@@ -978,7 +1091,7 @@ fn a_planned_source_renders_into_the_buffer_and_is_let_go_after() {
         assert_eq!(pixel, &WALLPAPER_COLOUR);
     }
     assert_eq!(
-        super::band_wallpaper_into(&mut sandbox, 0, 1, &mut [0u8; 8]),
+        super::band_wallpaper(&mut sandbox, (0, 1), 8, |_| panic!("nothing is held")),
         Err(WallpaperRenderFailure::Refused(
             WallpaperRefusal::NoPreparedSource
         ))
@@ -1088,7 +1201,7 @@ fn a_plan_whose_worker_was_retired_starts_none_to_let_it_go() {
 #[test]
 fn a_document_longer_than_one_run_arrives_whole() {
     let mut sandbox = sandbox();
-    let bytes = vec![0x5A; super::UPLOAD_RUN * 2 + 7];
+    let bytes = vec![0x5A; super::TRANSFER_RUN * 2 + 7];
     super::send_document(&mut sandbox, &bytes).expect("uploads in runs");
     // Whole, so it is judged as what it is: not a picture at all.
     assert_eq!(
@@ -2520,11 +2633,12 @@ fn a_band_wider_than_a_reply_frame_carries_is_refused_before_it_is_drawn() {
     );
 }
 
+/// No row, more than a run of them, or one past the bottom is a band that is not.
 #[test]
-fn a_wallpaper_band_wider_than_a_reply_frame_carries_is_refused_too() {
+fn a_wallpaper_band_out_of_range_is_refused_before_it_is_drawn() {
     let width = super::MAX_DESTINATION_WIDTH;
     let height = super::MAX_DESTINATION_HEIGHT;
-    let per_band = super::rows_per_band(width);
+    let per_band = super::wallpaper_rows_per_band(width);
     let mut service = ImageRenderService::default();
     load(&mut service, &png_with(2, 2, |_, _| [4, 5, 6, 255]));
     let mut w = Writer::new();
@@ -2537,17 +2651,33 @@ fn a_wallpaper_band_wider_than_a_reply_frame_carries_is_refused_too() {
         service.handle(&w.finish())[0],
         super::REPLY_WALLPAPER_PREPARED
     );
-    let mut band = Writer::new();
-    band.u8(super::OP_WALLPAPER_BAND);
-    band.u32(0);
-    band.u32(per_band + 1);
-    assert_eq!(
-        service.handle(&band.finish()),
-        vec![
-            super::REPLY_ERROR,
-            super::REFUSAL_WALLPAPER_BAND_OUT_OF_RANGE
-        ]
-    );
+    let mut ask = |first_row, rows| {
+        let mut band = Writer::new();
+        band.u8(super::OP_WALLPAPER_BAND);
+        band.u32(first_row);
+        band.u32(rows);
+        service.handle(&band.finish())
+    };
+    let out_of_range = [
+        super::REPLY_ERROR,
+        super::REFUSAL_WALLPAPER_BAND_OUT_OF_RANGE,
+    ];
+    for (first_row, rows) in [
+        (0, per_band + 1),
+        (0, 0),
+        (height - 1, 2),
+        (height, 1),
+        (u32::MAX, 2),
+    ] {
+        assert_eq!(
+            ask(first_row, rows),
+            out_of_range,
+            "{rows} from {first_row}"
+        );
+    }
+    for first_row in [0, height - per_band] {
+        assert_eq!(ask(first_row, per_band)[0], super::REPLY_WALLPAPER_BAND);
+    }
 }
 
 /// A chunk put in the push frame is sent framed exactly as the wire writer

@@ -87,26 +87,6 @@ fn each_node_has_its_own_reserved_device_channel() {
     );
 }
 
-/// The three fields tile the word exactly, so no pid or slot can reach
-/// another's bits or fold two notify ports onto one id — and the result is an
-/// ordinary id the mixer binds without the privileged-bind capability.
-#[test]
-fn a_notify_endpoint_packs_pid_and_slot_without_reaching_the_tag() {
-    for pid in [0u64, 1, 4_096, crate::PID_MAX] {
-        for index in [0u64, 1, AUDIO_NOTIFY_SLOTS - 1] {
-            let endpoint = notify_endpoint_for(pid, index).expect("a slot");
-            assert_eq!(endpoint & 0xFF, index);
-            assert_eq!((endpoint >> 8) & crate::PID_MAX, pid);
-            assert_eq!(endpoint >> 48, AUDIO_NOTIFY_ENDPOINT_TAG >> 48);
-            assert!(!crate::ipc::is_reserved_endpoint(endpoint));
-        }
-    }
-    assert_ne!(
-        notify_endpoint_for(crate::PID_MAX, 0).expect("a slot"),
-        notify_endpoint_for(crate::PID_MAX - 1, 0).expect("a slot")
-    );
-}
-
 #[test]
 fn every_request_round_trips() {
     for request in every_request() {

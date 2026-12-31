@@ -44,7 +44,7 @@
 mod notifier;
 mod server;
 pub use notifier::Notifier;
-pub use server::{Drain, DrainAction, DrainStep, Drained, Masked, NetChannelServer};
+pub use server::{Drain, DrainAction, DrainStep, Drained, LinkWatch, Masked, NetChannelServer};
 
 #[cfg(target_os = "none")]
 mod serve;

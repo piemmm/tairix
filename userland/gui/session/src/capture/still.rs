@@ -184,13 +184,12 @@ pub fn sweep_captures(
     };
     for folder in KeptFolder::ALL {
         let path = folder_path(home, folder.folders());
-        for keeping in [folder.keeping(false), folder.keeping(true)] {
-            settle_leftovers(files, &path, &keeping, civil, |kept| {
-                if swept.try_reserve(1).is_ok() {
-                    swept.push(kept);
-                }
-            });
-        }
+        let keepings = [folder.keeping(false), folder.keeping(true)];
+        settle_leftovers(files, &path, &keepings, civil, |kept| {
+            if swept.try_reserve(1).is_ok() {
+                swept.push(kept);
+            }
+        });
     }
     swept
 }

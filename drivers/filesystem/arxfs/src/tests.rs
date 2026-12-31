@@ -10,7 +10,8 @@ extern crate std;
 use alloc::collections::BTreeSet;
 
 use super::*;
-use crate::pagecache::MAX_CACHED_PAGES;
+use crate::pagecache::{page_payload_len, MAX_CACHED_PAGES};
+use crate::scratch::ElementWidth;
 use tairix_abi::driver::block::{DeviceHealth, DiscardCapability, HealthSnapshot};
 use tairix_abi::driver::filesystem::clock::TestClock;
 use tairix_abi::driver::filesystem::listing::{first_listed, listed};
@@ -39,7 +40,7 @@ const LINK_RECORD: Security = Security::new(0o777, 0, 0);
 /// exists for, and hold accepted writes in a volatile cache until a barrier
 /// commits them, modelling the reordering every SD card, consumer SSD, and
 /// HDD is free to perform.
-struct MemBlock {
+pub(crate) struct MemBlock {
     store: alloc::vec::Vec<u8>,
     block_size: u32,
     block_count: u64,
@@ -346,6 +347,8 @@ struct SparseBlock {
     block_size: u32,
     block_count: u64,
     discard: Option<DiscardCapability>,
+    /// Write requests it was sent, each a command of a real device.
+    writes: u32,
 }
 
 impl SparseBlock {
@@ -355,6 +358,7 @@ impl SparseBlock {
             block_size,
             block_count,
             discard: None,
+            writes: 0,
         }
     }
 
@@ -409,6 +413,7 @@ impl Block for SparseBlock {
         if lba.saturating_add(count) > self.block_count {
             return Err(DriverError::LengthOutOfRange);
         }
+        self.writes += 1;
         for (i, chunk) in buf.chunks(bs).enumerate() {
             // A block written before is rewritten where it is, so a test can
             // hold a write to the allocations the driver alone makes.
@@ -531,7 +536,7 @@ fn publish_boot_hash_key() {
     ));
 }
 
-fn fmt(block_size: u32, block_count: u64, inodes: u32) -> ARXFS<MemBlock> {
+pub(crate) fn fmt(block_size: u32, block_count: u64, inodes: u32) -> ARXFS<MemBlock> {
     publish_boot_hash_key();
     ARXFS::format(
         MemBlock::new(block_size, block_count),
@@ -7201,6 +7206,54 @@ fn sparse_truncate_up_creates_a_hole() {
     assert_reads_all_zero(&mut fs, b"f", as_usize(cap * 6));
 }
 
+/// The volume bounds what a file stores and not how long it is. Regression: one of
+/// holes could be no longer than its volume, so an application's store of a fixed
+/// length was refused on a small one.
+#[test]
+fn a_file_of_holes_may_be_longer_than_its_volume() {
+    const FAR: u64 = 1 << 40;
+    let mut fs = fmt(4096, 256, 64);
+    let root = fs.root();
+    let file = fs
+        .create(root, b"f", NodeKind::RegularFile, &FILE_RECORD)
+        .expect("create");
+    fs.truncate(file, FAR).expect("a terabyte of holes");
+    assert_eq!(fs.node_info(file).expect("stat").size, FAR);
+    assert_eq!(fs.write_at(file, FAR - 3, b"end"), Ok(3));
+    let written = (FAR - 3) / fs.data_capacity() * fs.data_capacity();
+    assert_eq!(fs.seek_region(file, 0, SeekRegion::Data), Ok(Some(written)));
+
+    let bytes = fs.into_block().expect("the volume closes").bytes();
+    let mut re = ARXFS::open(MemBlock::from_bytes(bytes, 4096, 256), TEST_KEYING).expect("reopen");
+    let file = re.lookup(re.root(), b"f").expect("lookup");
+    let mut out = [7u8; 8];
+    assert_eq!(re.read_at(file, FAR - 8, &mut out), Ok(8));
+    assert_eq!(&out, b"\0\0\0\0\0end");
+    assert_eq!(re.read_at(file, FAR / 2, &mut out), Ok(8));
+    assert_eq!(out, [0; 8]);
+
+    let last = MAX_FILE_BYTES;
+    re.truncate(file, last).expect("the longest file");
+    assert_eq!(re.write_at(file, last - 1, b"z"), Ok(1));
+    assert_eq!(
+        re.write_at(file, last, b"z"),
+        Err(DriverError::LengthOutOfRange)
+    );
+    assert_eq!(
+        re.truncate(file, last + 1),
+        Err(DriverError::LengthOutOfRange)
+    );
+    let ino = file_ino(&mut re, b"f");
+    assert_eq!(mapped_block_count(&mut re, ino), 2);
+    re.truncate(file, 0).expect("emptied");
+    assert_eq!(
+        mapped_block_count(&mut re, ino),
+        0,
+        "what it stored is freed"
+    );
+    assert_eq!(re.node_info(file).expect("stat").size, 0);
+}
+
 #[test]
 fn sparse_truncate_down_frees_data_but_not_holes() {
     // shrinking frees data extents beyond the new EOF through the normal
@@ -9187,6 +9240,75 @@ fn growing_past_the_region_relays_the_map_and_keeps_the_volume_sound() {
     assert_eq!(reopened.used_blocks(), live);
 }
 
+/// A volume grown onto a far larger device lays its new map in runs. The image of a
+/// 64 MiB root put on a 128 GB card of 512-byte blocks needs over four hundred blocks
+/// of summary, far more than stay resident.
+///
+/// Regression: each block the cache had no room for was a request of its own, which
+/// held the first boot of a card up for a second.
+#[test]
+fn a_volume_grown_onto_a_large_card_writes_its_map_in_runs() {
+    const CARD: u64 = 249_427_968;
+    let mut fs = ARXFS::format(
+        SparseBlock::new(512, 131_072),
+        128,
+        TEST_KEYING,
+        &mut TestEntropy::new(),
+    )
+    .expect("format")
+    .stamped();
+    fs.block_mut().block_count = CARD;
+    let before = fs.block_mut().writes;
+    assert_eq!(fs.grow(), Ok(CARD - 131_072));
+    let summary = fs.allocator().expect("writable").geom.summary_blocks();
+    assert!(summary > 6 * MAX_CACHED_PAGES as u64, "{summary} blocks");
+    let writes = fs.block_mut().writes - before;
+    assert!(writes < 24, "{writes} requests");
+    // What it wrote is the map the next mount takes over.
+    FilesystemWrite::flush(&mut fs).expect("sync");
+    let free = fs.committed_free_count();
+    let reopened = ARXFS::open(fs.into_block().expect("closes"), TEST_KEYING).expect("reopen");
+    assert!(reopened.map_is_stamped_clean());
+    assert_eq!(reopened.committed_free_count(), free);
+}
+
+/// A scratch array is cleared, and what is put in it written back, in runs, and holds
+/// it still.
+///
+/// Regression: both were a request a page, so a check of a large card began with one
+/// for every few hundred of its blocks.
+#[test]
+fn a_scratch_array_is_cleared_and_written_back_in_runs() {
+    let mut fs = fmt(512, 4096, 64);
+    let pages = 4 * u32::try_from(MAX_CACHED_PAGES).expect("a few");
+    let per_page = (page_payload_len(512) / size_of::<u32>()) as u64;
+    let elements = u64::from(pages) * per_page;
+    let before = fs.block_mut().writes;
+    let mut array = fs
+        .scratch_alloc(
+            ReservedOwner::ScratchClaims,
+            ElementWidth::Word,
+            elements,
+            1,
+        )
+        .expect("placed")
+        .expect("there is room");
+    let cleared = fs.block_mut().writes - before;
+    assert!(cleared <= 4, "{cleared} requests to clear {pages} pages");
+    for page in 0..pages {
+        fs.scratch_set(&mut array, u64::from(page) * per_page, page + 1)
+            .expect("set");
+    }
+    let written = fs.block_mut().writes - before - cleared;
+    assert!(written <= 4, "{written} requests to write {pages} pages");
+    for page in 0..pages {
+        let at = u64::from(page) * per_page;
+        assert_eq!(fs.scratch_get(&mut array, at), Ok(page + 1));
+        assert_eq!(fs.scratch_get(&mut array, at + 1), Ok(0), "never set");
+    }
+    fs.scratch_release(array).expect("handed back");
+}
+
 // ---------------------------------------------------------------------------
 // Symbolic links: the on-disk kind, the target stored as node data, and the
 // incompatible-feature declaration (`docs/src/filesystem/arxfs-spec.md` §20).
@@ -9672,6 +9794,41 @@ fn a_mount_never_rewrites_a_superseded_root_from_its_companion() {
     assert!(
         after[primary..primary + 512].iter().all(|&b| b == 0xa5),
         "the mount wrote over a block the live volume owns"
+    );
+}
+
+/// Each generation's root is a request of its own to a card, so a mount reads an older
+/// one only where the newest does not hold.
+#[test]
+fn a_mount_reads_an_older_root_only_where_the_newest_did_not_commit() {
+    let mut fs = fmt(512, 256, 32);
+    let root = fs.root();
+    let mut roots = alloc::vec![fs.root_phys];
+    for name in [&b"first"[..], b"second"] {
+        fs.create(root, name, NodeKind::RegularFile, &FILE_RECORD)
+            .expect("create");
+        roots.push(fs.root_phys);
+    }
+    let mut bytes = fs.into_block().expect("the volume closes").bytes();
+    let read_of = |bytes: &alloc::vec::Vec<u8>| {
+        let mut fs = ARXFS::open_read_only(counting(bytes.clone(), 512, 256), TEST_KEYING)
+            .expect("the volume mounts");
+        let names = [b"first".as_slice(), b"second"].map(|name| fs.lookup(root, name).is_ok());
+        let read = &fs.block.read_at;
+        let read = roots.iter().map(|at| read.contains(at)).collect();
+        let read: alloc::vec::Vec<bool> = read;
+        (read, names)
+    };
+    assert_eq!(
+        read_of(&bytes),
+        (alloc::vec![false, false, true], [true, true])
+    );
+
+    let newest = as_usize(roots[2]) * 512;
+    bytes[newest..newest + 1024].fill(0);
+    assert_eq!(
+        read_of(&bytes),
+        (alloc::vec![false, true, true], [true, false])
     );
 }
 

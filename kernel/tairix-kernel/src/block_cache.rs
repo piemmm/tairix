@@ -138,6 +138,19 @@ const READAHEAD_INIT_BYTES: u64 = 32 * 1024;
 /// by the budget and its LRU.
 const READAHEAD_MAX_BYTES: u64 = 256 * 1024;
 
+/// The stretch of the disk, a power of two of bytes, that a miss of a page or less is
+/// read with when it lies near one of the latest asks. A filesystem's own maps lie
+/// together and are read a node at a time in no order to follow, the newest often
+/// below the last, so each would cost a command of its own.
+const STRETCH_SHIFT: u32 = 16;
+
+/// How far from an ask is near it, on either side.
+const NEAR_BYTES: u64 = 128 * 1024;
+
+/// The latest asks a miss may lie near. Reads scattered over a large file would lie
+/// near one of enough of them, and none of what was read about them would be used.
+const NEAR_ASKS: usize = 32;
+
 /// The fewest streams a disk is followed through, however little its cache holds: a
 /// filesystem reads several blocks of its own maps between two of a file.
 const STREAMS_LEAST: usize = 8;
@@ -149,7 +162,9 @@ const STREAMS_MOST: usize = 1024;
 /// One run of reads through the disk.
 #[derive(Clone, Copy)]
 struct Stream {
-    /// The block past the last the disk was asked for.
+    /// The first block of what the disk was last asked for.
+    start: u64,
+    /// The block past the last of it.
     tail: u64,
     /// The blocks it was last read ahead by, nought until it is read on from.
     window: u64,
@@ -187,6 +202,25 @@ impl Streams {
         Some(self.followed.remove(at))
     }
 
+    /// Whether `span` lies within `reach` blocks of one of the latest asks. The one it
+    /// lies near is no longer followed, `span` to be followed in its place, unless it is
+    /// a stream being read ahead of.
+    fn near(&mut self, span: &Range<u64>, reach: u64) -> bool {
+        let earlier = self.followed.len().saturating_sub(NEAR_ASKS);
+        let near = |ask: &Stream| {
+            ask.start < span.end.saturating_add(reach)
+                && span.start < ask.tail.saturating_add(reach)
+        };
+        let Some(at) = self.followed.iter().skip(earlier).rposition(near) else {
+            return false;
+        };
+        let at = earlier + at;
+        if self.followed.get(at).is_some_and(|ask| ask.window == 0) {
+            self.followed.remove(at);
+        }
+        true
+    }
+
     /// Follow `stream` from here, in place of the one read longest ago when there is no
     /// room for both.
     fn follow(&mut self, stream: Stream) {
@@ -199,6 +233,9 @@ impl Streams {
         self.followed.push(stream);
     }
 }
+
+/// The failed reads remembered, the oldest let go for the next.
+const SUSPECTS: usize = 16;
 
 /// The runs of sensitive blocks told apart from one another ([`SensitiveSpans`]).
 const SENSITIVE_SPANS: usize = 16;
@@ -373,10 +410,9 @@ impl Paging {
         Held::MAX.checked_shr(past).unwrap_or(0) << blocks.start
     }
 
-    /// `span` and what else its first page and its last hold.
-    const fn whole_pages(self, span: &Range<u64>) -> Range<u64> {
-        let past = (1 << self.page_shift) - 1;
-        span.start & !past..span.end.saturating_add(past) & !past
+    /// Blocks to a stretch, as a power of two.
+    const fn stretch_shift(self) -> u32 {
+        STRETCH_SHIFT - self.block_shift
     }
 
     fn bytes(self, blocks: &Range<u8>) -> Range<usize> {
@@ -402,6 +438,12 @@ impl Paging {
     }
 }
 
+/// `span` and what else its first and its last run of `1 << shift` blocks hold.
+const fn whole_runs(span: &Range<u64>, shift: u32) -> Range<u64> {
+    let past = (1 << shift) - 1;
+    span.start & !past..span.end.saturating_add(past) & !past
+}
+
 /// The reclaimable whole-disk block cache the boot path wraps the
 /// brought-up device in, below the block-sharing layer. See the
 /// module docs.
@@ -412,10 +454,10 @@ pub struct BlockCache<B: Block> {
     /// The books `kept` charges its blocks in.
     accounting: Arc<CacheAccounting>,
     streams: Streams,
-    /// The blocks of a read wider than its request that failed, one of them bad: no
-    /// later one reaches into them, so a stream nearing a bad block does not read it
-    /// once a request. Forgotten once a stream has read on past them.
-    suspect: Option<Range<u64>>,
+    /// The blocks of each read wider than its request that failed, one of them bad: no
+    /// later one reaches into them, so nothing read near a bad block reads it once a
+    /// request. Forgotten once a stream has read on past them.
+    suspects: ArrayVec<Range<u64>, SUSPECTS>,
     sensitive: SensitiveSpans,
 }
 
@@ -552,7 +594,7 @@ impl<B: Block> BlockCache<B> {
             kept: CachedBlocks(kept),
             accounting,
             streams: Streams::new(budget),
-            suspect: None,
+            suspects: ArrayVec::new(),
             sensitive: SensitiveSpans::default(),
         })
     }
@@ -663,8 +705,9 @@ impl<B: Block> BlockCache<B> {
     }
 
     /// What to ask the disk for on a miss of `wanted`, and the blocks its stream is
-    /// read ahead by: `wanted` alone, or the pages it lies in, and where it reads on
-    /// from a stream, that stream's next window with them.
+    /// read ahead by: `wanted` alone, or the pages it lies in, and with them that
+    /// stream's next window where it reads on from one, or the stretch they lie in
+    /// where it [reads about](Self::reads_about).
     ///
     /// More than was asked is only worth reading where it would be kept, which
     /// `admissible` says; it changes how often the disk is asked and never what a read
@@ -677,8 +720,9 @@ impl<B: Block> BlockCache<B> {
         budget: CacheBudget,
     ) -> (Range<u64>, u64) {
         let stream = self.streams.take(wanted);
-        if stream.is_some() && self.suspect.as_ref().is_some_and(|s| wanted.start >= s.end) {
-            self.suspect = None;
+        if let Some(stream) = stream {
+            self.suspects
+                .retain(|bad| !(stream.start < bad.end && bad.end <= wanted.start));
         }
         let blocks = wanted.end - wanted.start;
         if !admissible || blocks > self.span_blocks(READAHEAD_TRIGGER_BYTES) {
@@ -697,14 +741,29 @@ impl<B: Block> BlockCache<B> {
                 .min(widest)
         });
         let ahead = wanted.start..wanted.start.saturating_add(window).max(wanted.end);
-        let mut asked = paging.whole_pages(&ahead);
+        let runs = if window == 0 && self.reads_about(wanted, paging, budget) {
+            paging.stretch_shift()
+        } else {
+            paging.page_shift
+        };
+        let mut asked = whole_runs(&ahead, runs);
         asked.end = asked.end.min(self.geometry.block_count).max(wanted.end);
         let asked = self
-            .suspect
+            .suspects
             .iter()
             .chain(&self.sensitive.0)
             .fold(asked, |asked, barred| keep_clear(asked, wanted, barred));
         (asked, window)
+    }
+
+    /// Whether a miss of `wanted` is one of several about the same part of the disk: of
+    /// no more than a page, near one of the latest asks. Only where the cache holds a
+    /// stretch for each stream it follows at the least, or what is read about one
+    /// would drive out what was read about the last.
+    fn reads_about(&mut self, wanted: &Range<u64>, paging: Paging, budget: CacheBudget) -> bool {
+        wanted.end - wanted.start <= 1 << paging.page_shift
+            && budget.low() >> STRETCH_SHIFT >= STREAMS_LEAST
+            && self.streams.near(wanted, NEAR_BYTES >> paging.block_shift)
     }
 
     /// The shared read path: serve from the cache where it holds all that is asked,
@@ -740,8 +799,11 @@ impl<B: Block> BlockCache<B> {
         if asked != wanted {
             match self.read_wider(&asked, lba, buf, &forward) {
                 Wider::Read(read) => {
-                    let tail = asked.end;
-                    self.streams.follow(Stream { tail, window });
+                    self.streams.follow(Stream {
+                        start: asked.start,
+                        tail: asked.end,
+                        window,
+                    });
                     self.kept.0.lock().populate(
                         asked.start,
                         asked.end - asked.start,
@@ -750,13 +812,14 @@ impl<B: Block> BlockCache<B> {
                     );
                     return Ok(());
                 }
-                Wider::Failed => self.suspect = Some(asked),
+                Wider::Failed => self.suspect(asked),
                 Wider::Ended(error) => return Err(error),
                 Wider::NoRoom => {}
             }
         }
         forward(&mut self.device, lba, buf)?;
         self.streams.follow(Stream {
+            start: wanted.start,
             tail: wanted.end,
             window: 0,
         });
@@ -765,6 +828,14 @@ impl<B: Block> BlockCache<B> {
             .lock()
             .populate(lba, blocks, buf, &mut allowance);
         Ok(())
+    }
+
+    /// Remember `blocks`, one of them bad.
+    fn suspect(&mut self, blocks: Range<u64>) {
+        if self.suspects.is_full() {
+            self.suspects.remove(0);
+        }
+        let _ = self.suspects.try_push(blocks);
     }
 
     /// Read `asked`, the request of `buf` at `lba` among it, and answer the request.

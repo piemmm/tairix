@@ -56,12 +56,7 @@ extern crate alloc;
 pub mod plan;
 
 use tairix_abi::raid_ipc::RAID_ARRAY_COMPATIBLE;
-use tairix_abi::{compatible_key, CapabilityId, DriverBindKey};
-
-/// The bind priority [`BIND_KEYS`] carries. An exact `compatible`-string
-/// match on the block-service node ranks like the other exact-compatible
-/// drivers.
-const BIND_PRIORITY: u16 = 10;
+use tairix_abi::{compatible_key, CapabilityId, DriverBindKey, EXACT_BIND_PRIORITY};
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the data window and block endpoint its block driver forwarded, the kernel
@@ -92,6 +87,6 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// composer's business, and arrays stack over arrays for free because the
 /// node an array publishes is indistinguishable in kind from a disk's.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(b"tairix,usb-msd-lun")),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(RAID_ARRAY_COMPATIBLE)),
+    DriverBindKey::new(EXACT_BIND_PRIORITY, compatible_key!(b"tairix,usb-msd-lun")),
+    DriverBindKey::new(EXACT_BIND_PRIORITY, compatible_key!(RAID_ARRAY_COMPATIBLE)),
 ];

@@ -189,9 +189,13 @@ administrator disabled. Orders are edges of the start order like
 dependencies, so a cycle of them refuses the whole graph
 (`DependencyCycle`). `sysinfod` is `ready=notify`, announcing once its
 endpoint is bound, and every service that asks it something as it starts —
-`soundd`, `devmgr`, `timed`, `thermald`, `smbfs` — is ordered after it, so
+`soundd`, `timed`, `thermald`, `smbfs` — is ordered after it, so
 none asks an endpoint that is not there yet, and each goes on once the
-information service has settled, however that start ended.
+information service has settled, however that start ended. The exception is
+`devmgr`, which waits for nobody and is started first: programs are read off
+the disk in the order they are asked for, and the rest of the boot waits for
+the drivers it loads. What it would ask or hand a service not yet up, it does
+once that one is.
 
 ## Discovery and the enrolment registry (`NEW-SERVICEMANAGER.md` SVC-3)
 

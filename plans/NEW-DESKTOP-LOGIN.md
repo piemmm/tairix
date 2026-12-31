@@ -41,11 +41,11 @@ Every `lib/abi` change regenerates the C header
 | G8 | Text session boundary: `terminal_purge` + `session_ended` | done |
 | G9 | The ribbon of light behind the login column, and the screen's sleep after thirty idle minutes | done |
 | G10 | The desktop started with the verdict, made ready while the login screen fades and called once the screen is free (G4.2) | done |
-| G11 | The wallpaper up as the desktop appears on every machine, not only one that decodes it inside the login screen's fade (G4.5) | planned |
+| G11 | The wallpaper up as the desktop appears on a machine no faster than a Raspberry Pi 4 (G4.5) | in progress: a log from the board to say so |
 | G12 | The screen given to one session at a time, and nobody called to it before the last has left (G4.2, G5.1; `plans/DISPLAY.md` D14) | done |
 | G13 | The login screen made ready before its call, as a desktop is (G4.2) | planned |
 | G14 | The login screen says why the last desktop could not be started (G4.2) | planned |
-| G15 | What a graphical login starts, read and verified, and the font service up, while the machine waits for its root and for somebody to log in (G4.2) | done |
+| G15 | What a graphical login starts, read and verified, and the font service up with the interface's letters drawn, while the machine waits for its root and for somebody to log in (G4.2) | done |
 
 ## Terminology
 
@@ -740,7 +740,9 @@ to wait for and is given the seat with its spawn, for its whole session.
 The programs it starts are in memory before it starts them. `login` asks for each of
 `GRAPHICAL_LOGIN_PROGRAMS` as it comes up (`spawn_prepare`, on a thread of its own),
 and the kernel loads them into the launch cache in the time the Esc window and then
-the login screen spend waiting. Three rules keep that free: a load nobody waits for reads
+the login screen spend waiting. Four rules keep that free: none begins before console 0
+has a key source or has had 5 s to find one (`AppStore::await_ahead`), since the window,
+and the whole boot behind it, opens with that source; a load nobody waits for reads
 a step at a time, only once the disk has been left alone for a moment
 (`FilesystemService::await_quiet`), so no driver or service starting meanwhile is held
 up by more than one step; what is read takes the place of what was started before it,
@@ -748,8 +750,9 @@ never of another waiting for its start, and what there is no room for is not rea
 a start that comes before its
 program is ready waits for that one reading of it (`kernel/core::launch_load`), which
 then stands aside for nobody. The kernel names no program: which are wanted, and that
-they are, is the login service's to say. The font service is started in the same time,
-for the look through its store the login screen's first word waits for.
+they are, is the login service's to say. The font service is started once the login
+screen's program is ready: it looks through its store and draws the interface's
+letters, which that screen's first word would wait for (`plans/FONT-SERVICE.md` §2.1).
 
 Nobody is called to a screen still held. A desktop stepping aside plays its fade
 after the verdict, for a second, and a greeter loads in a fraction of that: called
@@ -780,17 +783,29 @@ the graphical round degraded to (G4.2) never gives way, so a failing greeter
 is not restarted by display moves. A console the wait-set cannot watch keeps
 the plain bounded read.
 
+The first round waits `DISPLAY_GRACE` (500 ms) for a display that would make it
+graphical, less if somebody types. The engine is parked for the screen the boot
+releases in the moment it lets login go on, so without that wait every graphical boot
+on such a board would show a text prompt for the few hundredths of a second the engine
+takes.
+
 ### G4.5 The wallpaper before the screen
 
-A desktop started ahead (G4.2) asks for its wallpaper as soon as it has its
-settings, a fraction of a second before it is called. One decoded and fitted by then
-is there from the first frame; a later one dissolves in over the plain ground
-(`paper_unseen_screen`). A Pi 4 takes about a second over the shipped 4K picture, so
-there it arrives while the screen fades in. What closes that is the fitted picture
-kept from the last login in the session's own store, by picture, content
-generation, fit and screen, and read in place of the decode: eight megabytes at
-1080p, where the shipped picture is read, decoded and fitted in about a second. To
-be measured there first: a card gives a program some sixteen megabytes a second.
+A desktop started ahead (G4.2) has the second its login screen fades for. Its
+wallpaper takes longest of all its first frame is drawn from, so it is asked for
+before anything is made: the settings naming it are read on a thread of their own as
+soon as the screen's size is known, which asks a preparer for it
+(`Wallpapers::foresee`). One decoded and fitted by the desktop's call is there from
+its first frame (`paper_unseen_screen`), and `DESKTOP_REVEALED` tells how far into the
+arrival a later one came (`papered_us`). That dissolves in over the plain ground, on
+the layer it brings with it (`Paper`), so no frame of the fade waits for a screenful to
+be painted.
+
+A machine too slow for that second could read the fitted picture kept from the last
+login in the session's own store, by picture, content generation, fit and screen, in
+place of the decode. It is eight megabytes at 1080p, a quarter of a second from a
+Raspberry Pi 4's card, which is no less than a decode takes there, so it is not worth
+its store on that board.
 
 ## G5. Fast user switching
 

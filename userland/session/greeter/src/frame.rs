@@ -17,7 +17,7 @@ use tairix_cursor::PlacedCursor;
 use tairix_display::{scanout_len, ChannelOrder};
 use tairix_geometry::{Rect, Region};
 use tairix_parallel::JobRunner;
-use tairix_raster::{blend_span, DitherRow, Pixel, Surface};
+use tairix_raster::{blend_span, Color, DitherRow, Pixel, Surface};
 use tairix_util::fallible;
 
 /// Bytes the channel encoder writes per pixel.
@@ -240,6 +240,11 @@ impl Pass<'_> {
         ) else {
             return;
         };
+        if reveal == 0 {
+            let black = Color::BLACK.premultiply();
+            let _ = self.order.encode_fill(black, columns.len(), target);
+            return;
+        }
         let dither = u32::try_from(y).map_or(DitherRow::NEAREST, DitherRow::at);
         let first = u32::try_from(columns.start).unwrap_or(0);
         // A clear pixel laid over another is the identity, and most of a

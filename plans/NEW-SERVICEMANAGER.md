@@ -53,7 +53,7 @@ PID 1 (`userland/system/init`) is already an embryonic service manager:
 - `supervisor.rs` — wait-any supervision with a **bounded per-entry
   crash-loop budget** (never `spawn`-in-a-loop, §2.1).
 - `startup.rs` — the boot service set as a parsed, fail-closed
-  `StartupConfig` (`DEFAULT_CONFIG`: `sysinfod`, `netstack`, `devmgr`,
+  `StartupConfig` (`DEFAULT_CONFIG`: `devmgr`, `sysinfod`, `netstack`,
   `seatmgr`, then `login` as the session), currently **compiled in**. Its
   `MAX_SERVICES` bound is **derived from the floor text** (`DEFAULT_CONFIG`'s
   own `service`-directive count), so it tracks the floor rather than a magic
@@ -73,8 +73,8 @@ PID 1 (`userland/system/init`) is already an embryonic service manager:
 Two mechanisms already in the tree that this plan reuses rather than
 reinvents (§2.2):
 
-- **Discovery by scanning the store** — `enumerate_driver_store` /
-  `SystemFileService::list_store` (`kernel/tairix-kernel/src/system_files.rs`)
+- **Discovery by scanning the store** — `StoreWalk`, through
+  `SystemFileService` (`kernel/tairix-kernel/src/system_files.rs`),
   already walks `/System/Drivers/` and reads bundles fail-closed. Service
   discovery is the same walk over `/System/Services/`.
 - **Pre-unlock `/System/Settings` reads** — `SystemFileService::read_system_config`
@@ -339,7 +339,7 @@ a feature.
 - **Registration-store read**: reuse `SystemFileService::read_system_config`
   + `SystemConfigFile` (add the services store path to the closed set) — no
   new pre-unlock read path.
-- **Discovery**: reuse `enumerate_driver_store`/`list_store` over
+- **Discovery**: reuse `StoreWalk` over
   `/System/Services/` — no new scanner.
 - **Heap dependency**: the growable registered tier is on the `lib/rt`
   userland heap; the floor stays exactly sized from its own text.
@@ -465,7 +465,10 @@ the live model wins, and the engine is reshaped to it in place (§2.13).
   their cycles are refused with the dependencies'. The floor names only
   earlier `service`/`enrolled` directives (`UndeclaredOrder` otherwise).
   `sysinfod` is `notify`-ready and every service querying it at start is
-  ordered after it. A `notify` start is forced down as failed when its
+  ordered after it, but `devmgr`, which the floor names first: programs are read
+  in the order they are asked for, the rest of the boot waits for the drivers it
+  loads, and what it would ask or hand a service not yet up it does once that one
+  is. A `notify` start is forced down as failed when its
   readiness window (90 s, or `ready_within=`) closes; a start that never came
   up spends its crash-loop budget however long it hung. A start asked for at
   runtime waits for its orders as a boot start does.
@@ -1166,7 +1169,7 @@ has a wire form in `ServiceNotice`, and the wait-set already carries
   SVC-10's case is drawn from.
 - `kernel/tairix-kernel/src/system_files.rs`, `lib/abi` `SystemConfigFile` —
   the whitelisted `/System/Settings` read path the registration store reuses;
-  `enumerate_driver_store` — the discovery walk reused for `/System/Services`.
+  `StoreWalk` — the discovery walk reused for `/System/Services`.
 - `userland/system/init` (`service.rs`, `manager.rs`, `supervisor.rs`,
   `startup.rs`, `events.rs`) — the model this plan evolves in place.
 - `AGENTS.md` §2.1, §2.2, §2.13, §2.14, §2.23, §4, §5.1, §5.2, §5.4, §9,

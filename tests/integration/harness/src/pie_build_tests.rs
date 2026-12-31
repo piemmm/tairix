@@ -103,7 +103,7 @@ fn a_directory_is_named_for_its_whole_configuration() {
     let base = named(&program(root, &[]));
     assert_eq!(base, named(&program(root, &[])));
     let hash = base
-        .strip_prefix("aarch64-unknown-none-")
+        .strip_prefix("aarch64-tairix-none-")
         .expect("named after its triple");
     assert!(hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let floor = [String::from("-C"), String::from("target-cpu=x86-64")];
@@ -187,8 +187,9 @@ fn the_command_builds_in_the_shared_directory_with_the_recipes_flags() {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let dir = held.dir().to_string_lossy().into_owned();
+    let spec = PieArch::Aarch64.cargo_target_spec();
     for expected in [
-        &["build", "--locked", "--target", "aarch64-unknown-none"][..],
+        &["build", "--locked", "--target", &spec.to_string_lossy()][..],
         &["-Z", pie::SYSROOT_BUILD_STD],
         &["--target-dir", &dir],
         &[
@@ -239,7 +240,7 @@ fn an_artefact_lies_where_cargo_writes_it() {
     assert_eq!(
         held.artefact("tairix-init-run"),
         held.dir()
-            .join("aarch64-unknown-none")
+            .join("aarch64-tairix-none")
             .join("release")
             .join("tairix-init-run")
     );
@@ -252,7 +253,7 @@ fn an_artefact_lies_where_cargo_writes_it() {
     assert_eq!(
         held.artefact("tairix-test-cc5-program"),
         held.dir()
-            .join("aarch64-unknown-none")
+            .join("aarch64-tairix-none")
             .join("debug")
             .join("libtairix_test_cc5_program.a")
     );

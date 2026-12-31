@@ -37,7 +37,10 @@ pub mod station;
 #[cfg(test)]
 mod mock;
 
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey,
+    EXACT_BIND_PRIORITY,
+};
 
 /// The SDIO vendor code the radios' CIS carries.
 const SDIO_VENDOR_BROADCOM: u16 = 0x02d0;
@@ -49,22 +52,19 @@ const SDIO_DEVICE_43430: u16 = 0xa9a6;
 const SDIO_DEVICE_43455: u16 = 0xa9bf;
 const SDIO_DEVICE_4345: u16 = 0x4345;
 
-/// The bind priority [`BIND_KEYS`] carries: an exact identity match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table: the radio's card, by the identity its
 /// host read from the card's CIS.
 pub const BIND_KEYS: &[DriverBindKey] = &[
     DriverBindKey::new(
-        BIND_PRIORITY,
+        EXACT_BIND_PRIORITY,
         HwMatchKey::sdio(SDIO_VENDOR_BROADCOM, SDIO_DEVICE_43430),
     ),
     DriverBindKey::new(
-        BIND_PRIORITY,
+        EXACT_BIND_PRIORITY,
         HwMatchKey::sdio(SDIO_VENDOR_BROADCOM, SDIO_DEVICE_43455),
     ),
     DriverBindKey::new(
-        BIND_PRIORITY,
+        EXACT_BIND_PRIORITY,
         HwMatchKey::sdio(SDIO_VENDOR_BROADCOM, SDIO_DEVICE_4345),
     ),
 ];

@@ -183,7 +183,7 @@ signed bundles under `/System/Drivers/` (`AGENTS.md` §18.6). The
 caller enumerated (a VFS directory walk of `/System/Drivers/` in
 production; the bin-crate boot wiring is the one layer that may name
 both `drvhost` and `devmgr`, `AGENTS.md` §17.4) and an `ImageSource`,
-`scan_store(source, paths, sink) -> DriverStore` reads each bundle's
+`DriverStore::scan` reads one bundle's
 manifest prefix — at most `ParsedImage::PREFIX_MAX` bytes, the most a
 header, capability body and bind table the decode admits can take, so
 none of the program behind them — parses it with the same `ParsedImage`
@@ -192,7 +192,8 @@ gate's view of the bytes, `AGENTS.md` §2.2), and decodes its bind table
 fail-closed. `ParsedImage` splits through `tairix_abi::DriverImage`, the one
 definition of where a bundle's parts lie, which the executable report
 (`lib/binfmt`) reads a driver through too.
-Each accepted bundle becomes an owned `ScannedDriver`, and
+Each accepted bundle becomes an owned `ScannedDriver`, a store is whole once
+its caller says there are no more (`DriverStore::close`), and
 `DriverStore::candidates()` lends the borrowed `DriverCandidate` slice
 that `tairix_devmgr::DeviceManager::autoload` matches against the
 hardware tree.
@@ -216,8 +217,9 @@ volume uses `tairix_kernel_core::DRIVER_STORE_PATH` (`/System/Drivers`),
 while the design-B dedicated `/System` volume — whose own root *is*
 `/System` — uses `tairix_kernel_core::SYSTEM_VOLUME_STORE_PATH`
 (`/Drivers`). The kernel finds *which* paths exist with
-`tairix_kernel_core::enumerate_driver_store(fs, store_root, audit)` (a
-§5.3-checked VFS walk under the uid-0 bootstrap identity), and reads the
+`tairix_kernel_core::StoreWalk` (a §5.3-checked VFS walk under the uid-0
+bootstrap identity, a folder of the store at a time, those of the drivers a
+boot goes on from first), and reads the
 bytes of a chosen bundle with `tairix_kernel_core::DriverImageReader`: it
 builds the root-backed VFS **once** (`AGENTS.md` §2.16), then per call
 validates that the path lies strictly within that same `store_root`,
@@ -234,7 +236,7 @@ layering forbids `kernel/core` from depending on it, so the bin crate —
 the one layer that may name `drvhost` — supplies the read-only `/System`
 file service `tairix_kernel::system_files::SystemFileService`. It is the
 one object over the mounted `/System` volume that both **lists** the store
-(`list_store`, delegating to `enumerate_driver_store`) and **reads** a
+(`walk_store` and `next_folder`, over `StoreWalk`) and **reads** a
 bundle's bytes (an `ImageSource`, delegating to `DriverImageReader`). It
 holds the `DriverImageReader` plus the root-volume filesystem driver
 (behind a `RefCell`, because `ImageSource::read` is `&self` while the
@@ -272,19 +274,19 @@ digest, held to the pin, and planted beside `Run` with its licence
 
 #### Autoloading by discovery
 
-`tairix_kernel::driver_autoload::autoload_drivers` is the one boot-wiring
-composition that turns the discovered hardware tree and the installed
-signed store into running user-space drivers — the "drivers in user space
-by discovery" steady state (`AGENTS.md` §4 / §18). It adds no policy of its
-own; it threads the building blocks above together:
+Two halves turn the discovered hardware tree and the installed signed store into
+running user-space drivers — the "drivers in user space by discovery" steady
+state (`AGENTS.md` §4 / §18) — with an endpoint between them
+(`tairix_abi::driver_store`):
 
-1. `drvhost::store::scan_store` reads each `/System/Drivers/` bundle path
-   (from the service's `list_store`) through the `SystemFileService`
-   `ImageSource` and decodes its manifest bind table fail-closed — a
-   **match** step only (§18.6).
-2. `devmgr::DeviceManager::autoload` resolves every tree node against those
-   candidates through the shared `lib/devmatch` policy (§18.3), leaving an
-   unmatched node unbound and logged (§18.4).
+1. The kernel's store service (`tairix_kernel::driver_store_server`) scans each
+   `/System/Drivers/` bundle through the `SystemFileService` `ImageSource` and
+   decodes its manifest bind table fail-closed — a **match** step only (§18.6) —
+   and answers with the catalogue of what it has scanned
+   ([a store still being read](./hardware-detection.md#a-store-still-being-read)).
+2. The device manager resolves every tree node against that catalogue through
+   the shared `lib/devmatch` policy (§18.3), leaving an unmatched node unbound
+   and logged (§18.4), and asks for each winner to be loaded for its node.
 3. Each winning node's driver is loaded through
    `tairix_kernel::driver_spawn_loader::SpawnDriverLoader`, which runs the
    signed `Host::load` gate and **spawns** the verified payload into its own
@@ -292,11 +294,7 @@ own; it threads the building blocks above together:
    matched node requested — and nothing more (§18.3 / §4).
 
 A candidate that fails the signed gate fails *that node* closed and the
-walk continues, so one bad bundle never blocks the boot (§5.4 / §23.1). The
-function lives in the kernel binary — the one layer that may name both
-`devmgr` and `drvhost` (§17.4) — and is the staged production entry the boot
-path drives once the root volume that backs the store is mounted in
-production (`plans/PI.md` P10 5d-2-ii "Remaining").
+walk continues, so one bad bundle never blocks the boot (§5.4 / §23.1).
 
 Under Design D (`plans/PI.md`) matching *policy* lives in the long-running
 user-space `devmgr` service, and the kernel keeps only the *mechanism*: the

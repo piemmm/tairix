@@ -33,6 +33,10 @@ pub(crate) struct Table {
     pub(crate) scratch_writes: usize,
     /// How many times a folder was asked to be made.
     pub(crate) folders_made: usize,
+    /// How many times a folder was listed.
+    pub(crate) listings: usize,
+    /// How many times a file was looked for by name.
+    pub(crate) lookups: usize,
 }
 
 impl KeptFiles for Table {
@@ -81,7 +85,19 @@ impl KeptFiles for Table {
         self.files.remove(path);
     }
 
+    fn names(&mut self, path: &str, each: &mut dyn FnMut(&str)) {
+        self.listings += 1;
+        for file in self.files.keys() {
+            if let Some((folder, name)) = file.rsplit_once('/') {
+                if folder == path {
+                    each(name);
+                }
+            }
+        }
+    }
+
     fn found(&mut self, path: &str) -> Option<Found> {
+        self.lookups += 1;
         let bytes = self.files.get(path)?;
         Some(Found {
             changed: self

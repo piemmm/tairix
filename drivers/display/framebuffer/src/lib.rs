@@ -22,11 +22,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use tairix_abi::{compatible_key, CapabilityId, DriverBindKey, SIMPLE_FRAMEBUFFER_COMPATIBLE};
-
-/// The bind priority [`BIND_KEYS`] carries: the concrete-identity tier of an
-/// exact `compatible` match. A surface-specific driver outranks it.
-pub const BIND_PRIORITY: u16 = 10;
+use tairix_abi::{
+    compatible_key, CapabilityId, DriverBindKey, EXACT_BIND_PRIORITY, SIMPLE_FRAMEBUFFER_COMPATIBLE,
+};
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the scan-out surface, each session's frame region, the reserved display
@@ -41,7 +39,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// This driver's hardware bind table: a platform-published linear
 /// scan-out surface, matched by the canonical model name.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(SIMPLE_FRAMEBUFFER_COMPATIBLE),
 )];
 
@@ -58,7 +56,7 @@ mod tests {
         let node_key = HwMatchKey::compatible(SIMPLE_FRAMEBUFFER_COMPATIBLE).expect("fits");
         assert_eq!(BIND_KEYS.len(), 1);
         assert!(BIND_KEYS[0].key.matches(&node_key));
-        assert_eq!(BIND_KEYS[0].priority, BIND_PRIORITY);
+        assert_eq!(BIND_KEYS[0].priority, EXACT_BIND_PRIORITY);
     }
 
     #[test]

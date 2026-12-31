@@ -548,9 +548,9 @@ HAL *modules* compile). Docs:
   `P: mmu::AddressSpace + TlbShootdown` (the `PageTable` bound alias),
   **removing** its local `PageTableOps` trait; the façade bridges its
   `Page`/`Frame`/`MapFlags` currency to the HAL's `u64`/`PageFlags` at the
-  boundary. Single-leaf map/unmap drives `flush_page`; a transactional
+  boundary. An unmap drives `flush_page` and a map `publish_mappings`; a transactional
   contiguous map validates the full extent, rolls back on any rejected leaf,
-  and drives one `flush_range`. Shared-memory windows map each buddy chunk
+  and publishes once. Shared-memory windows map each buddy chunk
   through that batch path, avoiding one serial barrier sequence per 4 KiB
   display-buffer page. All consumer
   generics (`kernel/{sec,virtio,core}`, `tairix-kernel`) and the six
@@ -976,7 +976,7 @@ is deleted.
   swapped for `tairix-fdt`. `lib/util/src/dtb.rs` and `pub mod dtb` are
   removed (`lib/util` retains only `fmt`).
 - **Verified:** `lib/fdt` (17) and `tairix-drv-bus-mmio` (13) host tests
-  pass; every migrated vertical compiles for `aarch64-unknown-none` and
+  pass; every migrated vertical compiles for `aarch64-tairix-none` and
   `riscv64gc-unknown-none-elf` (the `itest_*` cfgs under which the code is
   active). Docs: `docs/src/drivers/bus.md`, `lib/util` crate docs, `PLAN.md`,
   this file. No `lib/abi` change, so no ABI / C-header drift.

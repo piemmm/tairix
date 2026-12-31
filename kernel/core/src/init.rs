@@ -423,7 +423,8 @@ pub fn kernel_main<A: KernelArch>(boot: BootInfo<'_, A>) -> ! {
         .with_mastering(state.mastering)
         .with_watches(&state.fswatch)
         .with_wall_clock(&state.wall_clock)
-        .with_random(&state.rng);
+        .with_random(&state.rng)
+        .with_ram(&state.ram);
         let ctx: &'static (dyn InitSpawnCtx + Sync) = crate::forever(Box::new(spawner));
         start_init(init, ctx, audit_sink);
     }
@@ -673,6 +674,7 @@ impl<A: KernelArch + 'static> crate::smp::SecondaryDispatch for KernelSecondaryD
             self.state.arch.as_ref(),
             cpu,
             DispatchRole::Secondary,
+            Some(&self.state.ram),
         );
     }
 }
@@ -1120,6 +1122,8 @@ pub struct KernelInitSpawner<'a, A: KernelArch> {
     /// The reserve PID 1's stack canary is drawn from; with none, PID 1 is
     /// refused.
     rng: Option<&'a RwLock<Box<dyn RandomReserve + Send + Sync>>>,
+    /// The RAM the CPU this admits PID 1 on proves while it has nothing to run.
+    ram: Option<&'a crate::memtest::Rest>,
 }
 
 impl<'a, A: KernelArch> KernelInitSpawner<'a, A> {
@@ -1168,7 +1172,15 @@ impl<'a, A: KernelArch> KernelInitSpawner<'a, A> {
             watches: None,
             wall_clock: &crate::NULL_WALL_CLOCK,
             rng: None,
+            ram: None,
         }
+    }
+
+    /// Have the CPU that runs PID 1 prove `ram` whenever it has nothing to run.
+    #[must_use]
+    pub(crate) const fn with_ram(mut self, ram: &'a crate::memtest::Rest) -> Self {
+        self.ram = Some(ram);
+        self
     }
 
     /// Draw PID 1's stack canary from `rng`, the kernel's CSPRNG reserve.
@@ -1259,16 +1271,22 @@ fn service_between_dispatches<A: KernelArch>(arch: &A) {
 }
 
 /// [`dispatch_until`] as `role` runs it: the boot CPU ends once no live task
-/// remains, a secondary never does.
+/// remains, a secondary never does, and either proves what is left of `ram` before it
+/// waits.
 fn run_dispatch_loop<A: KernelArch>(
     scheduler: &Scheduler<A>,
     arch: &A,
     cpu: CpuId,
     role: DispatchRole,
+    ram: Option<&crate::memtest::Rest>,
 ) {
-    dispatch_until(scheduler, arch, cpu, || {
-        matches!(role, DispatchRole::Boot) && scheduler.live_task_count() == 0
-    });
+    dispatch_until(
+        scheduler,
+        arch,
+        cpu,
+        || matches!(role, DispatchRole::Boot) && scheduler.live_task_count() == 0,
+        || ram.is_some_and(crate::memtest::Rest::prove_more),
+    );
 }
 
 /// The kernel dispatch loop on `cpu` until `finished` holds — the one
@@ -1282,6 +1300,9 @@ fn run_dispatch_loop<A: KernelArch>(
 /// defers is performed between dispatches, where the scheduler's locks may be
 /// taken.
 ///
+/// With no task to run the CPU does a piece of `spare` work, which answers whether
+/// there was any, and looks for a task again after each.
+///
 /// The idle path masks device IRQs, drains once more and rechecks readiness
 /// before parking, so a placement IPI consumed after `step` reported idle is
 /// not lost, and one arriving later stays pending to wake
@@ -1292,6 +1313,7 @@ pub fn dispatch_until<A: KernelArch>(
     arch: &A,
     cpu: CpuId,
     mut finished: impl FnMut() -> bool,
+    mut spare: impl FnMut() -> bool,
 ) {
     arch.set_device_irqs(true);
     loop {
@@ -1372,6 +1394,10 @@ pub fn dispatch_until<A: KernelArch>(
                 if finished() {
                     break;
                 }
+                if spare() {
+                    service_between_dispatches(arch);
+                    continue;
+                }
                 arch.set_device_irqs(false);
                 let woke = crate::waitq::drain_pending_wakes();
                 // A queued foreground signal is dispatchable work too: a
@@ -1448,7 +1474,7 @@ mod dispatch_loop_tests {
             })
             .expect("task spawns");
 
-        run_dispatch_loop(&scheduler, arch.as_ref(), 0, DispatchRole::Boot);
+        run_dispatch_loop(&scheduler, arch.as_ref(), 0, DispatchRole::Boot, None);
 
         assert_eq!(
             arch.irq_enable_count(),
@@ -1484,10 +1510,11 @@ mod dispatch_loop_tests {
             .expect("task spawns");
 
         let mut asked = 0_u32;
-        super::dispatch_until(&scheduler, arch.as_ref(), cpu, || {
+        let finished = || {
             asked += 1;
             asked == 2
-        });
+        };
+        super::dispatch_until(&scheduler, arch.as_ref(), cpu, finished, || false);
 
         assert_eq!(
             asked, 2,
@@ -1497,6 +1524,43 @@ mod dispatch_loop_tests {
             scheduler.state_of(parked),
             tairix_kernel_sched_api::TaskState::Parked,
             "the loop ended with the task still live"
+        );
+    }
+
+    /// A CPU with nothing to run does spare work a piece at a time: a task that is ready
+    /// by the end of one runs before the next, and what interrupts left to be done is
+    /// done after each.
+    #[test]
+    fn an_idle_cpu_looks_for_a_task_after_each_piece_of_spare_work() {
+        use core::cell::Cell;
+        use std::sync::Mutex;
+
+        let cpu = crate::test_boot::claim_cpu();
+        let (arch, scheduler) = bracket_cpus(cpu);
+        let steps = Arc::new(Mutex::new(std::vec::Vec::new()));
+        let note = |step: &'static str| steps.lock().expect("not poisoned").push(step);
+        let pieces = Cell::new(0);
+        let spare = || {
+            pieces.set(pieces.get() + 1);
+            note("spare");
+            if pieces.get() == 2 {
+                let steps = Arc::clone(&steps);
+                scheduler
+                    .spawn(cpu, Priority::Normal, move |_| {
+                        steps.lock().expect("not poisoned").push("task");
+                        TaskAction::Exit
+                    })
+                    .expect("task spawns");
+            }
+            pieces.get() < 3
+        };
+        super::dispatch_until(&scheduler, arch.as_ref(), cpu, || pieces.get() == 3, spare);
+        let steps = steps.lock().expect("not poisoned");
+        assert_eq!(*steps, ["spare", "spare", "task", "spare"]);
+        assert_eq!(
+            arch.pump_console_tx_count(),
+            4,
+            "after each piece, the task, and before the park"
         );
     }
 
@@ -1574,7 +1638,13 @@ mod dispatch_loop_tests {
                 gate_arch.release_idle_mask_gate();
             });
 
-            run_dispatch_loop(scheduler.as_ref(), arch.as_ref(), cpu, DispatchRole::Boot);
+            run_dispatch_loop(
+                scheduler.as_ref(),
+                arch.as_ref(),
+                cpu,
+                DispatchRole::Boot,
+                None,
+            );
             observer.join().expect("the observer thread completes");
         });
 
@@ -1633,7 +1703,13 @@ mod dispatch_loop_tests {
             publisher_arch.release_idle_mask_gate();
         });
 
-        run_dispatch_loop(scheduler.as_ref(), arch.as_ref(), 0, DispatchRole::Boot);
+        run_dispatch_loop(
+            scheduler.as_ref(),
+            arch.as_ref(),
+            0,
+            DispatchRole::Boot,
+            None,
+        );
         publisher.join().expect("publisher thread completes");
 
         assert_eq!(
@@ -1843,7 +1919,7 @@ impl<A: KernelArch + 'static> InitSpawnCtx for KernelInitSpawner<'_, A> {
         // until every task has exited (or the scheduler errors), then
         // returns with device IRQs masked so `kernel_main` halts
         // fail-closed with no dispatcher left to service them.
-        run_dispatch_loop(self.scheduler, self.arch, cpu, DispatchRole::Boot);
+        run_dispatch_loop(self.scheduler, self.arch, cpu, DispatchRole::Boot, self.ram);
     }
 
     fn spawn_kernel_service(
@@ -2225,38 +2301,30 @@ fn run_phases<A: KernelArch>(
         (Some(heap_phys), Some(_)) => release_boot_heap(&mut memory_map, heap, heap_phys),
         _ => 0,
     };
-    // Prove the installed RAM before trusting it with a single frame: a
-    // quick self-test of every usable region (stuck-bit checks on a sampled
-    // word of every page, power-of-two address-line checks) drawn on the boot
-    // console as a verified-MiB counter that climbs to the installed total.
-    // It runs here, ahead of the allocator, precisely so it may write freely
-    // to the free RAM it tests; it sets every cell it wrote back to zero, and
-    // a detected fault halts the boot rather than run on memory the kernel
-    // could not trust (fail closed).
     // Retain the boot memory map `'static`: the frame allocator is built from
     // it here, and the pre-boot Supervisor's `mem map` command lists its
     // usable/reserved regions later (`plans/NEW-SUPERVISOR.md`) — one owner,
     // no second copy.
     let memory_map: &'static tairix_kernel_mem::BootMemoryMap =
         crate::forever(Box::new(memory_map));
-    crate::memtest::run(
-        arch.as_ref(),
-        memory_map,
-        installed_memory_bytes,
-        consoles,
-        log_sink,
-    );
+    // Before anything is kept in RAM, it is shown to be all there; the pool proves
+    // each part of it holds what it is given before handing any of that out.
+    let begun = crate::memtest::begin(&arch, memory_map, installed_memory_bytes, consoles);
     let dma_reaches = crate::hwtree::dma_reaches(hw_tree);
     // The metadata scales with RAM, so it is carved from RAM rather than drawn
     // from a bootstrap arena sized before any RAM was discovered.
-    let frames = match physmap {
-        Some(physmap) => FrameAllocator::with_dma_reaches_carved(memory_map, &dma_reaches, physmap),
+    let frames = match physmap.zip(begun.as_ref()) {
+        Some((physmap, begun)) => {
+            FrameAllocator::with_dma_reaches_carved(memory_map, &dma_reaches, physmap, begun.faulty)
+        }
         None => FrameAllocator::with_dma_reaches(memory_map, &dma_reaches),
     };
     let frame_allocator: &'static FrameAllocator =
         crate::forever(Box::new(frames.map_err(InitError::Mem)?));
     // Growth is installed at the first point every component it needs exists:
     // everything allocated before this has to fit the bootstrap arena.
+    let from_memory = begun.is_some_and(|begun| begun.from_memory);
+    let ram = crate::memtest::Rest::new(frame_allocator, from_memory, log_sink);
     let growth = install_heap_growth(&arch, heap, frame_allocator, physmap);
     record_heap_growth(log_sink, heap, growth, released);
     phase_ready(log_sink, Phase::Mem);
@@ -2346,6 +2414,7 @@ fn run_phases<A: KernelArch>(
     // every field carries its own synchronisation.
     let state: &'static KernelState<A> = crate::forever(Box::new(KernelState {
         frame_allocator,
+        ram,
         scheduler,
         caps: RwLock::new(CapTable::new()),
         peer_watch: PeerWatch::new(),
@@ -3296,6 +3365,8 @@ fn build_shared_mem_facility<A: KernelArch>(
 /// the boot, so `kernel_main` holds the `'static` reference until it halts.
 pub(crate) struct KernelState<A: KernelArch> {
     pub(crate) frame_allocator: &'static FrameAllocator,
+    /// What CPUs with nothing to run have left to prove of that RAM.
+    pub(crate) ram: crate::memtest::Rest,
     pub(crate) scheduler: Scheduler<A>,
     /// Per-task capability registry, read by the `KernelDispatchHook` on every
     /// syscall and written by the `cap_delegate` / `cap_revoke` handlers.
@@ -4340,7 +4411,7 @@ mod tests {
             .expect("task admitted");
 
         crate::preempt::note_preempt_tick(cpu);
-        run_dispatch_loop(&scheduler, arch.as_ref(), cpu, DispatchRole::Boot);
+        run_dispatch_loop(&scheduler, arch.as_ref(), cpu, DispatchRole::Boot, None);
 
         assert!(!crate::preempt::take_preempt_pending(cpu));
     }

@@ -44,9 +44,17 @@ use crate::{AudioChannelTransport, AudioService, Notifier, RegionHost, RegionId}
 /// The rate the fixture device is clocked at.
 const DEVICE_HZ: u32 = 48_000;
 
+/// The endpoint the fixture device's driver serves its channel on.
+const FIXTURE_CHANNEL: u64 = 0x4143_4841_4E00_0000;
+
 /// The port the fixture's device channel is bound to tell.
 const FIXTURE_NOTIFY: u64 =
     tairix_abi::driver::audio_channel::notify_endpoint_for(1, 1).expect("a slot");
+
+/// The port a second device's channel is bound to tell.
+const ANOTHER_NOTIFY: u64 =
+    tairix_abi::driver::audio_channel::notify_endpoint_for(1, 2).expect("a slot");
+
 /// Frames the fixture device interrupts on.
 const PERIOD: u32 = 256;
 /// Frames the fixture device will hold in flight.
@@ -274,6 +282,7 @@ impl Audio for FixtureDevice {
 struct LoopbackChannel {
     server: Rc<RefCell<AudioChannelServer<FixtureDevice>>>,
     regions: Rc<RefCell<FixtureRegions>>,
+    notify: u64,
 }
 
 impl AudioChannelTransport for LoopbackChannel {
@@ -319,6 +328,10 @@ impl AudioChannelTransport for LoopbackChannel {
         let len = body.len().min(reply.len());
         reply[..len].copy_from_slice(&body[..len]);
         Ok(len)
+    }
+
+    fn notify_endpoint(&self) -> u64 {
+        self.notify
     }
 }
 
@@ -598,13 +611,13 @@ impl Fixture {
         let transport = LoopbackChannel {
             server: Rc::clone(&self.device),
             regions: Rc::clone(&self.regions),
+            notify: FIXTURE_NOTIFY,
         };
         self.service
             .bind_device(
-                0x4143_4841_4E00_0000,
+                FIXTURE_CHANNEL,
                 FIXTURE_LOCATION,
-                FIXTURE_NOTIFY,
-                Box::new(transport),
+                |_| Ok(Box::new(transport)),
                 &DiscardSink,
             )
             .expect("the fixture channel binds");
@@ -620,13 +633,13 @@ impl Fixture {
         let transport = LoopbackChannel {
             server: Rc::new(RefCell::new(AudioChannelServer::new(device))),
             regions: Rc::clone(&self.regions),
+            notify: ANOTHER_NOTIFY,
         };
         self.service
             .bind_device(
                 endpoint,
                 location,
-                tairix_abi::driver::audio_channel::notify_endpoint_for(1, 2).expect("a slot"),
-                Box::new(transport),
+                |_| Ok(Box::new(transport)),
                 &DiscardSink,
             )
             .expect("another channel binds");
@@ -964,12 +977,104 @@ fn a_device_lost_during_a_walk_costs_it_no_other() {
     );
 }
 
+/// What opening a channel makes is the kernel's to refuse a second time, so one
+/// already bound opens nothing.
 #[test]
-fn a_repeated_hand_off_of_one_channel_is_not_a_second_device() {
+fn a_repeated_hand_off_of_one_channel_opens_nothing() {
     let mut fixture = Fixture::new();
     fixture.bind();
-    fixture.bind();
+    let mut opened = false;
+    let again = fixture.service.bind_device(
+        FIXTURE_CHANNEL,
+        FIXTURE_LOCATION,
+        |_| {
+            opened = true;
+            Err(Errno::AlreadyExists)
+        },
+        &DiscardSink,
+    );
+    assert_eq!((again, opened), (Ok(()), false));
     assert_eq!(fixture.service.device_count(), 1);
+}
+
+/// A channel is opened for the slot its device fills, and that slot's port is the
+/// channel's own.
+#[test]
+fn a_channel_is_opened_for_the_slot_its_device_fills() {
+    let mut fixture = Fixture::new();
+    fixture.bind();
+    let transport = LoopbackChannel {
+        server: Rc::new(RefCell::new(AudioChannelServer::new(FixtureDevice::new(
+            &fixture.clock,
+        )))),
+        regions: Rc::clone(&fixture.regions),
+        notify: ANOTHER_NOTIFY,
+    };
+    let mut opened_for = None;
+    fixture
+        .service
+        .bind_device(
+            FIXTURE_CHANNEL + 1,
+            FIXTURE_LOCATION + 1,
+            |slot| {
+                opened_for = Some(slot);
+                Ok(Box::new(transport))
+            },
+            &DiscardSink,
+        )
+        .expect("another channel binds");
+    let slot = opened_for.expect("opened");
+    assert_eq!(
+        fixture.service.device_notify_endpoint(slot),
+        Some(ANOTHER_NOTIFY)
+    );
+    assert_eq!(
+        fixture.service.device_notify_endpoint(0),
+        Some(FIXTURE_NOTIFY)
+    );
+}
+
+/// A channel whose driver has gone, holding what a test watches it let go of.
+struct DeadChannel(#[expect(dead_code, reason = "held, never read")] Rc<()>);
+
+impl AudioChannelTransport for DeadChannel {
+    fn call(&mut self, _request: &[u8], _reply: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::NotFound)
+    }
+
+    fn notify_endpoint(&self) -> u64 {
+        FIXTURE_NOTIFY
+    }
+}
+
+/// Whatever a channel holds goes back with it: when its driver refuses to be
+/// bound, and when its device is reaped.
+#[test]
+fn a_refused_or_reaped_channel_is_let_go() {
+    let mut fixture = Fixture::new();
+    let held = Rc::new(());
+    let refused = fixture.service.bind_device(
+        FIXTURE_CHANNEL,
+        FIXTURE_LOCATION,
+        |_| Ok(Box::new(DeadChannel(Rc::clone(&held)))),
+        &DiscardSink,
+    );
+    assert_eq!(refused, Err(Errno::NotFound));
+    assert_eq!(Rc::strong_count(&held), 1, "let go");
+    assert_eq!(fixture.service.bind_slot(), 0, "its slot is still free");
+
+    fixture.bind();
+    assert_eq!(Rc::strong_count(&fixture.device), 2, "held");
+    let manager = caller(3, &[CapabilityId::DRV_LOAD]);
+    fixture
+        .control(
+            &manager,
+            &AudioRequest::UnbindDriver {
+                endpoint_id: FIXTURE_CHANNEL,
+            },
+        )
+        .expect("retired");
+    assert_eq!(Rc::strong_count(&fixture.device), 1, "let go");
 }
 
 #[test]
@@ -2810,7 +2915,7 @@ fn a_lost_device_with_streams_waits_for_them_before_it_is_reaped() {
         .control(
             &manager,
             &AudioRequest::UnbindDriver {
-                endpoint_id: 0x4143_4841_4E00_0000,
+                endpoint_id: FIXTURE_CHANNEL,
             },
         )
         .expect("retired");
@@ -2836,7 +2941,7 @@ fn a_lost_device_with_streams_waits_for_them_before_it_is_reaped() {
         fixture.control(
             &owner,
             &AudioRequest::UnbindDriver {
-                endpoint_id: 0x4143_4841_4E00_0000
+                endpoint_id: FIXTURE_CHANNEL
             }
         ),
         Err(Errno::PermissionDenied)

@@ -67,15 +67,9 @@ pub use service::{
     write_superblock, Assembled, MaintenanceResume, ServiceError,
 };
 
-use tairix_abi::{compatible_key, CapabilityId, DriverBindKey, HW_VIRTUAL_BUS_COMPATIBLE};
-
-/// Bind priority of the array-composer key.
-///
-/// The synthetic virtual bus node carries exactly one compatible string and
-/// no other driver binds it, so the priority only has to be a definite value
-/// rather than win a contest; it matches the storage policy drivers'
-/// priority so the resolution stays uniform across the class.
-const BIND_PRIORITY: u16 = 10;
+use tairix_abi::{
+    compatible_key, CapabilityId, DriverBindKey, EXACT_BIND_PRIORITY, HW_VIRTUAL_BUS_COMPATIBLE,
+};
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the members' data windows and each array's own, the reserved rendezvous and
@@ -91,6 +85,6 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// The bind table the signed bundle publishes: the one key naming the
 /// synthetic virtual bus the kernel's hardware-tree bootstrap publishes.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(HW_VIRTUAL_BUS_COMPATIBLE),
 )];

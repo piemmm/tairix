@@ -294,7 +294,7 @@ mapped.
   secondary-CPU stacks and boot-console grids must come from it
   (`plans/OPEN-DEFECTS.md` D974). What boot leaves of it, all but a 1 MiB
   margin for the frame allocator's own lists, joins the memory map as usable RAM
-  before the self-test proves it and the allocator is built. The
+  before RAM is told apart and the allocator is built. The
   `kernel_arch_boot` verticals boot the
   production pipeline in that arena and check that it was given back. The
   hand-rolled test kernels that

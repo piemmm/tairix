@@ -1259,9 +1259,8 @@ impl TaskbarInput {
                 taskbar.close_library(now_ns, scale);
                 TaskbarResponse::LibraryLaunch { entry }
             }
-            // As the menu hides its row: with no broker to answer, there is
-            // nothing to ask.
-            PopupOutcome::LaunchElevated(_) if !taskbar.elevation_available() => {
+            // As the menu hides its row.
+            PopupOutcome::LaunchElevated(ref entry) if !taskbar.elevates(entry) => {
                 TaskbarResponse::Ignored
             }
             PopupOutcome::LaunchElevated(entry) => {

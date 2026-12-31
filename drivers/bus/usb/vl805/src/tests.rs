@@ -15,7 +15,8 @@ use tairix_vcmailbox::mock::MockFirmware;
 use tairix_vcmailbox::VL805_FIRMWARE_DEV_ADDR;
 
 use super::{
-    register, reload_firmware, FirmwareResetFailure, FirmwareResetOutcome, BIND_KEYS, BIND_PRIORITY,
+    register, reload_firmware, FirmwareResetFailure, FirmwareResetOutcome, BIND_KEYS,
+    EXACT_BIND_PRIORITY,
 };
 
 /// Mock driver host modelling the load-time `CAP_DRV_LOAD` grant.
@@ -79,7 +80,7 @@ fn register_requires_drv_load() {
 #[test]
 fn bind_table_matches_the_vl805_by_exact_vendor_device() {
     assert_eq!(BIND_KEYS.len(), 1);
-    assert_eq!(BIND_KEYS[0].priority, BIND_PRIORITY);
+    assert_eq!(BIND_KEYS[0].priority, EXACT_BIND_PRIORITY);
     // The discovered VL805 node (class is the xHCI prog-if), matched by
     // the exact vendor:device id with a class wildcard.
     let vl805 = HwMatchKey::pci(0x1106, 0x3483, 0x0C_03_30);

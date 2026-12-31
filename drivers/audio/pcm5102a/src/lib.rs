@@ -18,6 +18,7 @@ use tairix_abi::driver::codec::{
 };
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 
 /// The capabilities the driver runs with, which its signed manifest requests:
@@ -28,13 +29,10 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] =
 /// Device-tree `compatible` string of the part.
 pub const PCM5102A_COMPATIBLE: &[u8] = b"ti,pcm5102a";
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(PCM5102A_COMPATIBLE),
 )];
 

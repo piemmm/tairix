@@ -523,6 +523,37 @@ fn bust_console_locks(stop: &StopOutcome, consoles: &[crate::console::ConsoleDev
     }
 }
 
+/// Stop every CPU but this one, `cpu`, and leave `consoles` to it alone, with what was
+/// queued for them out: it leaves the last report of all the whole ring, and with the
+/// producers stopped the drain can finish.
+fn stop_the_world<A: KernelArch>(
+    cpu: CpuId,
+    arch: &A,
+    consoles: &[crate::console::ConsoleDevice],
+) -> StopOutcome {
+    let stop = quiesce_stop_others_best_effort(cpu, |peer| {
+        crate::sched::SchedulerArch::send_ipi(arch, peer);
+    });
+    bust_console_locks(&stop, consoles);
+    arch.flush_console_blocking();
+    stop
+}
+
+/// Stop the machine over what is no defect of the kernel's own, `show` the last its
+/// `consoles` are given: like a report, on the screen whoever had it, and waiting on
+/// nobody.
+pub(crate) fn halt_showing<A: KernelArch>(
+    arch: &A,
+    consoles: &[crate::console::ConsoleDevice],
+    show: impl FnOnce(),
+) -> ! {
+    reclaim_surfaces(consoles);
+    stop_the_world(arch.current_cpu(), arch, consoles);
+    show();
+    arch.flush_console_blocking();
+    arch.halt()
+}
+
 /// Regime fields a fault report can carry: the active root, the re-probe
 /// verdict and its raw result, the hole extent, and the post-flush verdict
 /// and its raw result.
@@ -782,13 +813,7 @@ fn write_report<A: KernelArch>(cpu: CpuId, fatal: &Fatal<'_>, ctx: &PanicContext
     // peer rather than waiting behind one, so a reader compares
     // `peers_stopped` against `peers_asked` to know how much of the machine
     // the readings actually held still.
-    let stop = quiesce_stop_others_best_effort(cpu, |peer| {
-        crate::sched::SchedulerArch::send_ipi(ctx.arch, peer);
-    });
-    bust_console_locks(&stop, ctx.consoles);
-    // The lead-up still queued goes out ahead of the record and leaves it the
-    // whole ring; with the producers stopped, the drain can finish.
-    ctx.arch.flush_console_blocking();
+    let stop = stop_the_world(cpu, ctx.arch, ctx.consoles);
 
     // A port that published no post-mortem handle gets the base record
     // rather than a faked backtrace.
@@ -1424,6 +1449,58 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(sink.mode_at_report.load(Ordering::SeqCst), FATAL_BUSTED);
         reset_panic_guard();
+    }
+
+    /// What stops the machine and is no defect of the kernel's goes about it as a
+    /// report does: the screen taken back and every CPU stopped before a word is
+    /// shown, no lock waited for, and nothing left in a queue as the last one halts.
+    #[test]
+    fn what_stops_the_machine_is_shown_last_and_reaches_the_console() {
+        static STEPS: SpinLock<alloc::vec::Vec<&str>> = SpinLock::new(alloc::vec::Vec::new());
+        struct Told;
+        impl crate::console::ConsoleWrite for Told {
+            fn write(&self, bytes: &[u8]) -> Result<usize, tairix_abi::Errno> {
+                Ok(bytes.len())
+            }
+            fn reclaim_surface(&self) {
+                STEPS.lock().push("screen taken back");
+            }
+            fn enter_fatal(&self, _every_cpu_stopped: bool) {
+                STEPS.lock().push("lock let go");
+            }
+        }
+        static CONSOLES: [crate::console::ConsoleDevice; 1] = [crate::console::ConsoleDevice::new(
+            &Told,
+            &crate::console::NULL_CONSOLE_READ,
+        )];
+
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = tairix_arch_api::quiesce_publish_tables(&QUIESCE_ONLINE, &QUIESCE_ACK);
+        let arch = TestArch::with_cpus(1);
+        arch.set_console_flush_hook(|| STEPS.lock().push("queue emptied"));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            super::halt_showing(&arch, &CONSOLES, || {
+                assert!(tairix_arch_api::quiesce_stop_requested(1));
+                STEPS.lock().push("shown");
+            });
+        }));
+        let why = result.expect_err("it halts");
+        assert_eq!(
+            why.downcast_ref::<String>().map(String::as_str),
+            Some(HALT_SENTINEL)
+        );
+        assert_eq!(
+            *STEPS.lock(),
+            [
+                "screen taken back",
+                "lock let go",
+                "queue emptied",
+                "shown",
+                "queue emptied"
+            ]
+        );
     }
 
     #[test]

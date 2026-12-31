@@ -38,6 +38,8 @@
 //! told it has no array, so it reports honestly rather than embarking on a
 //! pass that will not finish.
 
+use core::ops::Range;
+
 use tairix_abi::driver::block::Block;
 use tairix_abi::DriverError;
 
@@ -46,7 +48,7 @@ use crate::allocmap::{bit_get, bit_set};
 use crate::header::{BlockHeader, BlockType, ReservedOwner, HEADER_LEN};
 use crate::pagecache::{page_payload_len, BlockCache};
 use crate::superblock::RING_BLOCKS;
-use crate::{as_usize, ARXFS, MAX_BLOCK_LEN};
+use crate::{as_usize, RunStage, ARXFS, MAX_BLOCK_LEN};
 
 /// Share of the volume's free space one scratch array may occupy.
 ///
@@ -404,16 +406,7 @@ impl<B: Block> ARXFS<B> {
     /// would be proportional to the volume all over again.
     fn scratch_zero(&mut self, array: &mut ScratchArray) -> Result<(), DriverError> {
         array.cache.clear();
-        let bs = self.block_size;
-        let mut buf = [0u8; MAX_BLOCK_LEN];
-        for page in 0..array.blocks {
-            for byte in &mut buf[..bs] {
-                *byte = 0;
-            }
-            self.scratch_seal(array, page, &mut buf)?;
-            self.write_device(array.start + page, &buf[..bs])?;
-        }
-        Ok(())
+        self.scratch_write(array, 0..array.blocks)
     }
 
     /// Make sure region page `page` is resident, writing back whatever the
@@ -428,7 +421,8 @@ impl<B: Block> ARXFS<B> {
         }
         if let Some((victim, dirty)) = array.cache.eviction_candidate() {
             if dirty {
-                self.scratch_page_write(array, victim)?;
+                let run = array.cache.dirty_run(victim);
+                self.scratch_write(array, run)?;
             }
             array.cache.remove(victim);
         }
@@ -452,20 +446,33 @@ impl<B: Block> ARXFS<B> {
             .map_err(out_of_memory)
     }
 
-    /// Write one resident page back to its run.
-    fn scratch_page_write(
+    /// Write region pages `pages` out, each as the cache holds it and as zeroes
+    /// where it does not, in as few requests as their length allows.
+    fn scratch_write(
         &mut self,
         array: &mut ScratchArray,
-        page: u64,
+        pages: Range<u64>,
     ) -> Result<(), DriverError> {
         let bs = self.block_size;
-        let mut buf = [0u8; MAX_BLOCK_LEN];
-        let payload = array.cache.peek(page).ok_or(DriverError::DeviceFault)?;
-        let len = payload.len().min(bs - HEADER_LEN);
-        buf[HEADER_LEN..HEADER_LEN + len].copy_from_slice(&payload[..len]);
-        self.scratch_seal(array, page, &mut buf)?;
-        self.write_device(array.start + page, &buf[..bs])?;
-        array.cache.mark_written(page);
+        let mut stage = RunStage::new(bs, as_usize(pages.end - pages.start));
+        let mut from = pages.start;
+        while from < pages.end {
+            let run = from..pages.end.min(from + stage.blocks() as u64);
+            let blocks = stage.buf().chunks_exact_mut(bs);
+            for (page, block) in run.clone().zip(blocks) {
+                match array.cache.peek(page) {
+                    Some(payload) => block[HEADER_LEN..].copy_from_slice(payload),
+                    None => block[HEADER_LEN..].fill(0),
+                }
+                self.scratch_seal(array, page, block)?;
+            }
+            let bytes = as_usize(run.end - run.start) * bs;
+            self.write_device_run(array.start + from, &stage.buf()[..bytes])?;
+            for page in run.clone() {
+                array.cache.mark_written(page);
+            }
+            from = run.end;
+        }
         Ok(())
     }
 
@@ -496,6 +503,29 @@ mod tests {
 
     const BS: usize = 4096;
     const PAYLOAD: usize = page_payload_len(BS);
+
+    /// A page the cache does not hold is written as zeroes, whatever the page a request
+    /// before it carried in the same place.
+    #[test]
+    fn a_page_the_cache_does_not_hold_is_written_as_zeroes() {
+        let mut fs = crate::tests::fmt(4096, 512, 32);
+        let pages = 2 * (tairix_writeback::RUN_BYTES / BS) as u64;
+        let per_page = ElementWidth::Word.per_page(BS);
+        let mut array = fs
+            .scratch_alloc(
+                ReservedOwner::ScratchClaims,
+                ElementWidth::Word,
+                pages * per_page,
+                1,
+            )
+            .expect("placed")
+            .expect("there is room");
+        fs.scratch_set(&mut array, 0, 7).expect("set");
+        fs.scratch_write(&mut array, 0..pages).expect("written");
+        assert_eq!(fs.scratch_get(&mut array, 0), Ok(7));
+        assert_eq!(fs.scratch_get(&mut array, pages / 2 * per_page), Ok(0));
+        fs.scratch_release(array).expect("handed back");
+    }
 
     #[test]
     fn each_width_packs_its_elements_into_a_page() {

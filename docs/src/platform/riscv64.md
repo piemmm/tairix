@@ -1051,7 +1051,7 @@ ends above it is refused at boot (`BootError::KernelAboveIdentityWindow`) rather
 faulting on the first switch into a task's root.
 
 RAM above `MAX_PHYSMAP_GIB` (191 GiB) is unreachable by pointer, the
-early-boot RAM self-test reports it as `unreachable_bytes`, and every
+RAM self-test reports it as `unreachable_bytes`, and every
 consumer of such a frame fails closed. That ceiling is the Sv39 layout, not
 a policy.
 

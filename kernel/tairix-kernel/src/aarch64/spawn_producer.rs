@@ -102,17 +102,21 @@ impl PhysMap for ConfiguredPhysMap {
     }
 
     fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
-        self.clean_invalidate_each(&[phys], len);
+        if let Some(start) = self.translate(phys, len) {
+            tairix_arch_aarch64::kernel_arch::clean_invalidate_dcache_range(
+                start.as_ptr().addr(),
+                len,
+            );
+        }
     }
 
-    fn clean_invalidate_each(&self, starts: &[PhysAddr], len: usize) {
-        tairix_arch_aarch64::kernel_arch::clean_invalidate_dcache_ranges(
-            starts
-                .iter()
-                .filter_map(|&phys| self.translate(phys, len))
-                .map(|ptr| ptr.as_ptr() as usize),
-            len,
+    fn evict_lines(&self, first: NonNull<u8>, stride: usize, count: usize) -> bool {
+        tairix_arch_aarch64::kernel_arch::clean_invalidate_dcache_strided(
+            first.as_ptr().addr(),
+            stride,
+            count,
         );
+        true
     }
 
     fn cleans_caches(&self) -> bool {

@@ -444,6 +444,11 @@ impl Port {
             return Err(Errno::PermissionDenied);
         }
 
+        // A process's own ports are nobody else's to bind: a peer sends to the
+        // id it works out from that process's pid.
+        let named_for_another = tairix_abi::ipc::port_namesake(id.0)
+            .is_some_and(|namesake| namesake != creator.process().0);
+
         // A port that restricts who may send is privileged, and so is a
         // reserved well-known rendezvous id, which only its owner binds: a
         // squatter must not claim a service's traffic. No port is a seat's or
@@ -456,7 +461,8 @@ impl Port {
             driver: None,
         };
         let not_owner = owner.is_some_and(|owner| !owner.admits(binder));
-        if not_owner
+        if named_for_another
+            || not_owner
             || ((!required_send_caps.is_empty() || owner.is_some())
                 && !creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED))
         {
@@ -1356,6 +1362,33 @@ mod tests {
         .expect("oversize is refused");
         assert_eq!(err, Errno::LengthOutOfRange);
         assert!(sink.ids().contains(&AuditEvent::PortCreateDenied.id().0));
+    }
+
+    /// Whoever learns a process's pid can work out its ports' ids, so binding one
+    /// first would take the wakes meant for it, or keep it from having any.
+    #[test]
+    fn a_port_named_for_a_process_is_that_process_s_alone_to_bind() {
+        use tairix_abi::ipc::ProcessPorts;
+        let bind = |pid: u64, port: u64, sink: &RecordingSink| {
+            Port::create(
+                EndpointId(port),
+                &task_with(pid, &[CapabilityId::IPC_BIND_PRIVILEGED]),
+                CapabilitySet::empty(),
+                CapabilitySet::empty(),
+                16,
+                1,
+                RLIMIT_INFINITY,
+                sink,
+            )
+            .map(drop)
+        };
+        for family in ProcessPorts::ALL {
+            let sink = RecordingSink::new();
+            let port = family.port(41, 3);
+            assert_eq!(bind(41, port, &sink), Ok(()), "{family:?}");
+            assert_eq!(bind(42, port, &sink), Err(Errno::PermissionDenied));
+            assert!(sink.ids().contains(&AuditEvent::PortCreateDenied.id().0));
+        }
     }
 
     #[test]

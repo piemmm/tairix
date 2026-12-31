@@ -23,7 +23,9 @@ is device bring-up plus one `serve` call.
   claims a reserved device-channel endpoint bound restricted-sender, emits
   the `netchan` hardware-tree node the device manager binds to the stack, and
   parks on a wait set over `{call endpoint, device interrupt}`, and room in
-  the stack's port while a notify it refused is owed.
+  the stack's port while a notify it refused is owed. Where a device's
+  interrupt does not tell of its link (`Net::link_look_ns`) it wakes to look at
+  it (`NetChannelServer::watch_link`), and tells the stack of one that moved.
 
 ## The interrupt path
 

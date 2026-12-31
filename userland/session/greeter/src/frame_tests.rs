@@ -456,6 +456,25 @@ fn a_compose_revealing_nothing_is_black() {
     }
 }
 
+/// A part of the screen shown at no strength is that part of the frame blacked, and no
+/// more of it.
+#[test]
+fn a_part_composed_revealing_nothing_blacks_that_part_alone() {
+    let mode = padded_mode(DisplayFormat::Rgba8888);
+    let painted = numbered(&mode);
+    let mut scanout = Framed::new(mode);
+    compose(&mut scanout, &painted, None, None, None, u8::MAX);
+    let mut wanted = scanout.frame.clone();
+    for x in 1..3 {
+        let start = (mode.stride_bytes + x * 4) as usize;
+        wanted[start..start + PIXEL_BYTES].copy_from_slice(&[0, 0, 0, 255]);
+    }
+
+    let part = Rect::new(1, 1, 2, 1);
+    compose(&mut scanout, &painted, None, None, Some(part), 0);
+    assert_eq!(scanout.frame, wanted);
+}
+
 /// The pointer dims with the screen it lies on, as it does where the display dims the
 /// finished frame.
 #[test]

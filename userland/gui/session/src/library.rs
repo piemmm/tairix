@@ -31,11 +31,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::{AppIdentity, Errno};
+use tairix_abi::{AppIdentity as AttestedApp, AppInfoHeader, Errno};
 use tairix_appconf::Document;
 use tairix_appdata::{read_published, AppDataHost};
 use tairix_appload::publisher_id_of;
-use tairix_appstore::{identity_roots, walk, Bundle, StoreReader, Verdict, WalkError};
+use tairix_appstore::{
+    decode_manifest, identity_roots, walk, Bundle, StoreReader, Verdict, WalkError,
+};
 use tairix_browse::open_with::{association_of, AppAssociation};
 use tairix_proglib::{
     load, merge, Catalog, EntryId, LibraryEntry, LIBRARY_PATH, LIBRARY_PUBLISHER,
@@ -77,79 +79,31 @@ where
     }
 }
 
-/// The resolved program library, the file associations the installed bundles
-/// declare, and which bundle directory each attested application identity
-/// names.
+/// What the installed bundles' own manifests declare: the file types each
+/// application opens, and the bundle directory each identity names.
 ///
-/// One snapshot rather than three, because all three come from the same scan:
-/// computing them separately would let a click resolve a bundle against a
-/// catalogue it was not read from, or a slot draw the identity of a bundle the
-/// associations no longer name.
+/// One snapshot, because one walk finds both: apart, a click could open a file
+/// with a bundle the identities no longer name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct LoadedPrograms {
-    /// The merged machine ∪ overlay catalog the popup lists.
-    pub catalog: Catalog,
+pub struct InstalledPrograms {
     /// Which installed application opens which file.
     pub associations: Vec<AppAssociation>,
     /// Which bundle directory each attested application identity names — how
     /// a running process's slot finds the manifest and artwork of the bundle
     /// the kernel says it is.
     pub bundles: BundleIndex,
-    /// One line per layer or manifest that could not be used, ready for
-    /// `stderr`.
-    pub warnings: Vec<String>,
-}
-
-/// Load the program library and walk the installed stores for what each
-/// bundle's own manifest declares.
-///
-/// This is the program-catalog worker's whole body: two documents and then a
-/// walk of every store a bundle is admitted from, which on a machine with a
-/// full store is far more than a frame's worth of reads. It therefore never
-/// runs on the serve loop — the popup opens on the catalogue already in hand, a
-/// slot keeps its neutral label until an index arrives, and both adopt this the
-/// moment it lands.
-///
-/// The bundles are discovered from every store a bundle is admitted from
-/// rather than taken from the catalogue, and a store tree the walk refuses
-/// outright contributes nothing at all and says why on `stderr` — the desktop
-/// then draws neutral labels and opens no file types, rather than acting on a
-/// partial tree. `home` is the logged-in account's home directory.
-pub fn load_programs<R>(
-    reader: &mut R,
-    host: &mut dyn AppDataHost,
-    home: Option<&str>,
-) -> LoadedPrograms
-where
-    R: SessionFileReader + StoreReader + ?Sized,
-{
-    let loaded = load_library(reader, host);
-    let mut warnings = loaded.warnings;
-    let installed = installed_bundles(&*reader, home).unwrap_or_else(|err| {
-        warnings.push(store_warning(err));
-        InstalledBundles::default()
-    });
-    LoadedPrograms {
-        catalog: loaded.catalog,
-        associations: installed.associations,
-        bundles: installed.bundles,
-        warnings,
-    }
-}
-
-/// What the installed bundles' own manifests declare: the file types each
-/// application opens, and the bundle directory each identity names.
-#[derive(Debug, Default)]
-pub(crate) struct InstalledBundles {
-    /// Which installed application opens which file.
-    pub(crate) associations: Vec<AppAssociation>,
-    /// Which bundle directory each attested application identity names.
-    pub(crate) bundles: BundleIndex,
+    /// Why nothing was found, ready for `stderr`, where the walk refused the
+    /// stores.
+    pub warning: Option<String>,
 }
 
 /// Walk every store a bundle is admitted from for what each bundle's own
-/// manifest declares, the account's own two stores after the machine-wide
-/// ones.
+/// manifest declares, the account's own two stores in `home` after the
+/// machine-wide ones.
+///
+/// A manifest for every installed bundle is far more than a frame's worth of
+/// reads, so this never runs on the serve loop: a slot keeps its neutral label
+/// and the library's programs state no facts until it lands.
 ///
 /// The system-started stores are walked as well as the program stores because
 /// a service or a component can own a window — the Switchboard does — whose
@@ -157,35 +111,147 @@ pub(crate) struct InstalledBundles {
 /// [`association_of`]'s rule, so the associations are the file manager's,
 /// in the same precedence. Fail-closed per bundle: a manifest that cannot be
 /// read or does not decode contributes nothing, so one broken bundle costs
-/// only itself.
-///
-/// # Errors
-///
-/// The walk's refusal of the whole tree — a store that cannot be listed, or one
-/// past the walk's containment bounds.
-pub(crate) fn installed_bundles<R>(
-    reader: &R,
-    home: Option<&str>,
-) -> Result<InstalledBundles, WalkError>
+/// only itself. A tree the walk refuses outright — a store that cannot be
+/// listed, or one past the walk's containment bounds — contributes nothing at
+/// all, rather than having the desktop act on part of it.
+pub fn load_installed<R>(reader: &R, home: Option<&str>) -> InstalledPrograms
 where
     R: StoreReader + ?Sized,
 {
-    let mut installed = InstalledBundles::default();
-    walk(reader, &identity_roots(home), |bundle: Bundle<'_>| {
+    let mut installed = InstalledPrograms::default();
+    let walked = walk(reader, &identity_roots(home), |bundle: Bundle<'_>| {
         installed.associations.extend(association_of(&bundle));
-        // The identity the manifest *claims*. Nothing here verifies its
-        // signature, so it is only ever matched against what the kernel
-        // attested for a running process; a claim the identity grammar
-        // refuses attributes nothing.
-        if let Ok(app) = AppIdentity::new(bundle.header.bundle_id(), publisher_id_of(bundle.header))
-        {
+        if let Some(app) = claimed(bundle.header) {
             installed
                 .bundles
                 .record(&app, bundle.root, bundle.path, bundle.header);
         }
         Verdict::Accepted
-    })?;
-    Ok(installed)
+    });
+    if let Err(err) = walked {
+        installed = InstalledPrograms {
+            warning: Some(store_warning(err)),
+            ..InstalledPrograms::default()
+        };
+    }
+    installed.bundles.finish();
+    installed
+}
+
+/// Whether [`load_installed`] would find the bundle at the directory `bundle`,
+/// asked of it alone.
+pub fn is_installed<R>(reader: &R, bundle: &str) -> bool
+where
+    R: StoreReader + ?Sized,
+{
+    reader
+        .read_appinfo(bundle)
+        .ok()
+        .flatten()
+        .and_then(|manifest| decode_manifest(&manifest))
+        .is_some_and(|header| claimed(&header).is_some())
+}
+
+/// The identity a manifest *claims*, where the identity grammar takes it.
+///
+/// Nothing here verifies its signature, so it is only ever matched against what
+/// the kernel attested for a running process.
+fn claimed(header: &AppInfoHeader) -> Option<AttestedApp> {
+    AttestedApp::new(header.bundle_id(), publisher_id_of(header)).ok()
+}
+
+/// What the installed programs let the desktop resolve: the file types each
+/// opens, and the bundle directory each kernel-attested application identity
+/// names.
+#[derive(Debug, Default)]
+pub struct Programs {
+    associations: Vec<AppAssociation>,
+    bundles: BundleIndex,
+    /// Set when a walk changed the index. The app strip drains it, so a slot
+    /// that took the neutral label while the first walk was still running adopts
+    /// its real identity the moment the index lands.
+    adopted: bool,
+    /// The library's programs opened before the first walk landed.
+    opened: Vec<EntryId>,
+}
+
+impl Programs {
+    /// Nothing known of them, their walk still to come.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take up what a walk found, answering why it found nothing where it was
+    /// refused.
+    pub fn adopt(&mut self, installed: InstalledPrograms) -> Option<String> {
+        self.associations = installed.associations;
+        // Only on a real change, so the strip is resolved again when an identity
+        // actually became knowable rather than once per walk.
+        self.adopted |= self.bundles != installed.bundles;
+        self.bundles = installed.bundles;
+        installed.warning
+    }
+
+    /// Take the adoption latch.
+    pub fn take_adopted(&mut self) -> bool {
+        core::mem::take(&mut self.adopted)
+    }
+
+    /// Which bundle directory each attested application identity names.
+    #[must_use]
+    pub const fn bundles(&self) -> &BundleIndex {
+        &self.bundles
+    }
+
+    /// What each installed application opens, once a walk has landed.
+    #[must_use]
+    pub fn known(&self) -> Option<&[AppAssociation]> {
+        self.bundles
+            .is_whole()
+            .then_some(self.associations.as_slice())
+    }
+
+    /// What the installed bundle at `bundle` declares, when it is known.
+    #[must_use]
+    pub fn association(&self, bundle: &str) -> Option<&AppAssociation> {
+        self.associations
+            .iter()
+            .find(|association| association.bundle_path() == bundle)
+    }
+
+    /// What the one installed bundle the kernel attests `app` runs declares,
+    /// when there is exactly one.
+    #[must_use]
+    pub fn of_app(&self, app: &AttestedApp) -> Option<&AppAssociation> {
+        self.bundles
+            .path_of(app)
+            .and_then(|bundle| self.association(bundle))
+    }
+
+    /// The library's `entry` was opened: it is answered back to be started, or
+    /// kept until the first walk lands ([`take_opened`](Self::take_opened)). What
+    /// a program may ask of the desktop is judged by its manifest, so none is
+    /// started from the library before that can be known.
+    pub fn open(&mut self, entry: EntryId) -> Option<EntryId> {
+        if self.bundles.is_whole() {
+            return Some(entry);
+        }
+        if !self.opened.contains(&entry) {
+            self.opened.push(entry);
+        }
+        None
+    }
+
+    /// Take the programs opened before the walk landed, in the order they were,
+    /// once it has.
+    pub fn take_opened(&mut self) -> Vec<EntryId> {
+        if self.bundles.is_whole() {
+            core::mem::take(&mut self.opened)
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// One ready-to-print warning line for a program-store tree the walk refused.

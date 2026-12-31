@@ -32,7 +32,7 @@ use tairix_abi::driver::sdio::CardFacts;
 use tairix_abi::hwtree::{HwResource, HW_NODE_ROOT};
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
-    HwDeviceClass, HwMatchKey, HwNode,
+    HwDeviceClass, HwMatchKey, HwNode, EXACT_BIND_PRIORITY,
 };
 use tairix_partids::bcm2711::SDIO_HOST_COMPATIBLE;
 use tairix_sdhci::caps::{Quirks, StatedCaps};
@@ -67,13 +67,10 @@ pub const HOST_QUIRKS: Quirks = Quirks {
     spaced_writes: true,
 };
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table: the single source both the installed
 /// bundle's signed manifest and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(SDIO_HOST_COMPATIBLE),
 )];
 

@@ -170,23 +170,27 @@ pub const DEFAULT_CONFIG: &str = "\
 # TAIRiX PID 1 startup configuration (plans/PI.md P6b / P11): the console,
 # the boot-floor services, the enrolled and on-demand ones, and the login
 # session, each under its own service account (plans/USERS.md).
-# `sysinfod` announces readiness once its endpoint is bound, and every service
-# that asks it something as it starts is ordered after it, so none asks an
-# endpoint not yet there, and none is held down if it fails. It restarts on
+# `devmgr` is first, as its programs are read in this order and the rest of the
+# boot waits for the drivers it loads: a keyboard's, the root's, a display's. It
+# waits for nobody: what it would ask or hand a service not yet up, it does once
+# that one is.
+# `sysinfod` announces readiness once its endpoint is bound, and every other
+# service that asks it something as it starts is ordered after it, so none asks
+# an endpoint not yet there, and none is held down if it fails. It restarts on
 # failure, since every program's view of the machine is lost while it is down.
-# `netstack` and `audiod` start before `devmgr`, which hands them the NIC and
-# sound-device channels it binds. `netstack` provides `network-up` once its
-# endpoints answer, and is the floor's one watchdog holder: a wedged stack is a
-# live process nothing else notices, and thirty seconds is far longer than any
-# turn of its loop. `soundd` and `devmgr` announce readiness, which the start
-# sound waits on. `confd` and `settingsd` bind straight away and answer a typed
-# refusal until the root is mounted, since a headless machine needs both.
+# `netstack` provides `network-up` once its endpoints answer, and is the floor's
+# one watchdog holder: a wedged stack is a live process nothing else notices,
+# and thirty seconds is far longer than any turn of its loop. `soundd` and
+# `devmgr` announce readiness, which the start sound waits on. `confd` and
+# `settingsd` bind straight away and answer a typed refusal until the root is
+# mounted, since a headless machine needs both.
 # Those whose crash would leave the machine silent, unconfigurable or without
 # its `.local` names restart on failure, and so does `devmgr`, without which
 # nothing is bound for the rest of the boot; its readiness window is the
-# default, which is sized for a large machine's hardware to settle. `timed`, `discoveryd`, `thermald` and
-# `smbfs` are `enrolled`, so an administrator's `disable` survives a reboot:
-# `timed` restarts on failure, since nothing keeps the clock while it is down;
+# default, which is sized for a large machine's hardware to settle.
+# `timed`, `discoveryd`, `thermald` and `smbfs` are `enrolled`, so an
+# administrator's `disable` survives a reboot: `timed` restarts on failure,
+# since nothing keeps the clock while it is down;
 # `discoveryd` requires `network-up`, so a stack relaunch takes it down and
 # brings it back; `thermald` restarts on failure, since the fan's line is
 # undriven while it is down; and `smbfs` restarts on failure but does not
@@ -202,11 +206,11 @@ pub const DEFAULT_CONFIG: &str = "\
 # `fontd` is `ondemand`: only a graphical consumer wants glyphs, so it starts
 # when one asks the manager to connect to it.
 console
+service /System/Services/devmgr.app/Run devmgr restart=on-failure ready=notify
 service /System/Services/sysinfod.app/Run sysinfod restart=on-failure ready=notify
 service /System/Services/netstack.app/Run netstack watchdog=30s restart=on-failure provides=network-up
 service /System/Services/audiod.app/Run audiod
 service /System/Services/soundd.app/Run soundd restart=on-failure ready=notify after=sysinfod
-service /System/Services/devmgr.app/Run devmgr restart=on-failure ready=notify after=sysinfod
 service /System/Services/seatmgr.app/Run seatmgr
 service /System/Services/confd.app/Run confd
 service /System/Services/settingsd.app/Run settingsd restart=on-failure ready=notify
@@ -968,18 +972,23 @@ mod tests {
             config.session(),
             Launch::plain("/System/Services/login.app/Run", tairix_users::LOGIN_UID.0)
         );
-        // `sysinfod` announces readiness once its endpoint is bound, and the
-        // services that query it as they start are ordered after it;
-        // `netstack` is launched before `devmgr` so it is ready when `devmgr`
-        // binds discovered NIC device channels to it, and `audiod` before
-        // `devmgr` for the same reason with sound devices. `confd` needs
-        // nothing from the others and nothing needs it before an application
-        // runs.
+        // `devmgr` comes first and waits for nobody, as the boot waits for the
+        // drivers it loads; `sysinfod` announces readiness once its endpoint is
+        // bound, and the others that query it as they start are ordered after
+        // it.
         // `timed` is not here: it is the enrolment-governed tier, asserted
         // in its own test.
         assert_eq!(
             config.services(),
             &[
+                Launch {
+                    restart: RestartPolicy::OnFailure,
+                    readiness: ReadinessKind::Notify,
+                    ..Launch::plain(
+                        "/System/Services/devmgr.app/Run",
+                        tairix_users::DEVMGR_UID.0,
+                    )
+                },
                 Launch {
                     restart: RestartPolicy::OnFailure,
                     readiness: ReadinessKind::Notify,
@@ -1011,15 +1020,6 @@ mod tests {
                     ..Launch::plain(
                         "/System/Services/soundd.app/Run",
                         tairix_users::SOUNDD_UID.0,
-                    )
-                },
-                Launch {
-                    restart: RestartPolicy::OnFailure,
-                    readiness: ReadinessKind::Notify,
-                    after: "sysinfod",
-                    ..Launch::plain(
-                        "/System/Services/devmgr.app/Run",
-                        tairix_users::DEVMGR_UID.0,
                     )
                 },
                 Launch::plain(
@@ -1551,7 +1551,7 @@ mod tests {
         // floor is never truncated by a stale magic cap.
         let floor = StartupConfig::parse(DEFAULT_CONFIG).expect("the boot floor parses");
         assert_eq!(floor.services().len(), MAX_SERVICES);
-        // The current floor is sysinfod, netstack, audiod, soundd, devmgr,
+        // The current floor is devmgr, sysinfod, netstack, audiod, soundd,
         // seatmgr, confd, settingsd; this pins the derived value so a change
         // to the floor is a conscious one.
         assert_eq!(MAX_SERVICES, 8);

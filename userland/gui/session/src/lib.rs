@@ -22,7 +22,8 @@
 //! reports any unusable store as a ready-to-print warning — the desktop
 //! degrades to a calm empty library and says why, never guessing at a
 //! half-parsed store. The embedder hands the merged catalog to the popup
-//! with [`DesktopShell::set_library`] and resolves its
+//! with [`set_library_catalog`](tairix_taskbar::Taskbar::set_library_catalog)
+//! and resolves its
 //! [`LibraryLaunch`](tairix_taskbar::TaskbarResponse::LibraryLaunch)
 //! responses back through the catalog to spawn the chosen bundle.
 //!
@@ -311,7 +312,10 @@ pub use layer::{
     LAYER_REFUSED_MESSAGE, LAYER_RETIRED, LAYER_RETIRED_MESSAGE,
 };
 pub use lend::{FrameCopy, FrameLender, LendingHost};
-pub use library::{catalogued, load_library, load_programs, LoadedLibrary, LoadedPrograms};
+pub use library::{
+    catalogued, is_installed, load_installed, load_library, InstalledPrograms, LoadedLibrary,
+    Programs,
+};
 pub use lock::{LockOutcome, ScreenLock, UnlockAnswer, UnlockAsk};
 pub use notify::{
     is_own_component, producer_of, NotifySources, NOTICES_LEFT, NOTICES_LEFT_MESSAGE,
@@ -362,7 +366,7 @@ pub use tasks::TaskBridge;
 pub use thumbs::WindowThumbnails;
 pub use vigil::{HangTracker, UNRESPONSIVE_AFTER_NS};
 pub use wallpaper::{
-    land_preview, preview_source, slide_positions, slide_source, Acquisition, Prepared,
+    land_preview, preview_source, slide_positions, slide_source, Acquisition, Paper, Prepared,
     PreviewBudget, PreviewDone, PreviewJob, PreviewRequest, PreviewRun, PreviewTarget, SlideWant,
     WallpaperDesk, WallpaperJob, WallpaperService, WallpaperSource,
 };

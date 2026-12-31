@@ -706,16 +706,17 @@ Three per-pixel families have packed candidates, each chosen per process by
   `raster_neon` from the vector unit the target itself carries
   (`tairix_buildcfg::vector_unit`), so every candidate is a safe function: its
   extension is part of the target's baseline, whoever calls it. The NEON
-  kernels reach memory only through `LD4`/`ST4`, which need no more than their
-  element's alignment; under the target's strict alignment a plain vector load
-  is split into its bytes.
+  kernels work a channel at a time and reach memory through `LD4`/`ST4`, which
+  part a pixel's channels as they load it.
 - **`unsafe` lives in the two kernel modules, `lent`'s view of bytes as pixels
-  and its one borrow of a lender held until the surface drops, and the column
-  bands' row spans and their hand-off between threads alone.** The crate denies it elsewhere. The
+  and its one borrow of a lender held until the surface drops, the column
+  bands' row spans and their hand-off between threads, and the claim that four
+  zero bytes are a pixel, alone.** The crate denies it elsewhere. The
   `accel::` tests miri interprets reach the SSE2 module, its `lent::` tests the
   view and its `columns::` tests the bands, written from several threads at
-  once; the NEON module is never compiled on the host, so the aarch64 guest
-  vertical is what holds it to the portable kernels.
+  once over surfaces made of zeroed memory; the NEON module is never compiled
+  on the host, so the aarch64 guest vertical is what holds it to the portable
+  kernels.
 - **One number on every target.** `accel::conformance_digest` (the
   `conformance` feature) folds a fixed workload through the families in force:
   the host holds the portable and SSE2 kernels to `CONFORMANCE_DIGEST`, and the
@@ -931,8 +932,8 @@ layering.
 crates (`userland/gui/wm`, `userland/gui/taskbar`) and by the `lib/*` crates
 that draw through it (text, cursors, icons, controls, the login screen). It is
 `no_std` (with `alloc`).
-`unsafe` only in the vector kernels, the lent view and the column bands —
-miri interprets the SSE2 kernels, the view and the bands, and the aarch64 guest
-vertical holds the NEON kernels to the portable ones — and no
+`unsafe` only in the vector kernels, the lent view, the column bands and the
+pixel's claim to be made of zeroed memory — miri interprets all but the NEON
+kernels, which the aarch64 guest vertical holds to the portable ones — and no
 `unwrap`/`expect`/`panic!` in production paths
 (`AGENTS.md` §2.9).

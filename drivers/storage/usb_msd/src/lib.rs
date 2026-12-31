@@ -33,7 +33,7 @@ pub mod serve;
 mod testutil;
 pub mod uas;
 
-use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey};
+use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey, CLASS_BIND_PRIORITY};
 
 /// The bind-table class word of a mass-storage interface speaking
 /// `sub_class` over `protocol`.
@@ -61,12 +61,6 @@ pub const MSD_CBI_UFI_CLASS: u32 = interface_class(desc::SUBCLASS_UFI, desc::PRO
 /// USB Attached SCSI (sub-class `0x06`, protocol `0x62`).
 pub const MSD_UAS_CLASS: u32 = interface_class(desc::SUBCLASS_SCSI, desc::PROTOCOL_UAS);
 
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// A class-wildcard match (any vendor/product), so it ranks below a
-/// vendor-specific storage driver naming an exact device id.
-const BIND_PRIORITY: u16 = 5;
-
 /// This driver's hardware bind table: every **mass-storage interface**
 /// whose transport + command set this driver implements, by class alone
 /// (vendor/product wildcard) — SCSI-transparent BOT and UAS, and UFI
@@ -78,11 +72,23 @@ const BIND_PRIORITY: u16 = 5;
 /// table is authored from (`tools/xtask` image builder) and `devmgr`
 /// resolves a discovered mass-storage interface node against.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, MSD_BOT_SCSI_CLASS)),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, MSD_BOT_ATAPI_CLASS)),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, MSD_BOT_UFI_CLASS)),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, MSD_CBI_UFI_CLASS)),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, MSD_UAS_CLASS)),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, MSD_BOT_SCSI_CLASS),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, MSD_BOT_ATAPI_CLASS),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, MSD_BOT_UFI_CLASS),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, MSD_CBI_UFI_CLASS),
+    ),
+    DriverBindKey::new(CLASS_BIND_PRIORITY, HwMatchKey::usb(0, 0, MSD_UAS_CLASS)),
 ];
 
 /// The least-privilege capability set this class driver runs under.

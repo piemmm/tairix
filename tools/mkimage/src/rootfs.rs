@@ -29,7 +29,9 @@
 use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemWrite, NodeId, NodeKind};
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::{stored_root_entries, DriverError};
-use tairix_drv_fs_arxfs::{plant_nested_file, EntropySource, Keying, Security, ARXFS};
+use tairix_drv_fs_arxfs::{
+    plant_nested_file, plant_nested_folder, EntropySource, Keying, Security, ARXFS,
+};
 use tairix_users::{
     provision_default_dirs, provision_home_shape, provision_settings_dirs, NtlmStore, SecurityFile,
     HOME_MODE, SYSTEM_FILE, SYSTEM_SECRET_FILE,
@@ -164,6 +166,7 @@ pub fn build_root_partition(
 ) -> Result<Vec<u8>, MkimageError> {
     let dev = MemBlock::new(sectors).map_err(MkimageError::RootPartition)?;
     let mut fs = ARXFS::format(dev, ROOT_INODE_HINT, keying, entropy)
+        .and_then(ARXFS::for_author)
         .map_err(MkimageError::RootPartition)?;
     let root = fs.root();
 
@@ -250,6 +253,7 @@ pub fn build_system_partition(
     tairix_syshelp::build_system_volume(&[drivers, apps, &network], |sectors| {
         let dev = MemBlock::new(sectors).map_err(MkimageError::SystemPartition)?;
         let mut fs = ARXFS::format(dev, ROOT_INODE_HINT, Keying::Plaintext, entropy)
+            .and_then(ARXFS::for_author)
             .map_err(MkimageError::SystemPartition)?;
         let root = fs.root();
         create_system_subdirs(&mut fs, root, MkimageError::SystemPartition)?;
@@ -272,13 +276,22 @@ impl tairix_syshelp::SystemVolume for SystemVolume {
         matches!(error, MkimageError::SystemPartition(DriverError::NoSpace))
     }
 
+    fn folder(&mut self, components: &[&[u8]]) -> Result<(), MkimageError> {
+        plant_nested_folder(&mut self.fs, self.root, components)
+            .map(|_| ())
+            .map_err(MkimageError::SystemPartition)
+    }
+
     fn plant(&mut self, components: &[&[u8]], bytes: &[u8]) -> Result<(), MkimageError> {
         plant_nested_file(&mut self.fs, self.root, components, bytes)
             .map_err(MkimageError::SystemPartition)
     }
 
-    fn finish(mut self) -> Result<Vec<u8>, MkimageError> {
-        self.fs.flush().map_err(MkimageError::SystemPartition)?;
+    fn settle(&mut self) -> Result<(), MkimageError> {
+        self.fs.flush().map_err(MkimageError::SystemPartition)
+    }
+
+    fn finish(self) -> Result<Vec<u8>, MkimageError> {
         Ok(self
             .fs
             .into_block()

@@ -91,7 +91,9 @@ exception.
   after the window finds it cached and a slow disk still cannot hold the
   window off. The login service has the programs a graphical login starts read
   in the same time (`plans/NEW-DESKTOP-LOGIN.md` G15), only while nothing else
-  wants the disk.
+  wants the disk. Neither begins until console 0 has a key source, or has had 5 s
+  to find one (`AppStore::hold_ahead`): the window opens with that source, and its
+  drivers come off the same disk.
 - **Complete, not minimal (§27).** The command dispatcher is a full table
   of `&'static` entries (name, summary, per-command help, handler) with
   prefix-free exact matching, argument tokenisation, and unknown-command
@@ -268,8 +270,8 @@ spirit (§16.7) where a command has a coreutils analogue (`ls`, `echo`).
   (stop every other CPU, overwrite all of RAM, reset). There is no separate
   bounded / multi-pass mode — an in-kernel RAM test can only ever
   cover the frames it owns, so a partial "safe" test was misleading and has
-  been removed. The early-boot banner self-test (`kernel/core::memtest` over
-  `ramtest`) is a separate boot-time thing, not this command.
+  been removed. The RAM self-test (`kernel/core::memtest` over `ramtest`), which
+  proves RAM before it is first handed out, is a separate thing, not this command.
 - `ls [path]` — the "crude" listing. Pre-mount, the only readable volume is
   the always-readable `/System` (the driver store lives there); scope `ls`
   to `/System` and say so clearly when the root is not yet mounted. After a
@@ -645,9 +647,9 @@ only if a (future, finite) sweep ever returned. Precise per-port design:
   The sweep reaches RAM through the direct physical map in the `TTBR1_EL1`
   regime, whose root is a `.bss` static of the paging module on every core, so
   no page-table frame the sweep destroys is on its own translation path; the
-  arch-neutral engine still tests DRAM because it flushes each tested word to
-  the point of coherency (`PhysMap::clean_invalidate`, backed by real
-  `dc civac`) around the read-back. Needs **no** PSCI conduit — it never resets
+  arch-neutral engine still tests DRAM because it takes what it wrote out of
+  the caches (`PhysMap::evict_strided`, backed by real
+  `dc civac`) before the read-back. Needs **no** PSCI conduit — it never resets
   the board — so it is available on every aarch64 board, including a spin-table
   Pi 4 whose firmware tree declares no `/psci` node. Wired into
   `Aarch64BinArch::machine_takeover` behind the supervisor-only `TakeoverGrant`.
@@ -931,11 +933,12 @@ zero total and a narrow geometry never panic.
 - `kernel/mem::ramtest::sweep_pattern` (+ `RamTestPattern`, `SweepObserver`,
   `sweep_window`, `usable_frame_bytes`) — the whole-RAM, full-coverage
   whole-RAM test the takeover mode drives. It reuses the existing
-  `WordWindow`/`PhysWindow`/`check`/`address_marker` primitives (§2.2): a
+  `WordWindow`/`PhysWindow`/`check`/`marker` primitives (§2.2): a
   full address-in-address pass over **every** word plus a moving-inversions
-  pass (fill `PATTERN`, ascending verify→write `ANTIPATTERN`, descending
+  pass (fill `PATTERN`, ascending verify→write its complement, descending
   verify→write `PATTERN`), touching every cell (not the sampling `run`'s one
-  word per page) and — unlike `run`/`test_owned_window` — **never restoring**
+  word per page), evicting a page of words per barrier, and — unlike `run` —
+  **never restoring**
   them, because the machine never resumes. It reports progress as
   `(tested, total)` and honours an injected `abort()` between windows,
   returning a distinct `Passed`/`Aborted`/`Faulted` outcome so an operator

@@ -27,10 +27,13 @@
 //! real CPU page table.
 
 use core::fmt;
+use core::num::NonZeroU64;
 
 use tairix_arch_api::mmu::{AccessTracking, AddressSpace as HalAddressSpace, MapError, PageFlags};
 use tairix_arch_api::tlb::TlbShootdown;
+#[cfg(any(test, feature = "host-tests"))]
 use tairix_collections::OrderedMap;
+use tairix_collections::RadixTree;
 
 use crate::error::AllocError;
 use crate::frame::{Frame, PhysAddr, PAGE_SHIFT, PAGE_SIZE};
@@ -147,6 +150,11 @@ impl Page {
     #[must_use]
     pub fn start(self) -> VirtAddr {
         self.0
+    }
+
+    /// The page whose [`number`](Self::number) is `number`.
+    fn numbered(number: u64) -> Self {
+        Self(VirtAddr::new(number << PAGE_SHIFT))
     }
 
     /// Page number (`addr >> 12`).
@@ -337,12 +345,10 @@ fn from_map_error(err: MapError) -> PageTableError {
 /// `AddressSpace`); this crate's tests use `HostPageTable`.
 pub struct AddressSpace<P: PageTable> {
     table: P,
-    /// Live mappings observed by this layer.
-    ///
-    /// Mirrors the trait's state for accounting / leak-detection and to
-    /// give `AddressSpace` a useful `Drop`. Kept page-keyed
-    /// independently of the underlying table for cheap iteration.
-    live: OrderedMap<Page, MapFlags>,
+    /// The number of every page this layer mapped: what it counts, searches
+    /// and tears down by, without walking the table. Taking a page out keeps
+    /// its nodes, so putting it back allocates nothing.
+    live: RadixTree<()>,
     /// The other CPUs a cleared entry must be discarded on; [`None`] for a
     /// space no dispatcher makes active.
     tlb: Option<SpaceTlb>,
@@ -358,7 +364,7 @@ impl<P: PageTable> AddressSpace<P> {
     pub fn new(table: P) -> Self {
         Self {
             table,
-            live: OrderedMap::new(),
+            live: RadixTree::new(),
             tlb: None,
         }
     }
@@ -392,8 +398,9 @@ impl<P: PageTable> AddressSpace<P> {
         }
     }
 
-    /// Map `page` → `frame`, recording the mapping and flushing the
-    /// page's stale TLB entry on the calling CPU.
+    /// Map `page` → `frame`, recording the mapping and
+    /// [publishing](TlbShootdown::publish_mappings) it to the calling CPU: the
+    /// page held nothing, so there is no translation of it to discard.
     ///
     /// # Errors
     ///
@@ -403,42 +410,27 @@ impl<P: PageTable> AddressSpace<P> {
     /// [`tairix_arch_api::mmu::AddressSpace::map_page`]. Nothing is mapped on
     /// a refusal.
     pub fn map(&mut self, page: Page, frame: Frame, flags: MapFlags) -> Result<(), PageTableError> {
-        if self.live.contains_key(&page) {
-            return Err(PageTableError::AlreadyMapped);
-        }
         // Recorded before the entry is made, so a refused record leaves no
         // entry behind.
-        self.live
-            .try_insert(page, flags)
-            .map_err(|_| PageTableError::AllocFailed(AllocError::OutOfMemory))?;
+        match self.live.try_insert(page.number(), ()) {
+            Ok(None) => {}
+            Ok(Some(())) => return Err(PageTableError::AlreadyMapped),
+            Err(_) => return Err(PageTableError::AllocFailed(AllocError::OutOfMemory)),
+        }
         let vaddr = page.start().as_u64();
         if let Err(err) = self
             .table
             .map_page(vaddr, frame.start().as_u64(), to_page_flags(flags))
         {
-            self.live.remove(&page);
+            self.live.remove(page.number());
             return Err(from_map_error(err));
         }
-        self.table.flush_page(vaddr);
+        self.table.publish_mappings(vaddr, 1);
         Ok(())
     }
 
-    /// Make room to record `count` more mappings, so that many [`Self::map`]s
-    /// are not refused for want of a record: what a caller that takes pages
-    /// out and may have to put them back makes before it takes any.
-    ///
-    /// # Errors
-    ///
-    /// [`PageTableError::AllocFailed`] when the room cannot be had; nothing
-    /// changes.
-    pub fn reserve_records(&mut self, count: usize) -> Result<(), PageTableError> {
-        self.live
-            .try_reserve(count)
-            .map_err(|_| PageTableError::AllocFailed(AllocError::OutOfMemory))
-    }
-
     /// Map `page_count` consecutive virtual pages to consecutive physical
-    /// frames and synchronize their TLB visibility as one range.
+    /// frames and publish them as one range, as [`Self::map`] does one page.
     ///
     /// The operation validates the complete range before editing the page
     /// table. If a backend rejects a leaf after an earlier leaf was installed,
@@ -469,30 +461,26 @@ impl<P: PageTable> AddressSpace<P> {
             .ok()
             .and_then(|index| index.checked_mul(PAGE_SIZE as u64))
             .ok_or(PageTableError::AddressOverflow)?;
-        start_page
-            .start()
-            .as_u64()
+        let start_vaddr = start_page.start().as_u64();
+        let last_vaddr = start_vaddr
             .checked_add(last_byte_offset)
             .ok_or(PageTableError::AddressOverflow)?;
         start_frame
             .0
             .checked_add(last_index)
             .ok_or(PageTableError::AddressOverflow)?;
-
-        for offset in 0..page_count {
-            let vaddr = start_page.start().as_u64() + offset as u64 * PAGE_SIZE as u64;
-            let page = Page(VirtAddr::new(vaddr));
-            if self.live.contains_key(&page) {
-                return Err(PageTableError::AlreadyMapped);
-            }
+        if self
+            .next_live(start_page, Page(VirtAddr::new(last_vaddr)))
+            .is_some()
+        {
+            return Err(PageTableError::AlreadyMapped);
         }
 
-        let start_vaddr = start_page.start().as_u64();
         for offset in 0..page_count {
             let vaddr = start_vaddr + offset as u64 * PAGE_SIZE as u64;
             let page = Page(VirtAddr::new(vaddr));
             let frame = Frame(start_frame.0 + offset);
-            let mapped = match self.live.try_insert(page, flags) {
+            let mapped = match self.live.try_insert(page.number(), ()) {
                 Ok(_) => self
                     .table
                     .map_page(vaddr, frame.start().as_u64(), to_page_flags(flags))
@@ -500,19 +488,19 @@ impl<P: PageTable> AddressSpace<P> {
                 Err(_) => Err(PageTableError::AllocFailed(AllocError::OutOfMemory)),
             };
             if let Err(err) = mapped {
-                self.live.remove(&page);
+                self.live.remove(page.number());
                 for rollback in 0..offset {
                     let rollback_vaddr = start_vaddr + rollback as u64 * PAGE_SIZE as u64;
                     let rollback_page = Page(VirtAddr::new(rollback_vaddr));
                     let _ = self.table.unmap(rollback_vaddr);
-                    self.live.remove(&rollback_page);
+                    self.live.remove(rollback_page.number());
                 }
                 self.table.flush_range(start_vaddr, offset);
                 self.shoot_remote(start_vaddr, offset as u64);
                 return Err(err);
             }
         }
-        self.table.flush_range(start_vaddr, page_count);
+        self.table.publish_mappings(start_vaddr, page_count);
         Ok(())
     }
 
@@ -524,8 +512,15 @@ impl<P: PageTable> AddressSpace<P> {
     /// [`PageTableError::NotMapped`] if `page` has no live mapping.
     pub fn unmap(&mut self, page: Page) -> Result<Frame, PageTableError> {
         let frame = self.unmap_entry(page)?;
-        self.live.remove(&page);
+        self.live.remove(page.number());
         Ok(frame)
+    }
+
+    /// Take the lowest page this layer records as mapped out of its record.
+    fn forget_lowest(&mut self) -> Option<Page> {
+        let (number, ()) = self.live.next(0)?;
+        self.live.remove(number);
+        Some(Page::numbered(number))
     }
 
     /// Unmap the lowest page this layer records as mapped, returning it with
@@ -533,7 +528,7 @@ impl<P: PageTable> AddressSpace<P> {
     /// that allocates nothing. The page leaves the record even when the
     /// backend refuses the unmap, so the walk always makes progress.
     pub fn unmap_lowest(&mut self) -> Option<(Page, Result<Frame, PageTableError>)> {
-        let (page, _) = self.live.pop_first()?;
+        let page = self.forget_lowest()?;
         Some((page, self.unmap_entry(page)))
     }
 
@@ -545,7 +540,7 @@ impl<P: PageTable> AddressSpace<P> {
     /// No CPU may run the space or come to, so the only entries left of it lie
     /// under a tag each CPU discards before it gives the tag another space.
     pub(crate) unsafe fn clear_lowest(&mut self) -> Option<(Page, Result<Frame, PageTableError>)> {
-        let (page, _) = self.live.pop_first()?;
+        let page = self.forget_lowest()?;
         let cleared = self
             .table
             .unmap(page.start().as_u64())
@@ -585,7 +580,7 @@ impl<P: PageTable> AddressSpace<P> {
     /// Whether this layer records `page` as mapped.
     #[must_use]
     pub fn is_mapped(&self, page: Page) -> bool {
-        self.live.contains_key(&page)
+        self.live.contains_key(page.number())
     }
 
     /// Discard this CPU's cached translation of `page`: a fault found it
@@ -599,17 +594,22 @@ impl<P: PageTable> AddressSpace<P> {
     /// release of a sparse range visits its resident pages alone.
     #[must_use]
     pub fn next_live(&self, from: Page, last: Page) -> Option<Page> {
-        if from > last {
-            return None;
-        }
-        self.live.range(from..=last).next().map(|(&page, _)| page)
+        let (number, ()) = self.live.next(from.number())?;
+        (number <= last.number()).then(|| Page::numbered(number))
+    }
+
+    /// How many of the `within` pages just below `page` this layer records as
+    /// mapped.
+    #[must_use]
+    pub fn mapped_below(&self, page: Page, within: u64) -> u64 {
+        self.live.count_below(page.number(), within)
     }
 
     /// Iterate over every page this layer currently records as mapped, in
     /// ascending page order — the enumeration a space teardown walks to
     /// release each remaining mapping exactly once.
     pub fn live_pages(&self) -> impl Iterator<Item = Page> + '_ {
-        self.live.keys().copied()
+        self.live.iter().map(|(number, ())| Page::numbered(number))
     }
 
     /// This space's backend declaration of whether it reports a per-page
@@ -691,16 +691,33 @@ impl<P: PageTable> AddressSpace<P> {
     ///
     /// [`AllocError::OutOfMemory`] when the snapshot cannot be allocated.
     pub fn freeze(&self) -> Result<FrozenAddressSpace, AllocError> {
-        let mut mappings =
-            OrderedMap::try_with_capacity(self.live.len()).map_err(|_| AllocError::OutOfMemory)?;
-        for &page in self.live.keys() {
-            if let Some(mapping) = self.translate(page) {
+        let mut mappings = RadixTree::new();
+        for page in self.live_pages() {
+            if let Some((frame, flags)) = self.translate(page) {
                 mappings
-                    .try_insert(page, mapping)
+                    .try_insert(page.number(), Mapped::new(frame, flags))
                     .map_err(|_| AllocError::OutOfMemory)?;
             }
         }
         Ok(FrozenAddressSpace { mappings })
+    }
+}
+
+/// A page's frame and flags in one word: the frame's address, whose low bits
+/// are nought, over the flags and a set bit that keeps the word from nought.
+#[derive(Copy, Clone)]
+struct Mapped(NonZeroU64);
+
+impl Mapped {
+    fn new(frame: Frame, flags: MapFlags) -> Self {
+        let set = NonZeroU64::MIN;
+        Self(set | frame.start().as_u64() | u64::from(flags.bits()) << 1)
+    }
+
+    fn mapping(self) -> (Frame, MapFlags) {
+        let word = self.0.get();
+        let [flags, ..] = (word >> 1).to_le_bytes();
+        (Frame::containing(PhysAddr::new(word)), MapFlags(flags))
     }
 }
 
@@ -719,12 +736,13 @@ impl<P: PageTable> AddressSpace<P> {
 /// re-registers. Either way the registry's view describes the current
 /// mappings — and it is never widened to a live mutable view.
 pub struct FrozenAddressSpace {
-    mappings: OrderedMap<Page, (Frame, MapFlags)>,
+    /// By page number.
+    mappings: RadixTree<Mapped>,
 }
 
 impl UserAddressSpace for FrozenAddressSpace {
     fn translate(&self, page: Page) -> Option<(Frame, MapFlags)> {
-        self.mappings.get(&page).copied()
+        self.mappings.get(page.number()).map(|held| held.mapping())
     }
 
     fn mapped_pages(&self) -> usize {
@@ -732,10 +750,11 @@ impl UserAddressSpace for FrozenAddressSpace {
     }
 
     fn apply_page_delta(&mut self, page: Page, mapping: Option<(Frame, MapFlags)>) -> bool {
-        if let Some(entry) = mapping {
-            self.mappings.try_insert(page, entry).is_ok()
+        if let Some((frame, flags)) = mapping {
+            let mapped = Mapped::new(frame, flags);
+            self.mappings.try_insert(page.number(), mapped).is_ok()
         } else {
-            self.mappings.remove(&page);
+            self.mappings.remove(page.number());
             true
         }
     }
@@ -787,7 +806,7 @@ pub trait UserAddressSpace {
     /// and it is **not** a copy-path operation: the [`crate::uaccess`] page
     /// walk calls only [`Self::translate`] / [`Self::mapped_pages`], never
     /// this, so a caller can still never mutate its own mappings through the
-    /// copy path. Demand-faulting a large mapping backs one page per fault;
+    /// copy path. Demand-faulting a large mapping backs a few pages a fault;
     /// without this the resolver would re-freeze the *entire* address space
     /// per fault, turning an N-page touch into O(N²) work (a multi-megabyte
     /// buffer then costs tens of seconds under emulation). A snapshot that
@@ -841,6 +860,10 @@ pub struct HostPageTable {
     /// Counts how many times [`TlbShootdown::flush_page`] has been
     /// called, so tests can assert the TLB-flush discipline is correct.
     pub(crate) flush_count: usize,
+    /// How many times [`TlbShootdown::publish_mappings`] has been.
+    pub(crate) publish_count: usize,
+    /// Refuse every map, as a port does once its table frames have run out.
+    pub(crate) exhausted: bool,
 }
 
 #[cfg(any(test, feature = "host-tests"))]
@@ -852,6 +875,8 @@ impl HostPageTable {
             entries: OrderedMap::new(),
             accessed: OrderedMap::new(),
             flush_count: 0,
+            publish_count: 0,
+            exhausted: false,
         }
     }
 
@@ -880,6 +905,9 @@ impl HalAddressSpace for HostPageTable {
         }
         if self.entries.contains_key(&vaddr) {
             return Err(MapError::AlreadyMapped);
+        }
+        if self.exhausted {
+            return Err(MapError::PoolExhausted);
         }
         self.entries
             .try_insert(vaddr, (paddr, flags))
@@ -947,6 +975,12 @@ impl TlbShootdown for HostPageTable {
     fn flush_range(&mut self, _start_vaddr: u64, page_count: usize) {
         if page_count != 0 {
             self.flush_count += 1;
+        }
+    }
+
+    fn publish_mappings(&mut self, _start_vaddr: u64, page_count: usize) {
+        if page_count != 0 {
+            self.publish_count += 1;
         }
     }
 }
@@ -1019,7 +1053,22 @@ mod tests {
     }
 
     #[test]
-    fn contiguous_map_flushes_once_for_the_whole_range() {
+    fn the_pages_mapped_below_one_are_counted_as_far_as_asked() {
+        let mut s = AddressSpace::new(HostPageTable::new());
+        for page in [0, 1, 3, 4, 5, 9] {
+            s.map(p(page), Frame(7), MapFlags::READ).unwrap();
+        }
+        assert_eq!(s.mapped_below(p(6), 16), 5, "past the gap");
+        assert_eq!(s.mapped_below(p(6), 2), 2, "no further than asked");
+        assert_eq!(s.mapped_below(p(5), 2), 2, "nor the page itself");
+        assert_eq!(s.mapped_below(p(9), 3), 0);
+        assert_eq!(s.mapped_below(p(0), 16), 0);
+        s.unmap(p(4)).unwrap();
+        assert_eq!(s.mapped_below(p(6), 16), 4);
+    }
+
+    #[test]
+    fn contiguous_map_publishes_once_for_the_whole_range() {
         let mut s = AddressSpace::new(HostPageTable::new());
         s.map_contiguous(p(4), Frame(20), 3, MapFlags::READ | MapFlags::WRITE)
             .unwrap();
@@ -1028,7 +1077,7 @@ mod tests {
         assert_eq!(s.translate(p(5)).map(|entry| entry.0), Some(Frame(21)));
         assert_eq!(s.translate(p(6)).map(|entry| entry.0), Some(Frame(22)));
         assert_eq!(s.mapped_pages(), 3);
-        assert_eq!(s.table.flush_count, 1);
+        assert_eq!((s.table.publish_count, s.table.flush_count), (1, 0));
     }
 
     #[test]
@@ -1044,7 +1093,7 @@ mod tests {
         assert_eq!(s.translate(p(5)).map(|entry| entry.0), Some(Frame(50)));
         assert!(s.translate(p(6)).is_none());
         assert_eq!(s.mapped_pages(), 1);
-        assert_eq!(s.table.flush_count, 1);
+        assert_eq!((s.table.publish_count, s.table.flush_count), (1, 0));
     }
 
     #[test]
@@ -1053,7 +1102,7 @@ mod tests {
         s.map_contiguous(p(4), Frame(20), 0, MapFlags::READ)
             .unwrap();
         assert_eq!(s.mapped_pages(), 0);
-        assert_eq!(s.table.flush_count, 0);
+        assert_eq!((s.table.publish_count, s.table.flush_count), (0, 0));
     }
 
     #[test]
@@ -1062,6 +1111,8 @@ mod tests {
         s.map(p(1), Frame(7), MapFlags::READ).unwrap();
         let e = s.map(p(1), Frame(8), MapFlags::READ).unwrap_err();
         assert!(matches!(e, PageTableError::AlreadyMapped));
+        assert_eq!(s.translate(p(1)), Some((Frame(7), MapFlags::READ)));
+        assert_eq!(s.mapped_pages(), 1);
     }
 
     #[test]
@@ -1088,12 +1139,21 @@ mod tests {
         assert!(matches!(e, PageTableError::InvalidFlags));
     }
 
+    /// Mapping a page flushes nothing, and unmapping it flushes it.
+    ///
+    /// Regression: every page a program first touched was flushed as it was mapped,
+    /// which on aarch64 is a broadcast every CPU has to answer.
     #[test]
-    fn flush_called_on_map_and_unmap() {
+    fn a_map_publishes_and_an_unmap_flushes() {
         let mut s = AddressSpace::new(HostPageTable::new());
         s.map(p(3), Frame(3), MapFlags::READ).unwrap();
+        assert_eq!((s.table.publish_count, s.table.flush_count), (1, 0));
         s.unmap(p(3)).unwrap();
-        assert_eq!(s.table().flush_count, 2);
+        assert_eq!((s.table.publish_count, s.table.flush_count), (1, 1));
+        assert!(s
+            .map(p(3), Frame(3), MapFlags::WRITE | MapFlags::EXEC)
+            .is_err());
+        assert_eq!((s.table.publish_count, s.table.flush_count), (1, 1));
     }
 
     #[test]
@@ -1316,14 +1376,48 @@ mod tests {
     }
 
     #[test]
-    fn room_for_records_is_made_whole_or_not_at_all() {
+    fn a_page_refused_its_record_is_not_mapped() {
         let mut s = AddressSpace::new(HostPageTable::new());
         assert_eq!(
-            tairix_fuzzseed::meter::refusing_above(0, || s.reserve_records(4)),
+            tairix_fuzzseed::meter::refusing_above(0, || s.map(p(4), Frame(20), MapFlags::READ)),
             Err(PageTableError::AllocFailed(AllocError::OutOfMemory))
         );
+        assert!(s.translate(p(4)).is_none());
+        assert_eq!((s.mapped_pages(), s.table.publish_count), (0, 0));
+    }
+
+    /// What a compression the tier refuses rests on: its page goes back
+    /// however short of memory the machine is.
+    #[test]
+    fn a_page_taken_out_goes_back_with_nothing_allocated() {
+        let mut s = AddressSpace::new(HostPageTable::new());
+        // Each alone in its nodes, the last what the tree is tall for.
+        let pages = [p(5), p(70_000), p(1 << 35)];
+        for (page, frame) in pages.into_iter().zip(1..) {
+            s.map(page, Frame(frame), MapFlags::READ).unwrap();
+        }
+        for page in pages {
+            s.unmap(page).unwrap();
+        }
         assert_eq!(s.mapped_pages(), 0);
-        assert_eq!(s.reserve_records(4), Ok(()));
+        tairix_fuzzseed::meter::refusing_above(0, || {
+            for (page, frame) in pages.into_iter().zip(1..) {
+                assert_eq!(s.map(page, Frame(frame), MapFlags::READ), Ok(()));
+            }
+        });
+        assert!(s.live_pages().eq(pages));
+    }
+
+    /// The word a snapshot holds a page as loses nothing of it.
+    #[test]
+    fn a_page_s_frame_and_flags_come_back_from_their_one_word() {
+        let highest = Frame::containing(PhysAddr::new(u64::MAX));
+        for frame in [Frame(0), Frame(1), Frame(0x12_3456), highest] {
+            for bits in 0..=u8::MAX {
+                let mapping = (frame, MapFlags(bits));
+                assert_eq!(Mapped::new(frame, MapFlags(bits)).mapping(), mapping);
+            }
+        }
     }
 
     #[test]

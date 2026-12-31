@@ -426,6 +426,10 @@ const FAST_BITS: u32 = 9;
 /// window.
 const FAST_SLOTS: usize = 1 << FAST_BITS;
 
+/// The longest code a Huffman table assigns, [`MAX_CODE_BITS`] as a bit count.
+const LONGEST_CODE: u32 = u16::BITS;
+const _: () = assert!(LONGEST_CODE as usize == MAX_CODE_BITS);
+
 /// A fast-table slot holding no code, distinguishable from every real
 /// entry because a Huffman code is at least one bit long.
 const FAST_MISS: u16 = 0;
@@ -510,9 +514,11 @@ impl HuffmanTable {
                 return Ok(symbol);
             }
         }
+        let (window, available) = bits.peek(LONGEST_CODE);
         let mut walk = Canonical::walk();
-        while walk.len() < MAX_CODE_BITS {
-            if let Some(index) = walk.push(&self.codes, bits.next_bit()?) {
+        for taken in 1..=available {
+            if let Some(index) = walk.push(&self.codes, window >> (LONGEST_CODE - taken)) {
+                bits.drop_bits(taken);
                 return self
                     .symbols
                     .get(usize::try_from(index).unwrap_or(usize::MAX))
@@ -520,7 +526,59 @@ impl HuffmanTable {
                     .ok_or(DecodeError::JpegHuffmanCodeNotFound);
             }
         }
-        Err(DecodeError::JpegHuffmanCodeNotFound)
+        Err(if available < LONGEST_CODE {
+            DecodeError::JpegEntropyDataTruncated
+        } else {
+            DecodeError::JpegHuffmanCodeNotFound
+        })
+    }
+}
+
+/// A coefficient read in one look: its code and its magnitude both lie within one
+/// [`FAST_BITS`]-bit window.
+#[derive(Clone, Copy)]
+struct Short {
+    value: i16,
+    /// How many zero coefficients come before it.
+    run: u8,
+    /// What it takes of the stream, or zero in a window that begins no such coefficient.
+    bits: u8,
+}
+
+/// An AC Huffman table, with the coefficients short enough to be read in one look: most
+/// of a photograph's.
+struct AcTable {
+    codes: HuffmanTable,
+    short: [Short; FAST_SLOTS],
+}
+
+impl AcTable {
+    fn new(codes: HuffmanTable) -> Self {
+        let short = core::array::from_fn(|window| {
+            let entry = codes.fast[window];
+            let length = u32::from(entry & FAST_LENGTH_MASK);
+            let symbol = entry >> FAST_LENGTH_BITS;
+            let size = u32::from(symbol & 0x0F);
+            let bits = length + size;
+            if entry == FAST_MISS || size == 0 || bits > FAST_BITS {
+                return Short {
+                    value: 0,
+                    run: 0,
+                    bits: 0,
+                };
+            }
+            let raw = (window >> (FAST_BITS - bits)) & ((1 << size) - 1);
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a magnitude and a length of at most `FAST_BITS` bits, and a run of four"
+            )]
+            Short {
+                value: extend(raw as u32, size) as i16,
+                run: (symbol >> 4) as u8,
+                bits: bits as u8,
+            }
+        });
+        Self { codes, short }
     }
 }
 
@@ -659,6 +717,20 @@ impl<'a> BitReader<'a> {
         )]
         let value = (self.buf >> (u64::BITS - n)) as u32;
         (value, self.count.min(n))
+    }
+
+    /// The next [`FAST_BITS`] bits, zeros standing for those the stream has not got:
+    /// what is read by them is trusted once [`Self::holds`] says it was all there.
+    #[inline]
+    fn window(&mut self) -> usize {
+        self.fill_to(32);
+        usize::try_from(self.buf >> (u64::BITS - FAST_BITS)).unwrap_or(0)
+    }
+
+    /// Whether `n` bits are buffered.
+    #[inline]
+    const fn holds(&self, n: u32) -> bool {
+        self.count >= n
     }
 
     /// Discard `n` bits a preceding [`Self::peek`] has already reported as
@@ -1269,7 +1341,7 @@ struct Decoder<'a> {
     fit: Option<FitBox>,
     quant_tables: [Option<QuantTable>; 4],
     dc_tables: [Option<HuffmanTable>; 4],
-    ac_tables: [Option<HuffmanTable>; 4],
+    ac_tables: [Option<AcTable>; 4],
     restart_interval: u32,
     adobe_transform: Option<u8>,
     /// Whether an application or comment segment held what the picture does
@@ -1391,7 +1463,7 @@ impl Decoder<'_> {
                         if class == 0 {
                             dc[index] = Some(table);
                         } else {
-                            ac[index] = Some(table);
+                            ac[index] = Some(AcTable::new(table));
                         }
                         Ok(())
                     })?;
@@ -1757,12 +1829,10 @@ impl Decoder<'_> {
             self.ac_tables[usize::from(ctx.scan_component.ac_table)]
                 .as_ref()
                 .ok_or(DecodeError::JpegMissingHuffmanTable)?,
-            1,
-            63,
             &mut coeffs,
         )?;
 
-        let quant = self.quant_tables[usize::from(ctx.component.quant_table)]
+        let quant = &self.quant_tables[usize::from(ctx.component.quant_table)]
             .as_ref()
             .ok_or(DecodeError::JpegMissingQuantizationTable)?
             .natural;
@@ -1780,7 +1850,7 @@ impl Decoder<'_> {
             .ok_or(DecodeError::DimensionsOverflow)?;
         idct_and_store(
             &coeffs,
-            &quant,
+            quant,
             scale,
             plane,
             plane_stride,
@@ -1844,9 +1914,10 @@ impl Decoder<'_> {
         }
         let mut band = [0i16; 64];
         {
-            let ac_table = self.ac_tables[usize::from(ctx.scan_component.ac_table)]
+            let ac_table = &self.ac_tables[usize::from(ctx.scan_component.ac_table)]
                 .as_ref()
-                .ok_or(DecodeError::JpegMissingHuffmanTable)?;
+                .ok_or(DecodeError::JpegMissingHuffmanTable)?
+                .codes;
             let mut k = ctx.header.spectral_start;
             while k <= ctx.header.spectral_end {
                 let rs = ac_table.decode(bits)?;
@@ -1902,9 +1973,10 @@ impl Decoder<'_> {
         let mut k = ctx.header.spectral_start;
         if self.eobrun == 0 {
             while k <= ctx.header.spectral_end {
-                let ac_table = self.ac_tables[usize::from(ctx.scan_component.ac_table)]
+                let ac_table = &self.ac_tables[usize::from(ctx.scan_component.ac_table)]
                     .as_ref()
-                    .ok_or(DecodeError::JpegMissingHuffmanTable)?;
+                    .ok_or(DecodeError::JpegMissingHuffmanTable)?
+                    .codes;
                 let rs = ac_table.decode(bits)?;
                 let mut run = u32::from(rs >> 4);
                 let size = u32::from(rs & 0x0F);
@@ -2445,40 +2517,39 @@ fn block_offset(
     usize::try_from(start).map_err(|_| DecodeError::DimensionsOverflow)
 }
 
-/// Decode a baseline/extended-sequential AC band `first..=last` (ITU-T
-/// T.81 §F.2.2.2) via `table`, writing each coefficient into `coeffs`
-/// (natural order) at its zig-zag position. A sequential block always
-/// covers the whole spectrum (`first == 1`, `last == 63`); progressive
-/// AC-first has its own variant, since it additionally tracks an
-/// end-of-band run spanning several blocks, which this simpler loop does
-/// not need to.
+/// Decode a sequential block's AC coefficients (ITU-T T.81 §F.2.2.2) via `table`,
+/// writing each into `coeffs` (natural order) at its zig-zag position. A sequential
+/// block covers the whole spectrum; progressive AC-first has its own variant, since it
+/// additionally tracks an end-of-band run spanning several blocks.
 fn decode_ac_into(
     bits: &mut BitReader<'_>,
-    table: &HuffmanTable,
-    first: u32,
-    last: u32,
+    table: &AcTable,
     coeffs: &mut [i32; 64],
 ) -> Result<(), DecodeError> {
-    let mut k = first;
-    while k <= last {
-        let rs = table.decode(bits)?;
-        let run = u32::from(rs >> 4);
-        let size = u32::from(rs & 0x0F);
-        if size == 0 {
-            if run == 15 {
-                k += 16;
-                continue;
+    let mut k = 1;
+    while k < ZIGZAG.len() {
+        let short = table.short[bits.window() % FAST_SLOTS];
+        let (run, value) = if short.bits != 0 && bits.holds(u32::from(short.bits)) {
+            bits.drop_bits(u32::from(short.bits));
+            (usize::from(short.run), i32::from(short.value))
+        } else {
+            let symbol = table.codes.decode(bits)?;
+            let (run, size) = (usize::from(symbol >> 4), u32::from(symbol & 0x0F));
+            match (run, size) {
+                (15, 0) => {
+                    k += 16;
+                    continue;
+                }
+                (_, 0) => break,
+                _ => {}
             }
-            break;
-        }
-        k += run;
-        if k > last {
-            return Err(DecodeError::JpegCoefficientRunOverflow);
-        }
-        let raw = bits.read_bits(size)?;
-        let value = extend(raw, size);
-        coeffs[ZIGZAG[usize::try_from(k).unwrap_or(0)]] = value;
-        k += 1;
+            (run, extend(bits.read_bits(size)?, size))
+        };
+        let at = *ZIGZAG
+            .get(k + run)
+            .ok_or(DecodeError::JpegCoefficientRunOverflow)?;
+        coeffs[at] = value;
+        k += run + 1;
     }
     Ok(())
 }

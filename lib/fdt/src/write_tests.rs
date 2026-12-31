@@ -169,7 +169,9 @@ fn a_property_added_to_a_node_leaves_the_rest_of_the_tree_as_it_was() {
         .expect("the fragment");
     let node = fdt.nodes().nth(at).expect("it").expect("a node");
     for (name, value) in [("rng-seed", &[7u8; 5][..]), ("compatible", b"known\0")] {
-        let added = node.with_property(name, value).expect("room for one more");
+        let added = fdt
+            .with_property(&node, name, value)
+            .expect("room for one more");
         let mut expected = before.clone();
         expected[at]
             .2
@@ -188,12 +190,12 @@ fn a_property_added_to_a_node_leaves_the_rest_of_the_tree_as_it_was() {
 }
 
 #[test]
-fn a_property_no_tree_can_hold_and_a_tree_with_no_end_to_its_reservations_are_refused() {
+fn a_property_no_tree_can_hold_and_a_tree_or_node_it_cannot_go_on_are_refused() {
     let blob = overlay_like().finish().expect("well formed");
     let root = |blob: &[u8], name: &str| {
         let tree = Fdt::new(blob).expect("a valid blob");
         let root = tree.nodes().next().expect("a root").expect("a node");
-        root.with_property(name, b"").map(|_| ())
+        tree.with_property(&root, name, b"").map(|_| ())
     };
     assert_eq!(root(&blob, "fine"), Ok(()));
     for name in ["", "a\0b"] {
@@ -205,4 +207,11 @@ fn a_property_no_tree_can_hold_and_a_tree_with_no_end_to_its_reservations_are_re
         endless[16..20].copy_from_slice(&at.to_be_bytes());
         assert_eq!(root(&endless, "fine"), Err(FdtWriteError::Malformed));
     }
+    let twin = blob.clone();
+    let [tree, other] = [&blob, &twin].map(|blob| Fdt::new(blob).expect("a valid blob"));
+    let elsewhere = other.nodes().next().expect("a root").expect("a node");
+    assert_eq!(
+        tree.with_property(&elsewhere, "fine", b""),
+        Err(FdtWriteError::Malformed)
+    );
 }

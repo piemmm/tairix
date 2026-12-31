@@ -97,26 +97,22 @@ pub use task::{
 /// fabricated input events, so an unentitled bind fails closed.
 pub const WINDOW_ENDPOINT: u64 = 0x5749_1001;
 
-/// High tag of an application's event-mailbox endpoint id
-/// ([`event_endpoint_for`]).
-const EVENT_ENDPOINT_TAG: u64 = 0xE117_0000_0000_0000;
-
 /// The event-mailbox endpoint id an application binds for its window
-/// events: its kernel task id under a fixed high tag, so every instance
-/// binds a distinct, collision-free, non-reserved id and no two can disagree
-/// about the id space. A pid is bounded to [`crate::PID_MAX`] precisely so it
-/// fits beneath the tag. The mailbox is owner-only to receive and every
-/// message carries its sender's kernel-attested origin, so the id needs no
-/// secrecy.
+/// events, named for its own process ([`crate::ipc::ProcessPorts`]). The
+/// mailbox is owner-only to receive and every message carries its sender's
+/// kernel-attested origin, so the id needs no secrecy.
 #[must_use]
 pub const fn event_endpoint_for(pid: u64) -> u64 {
-    EVENT_ENDPOINT_TAG | (pid & crate::PID_MAX)
+    crate::ipc::ProcessPorts::WindowEvent.port(pid, 0)
 }
 
 /// Whether `endpoint` is an id [`event_endpoint_for`] derives.
 #[must_use]
 pub const fn is_event_endpoint(endpoint: u64) -> bool {
-    endpoint & !crate::PID_MAX == EVENT_ENDPOINT_TAG
+    match crate::ipc::port_namesake(endpoint) {
+        Some(pid) => endpoint == event_endpoint_for(pid),
+        None => false,
+    }
 }
 
 /// Magic number identifying a window-channel request (`"WIN1"`
@@ -14255,24 +14251,18 @@ mod tests {
         max_height_px: 600,
     };
 
-    /// Distinct tasks get distinct mailbox ids that embed the pid recoverably
-    /// and never land on a reserved rendezvous, right up to the widest pid
-    /// the kernel draws; only a derived id reads as one.
+    /// Only an id an application derives for its own events reads as one.
     #[test]
-    fn event_endpoint_ids_are_distinct_per_task_and_never_reserved() {
+    fn only_a_derived_id_is_an_event_endpoint() {
         use super::{event_endpoint_for, is_event_endpoint};
 
-        assert_ne!(event_endpoint_for(1), event_endpoint_for(2));
         for pid in [0u64, 1, 7, 0x0000_FFFF_FFFF, crate::PID_MAX] {
-            let endpoint = event_endpoint_for(pid);
-            assert!(!crate::ipc::is_reserved_endpoint(endpoint));
-            assert_eq!(endpoint & crate::PID_MAX, pid);
-            assert!(is_event_endpoint(endpoint));
+            assert!(is_event_endpoint(event_endpoint_for(pid)));
         }
         assert!(!is_event_endpoint(WINDOW_ENDPOINT));
         assert!(
-            !is_event_endpoint(event_endpoint_for(7) | (1 << 40)),
-            "a bit between the pid and the tag"
+            !is_event_endpoint(event_endpoint_for(7) | 1),
+            "an application has one mailbox"
         );
         assert!(!is_event_endpoint(
             crate::switchboard_ipc::command_endpoint_for(7)

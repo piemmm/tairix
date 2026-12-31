@@ -1574,12 +1574,20 @@ ordering as every other class:
     from 8 to 1024.
   - A miss no wider than 32 KiB is widened to its whole pages, the cache's own
     unit, so map nodes that share a page cost one command.
-  - It changes how often the disk is asked and never what a read answers: a wider
-    read that faults, or that the heap has no room for, falls back to the exact
-    span — but for one that finds the disk gone, which fails the request at once —
-    and no later one reaches into the blocks it failed over until a stream
-    has read past them. Admission of
-    the prefetched blocks still passes the SMART2 pressure/budget gate.
+- Reading about a miss: a filesystem's maps lie together and are read a node at a
+  time in no order to follow — ARXFS lays them from the volume's end downward — so a
+  miss of a page or less that no stream leads to, within 128 KiB of one of the latest
+  32 asks, is read with the 64 KiB stretch it lies in. Early boot off the shipped image
+  is 318 commands so where it was 816, a program's load 37 where it was 97. The first
+  read about a place brings its page alone, so reads scattered over a large volume are
+  not multiplied, and a cache that holds no eight stretches reads nothing about any.
+- Neither changes what a read answers: a wider
+  read that faults, or that the heap has no room for, falls back to the exact
+  span — but for one that finds the disk gone, which fails the request at once —
+  and no later one reaches into the blocks it failed over until a stream
+  has read past them. The latest sixteen such failures are remembered, so several bad
+  places are each met once. Admission of
+  the prefetched blocks still passes the SMART2 pressure/budget gate.
 - Secret hygiene: `BufferClass::Sensitive` reads and writes bypass
   the cache entirely, erase any cached copy of their range, *and* bar it from
   every wider read since (`SensitiveSpans`: sixteen spans, the nearest two joined
@@ -1603,7 +1611,9 @@ without a device request, against a request the budget cannot hold
 streaming through), sequential readahead coalescing a streaming read
 into a handful of device round-trips at 512-byte and 4 KiB sectors
 alike (a file read ahead of through its filesystem's map reads and beside other
-files, a small read widened to its pages, byte-correctness,
+files, a small read widened to its pages, maps read a node at a time costing a
+command a stretch, nothing read about a lone miss nor by a small cache, several bad
+places each met once, byte-correctness,
 prefetch-served-from-cache,
 no window ahead of random access, no read widened over a sensitive block, a window
 clamped to what the budget retains, and

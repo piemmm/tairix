@@ -236,14 +236,13 @@ guarantees:
   Identity comes from the caller `WindowServer` attested:
   `WindowHost::window_opened` carries the `ProcId`, `ShellWindowHost` records
   it against the window, and `resolve_window_identities` drains those records
-  immediately after the serve pass (the attested-caller table and the launch
-  records are both borrowed while a request is served), mapping pid →
-  `LaunchTable` bundle → that bundle's own `AppInfo` icon through the one
-  `ArtworkCache` a taskbar pin uses. That same resolution also gives the
-  window's taskbar entry its icon (`Taskbar::task_icon_side` →
-  `TaskList::set_artwork`), from one manifest read, so the bar shows the
-  application that owns the window whether or not it is pinned and the two
-  surfaces cannot disagree. No app-supplied string can choose it, an
+  immediately after the serve pass (the attested-caller table is borrowed while
+  a request is served), mapping process → the application the kernel attests →
+  the installed bundle declaring it (`BundleIndex::path_of`) → that bundle's own
+  icon through the session's one `ArtworkCache`; a window opened before the walk
+  that fills the index has ended is offered again when it has. The icon bar's slot
+  takes its picture from the same index and cache (`AppBarService::slots`), so the
+  two surfaces cannot disagree. No app-supplied string can choose it, an
   unidentified caller gets no icon, an unresolvable one gets the built-in
   `IconKind::AppBundle` glyph — a window always opens — and a second window of
   the same application is a cache hit per slot, not a second read and decode.

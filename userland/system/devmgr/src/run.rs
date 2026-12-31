@@ -44,6 +44,10 @@
 // it never builds this module (nor pulls in `tairix-rt`).
 #[cfg(all(freestanding, feature = "program"))]
 mod program {
+    extern crate alloc;
+
+    use alloc::vec::Vec;
+
     use tairix_abi::audio::{AudioBaseline, AudioRequest, AUDIO_ENDPOINT, AUDIO_MAX_REQUEST};
     use tairix_abi::driver_store::{
         decode_config_reply, StoreRequest, SystemConfigFile, DRIVER_STORE_ENDPOINT,
@@ -94,6 +98,8 @@ mod program {
     struct RtTreeService {
         /// The wait set holding [`WAKE_SOURCES`].
         set: u64,
+        /// What moved besides the tree while only the tree was asked about.
+        met: Vec<Woken>,
         /// Device sounds asked for and not yet answered.
         cues: PostedCues,
         cue_post: RtCuePost,
@@ -121,9 +127,25 @@ mod program {
             }
             Ok(Self {
                 set,
+                met: Vec::new(),
                 cues: PostedCues::new(),
                 cue_post: RtCuePost::new(set, TOKEN_CUE),
             })
+        }
+
+        /// What `token` says moved: nothing the loop reacts to for a cue's answer,
+        /// which is collected.
+        fn answer(&mut self, token: u64) -> Option<Woken> {
+            if token == TOKEN_CUE {
+                self.cues.collect(&mut self.cue_post, |_, _| {});
+                return None;
+            }
+            // A token past the table is no source this set holds: read the
+            // tree again rather than miss a move.
+            let source = token
+                .checked_sub(1)
+                .and_then(|at| WAKE_SOURCES.get(usize::try_from(at).ok()?));
+            Some(source.map_or(Woken::Tree, |source| source.woken))
         }
     }
 
@@ -171,6 +193,9 @@ mod program {
             // and the deadline as `TimedOut`, which the loop reads as
             // "re-react". A cue's answer is collected and the park resumed,
             // since it moves nothing the loop reacts to.
+            if let Some(woken) = self.met.pop() {
+                return Ok(woken);
+            }
             let deadline = (timeout_ns != NO_TIMEOUT_NS)
                 .then(|| tairix_rt::clock_get().saturating_add(timeout_ns));
             loop {
@@ -178,17 +203,21 @@ mod program {
                     at.saturating_sub(tairix_rt::clock_get())
                 });
                 let token = tairix_rt::waitset_wait(self.set, left)?.ok_or(Errno::TimedOut)?;
-                if token == TOKEN_CUE {
-                    self.cues.collect(&mut self.cue_post, |_, _| {});
-                    continue;
+                if let Some(woken) = self.answer(token) {
+                    return Ok(woken);
                 }
-                // A token past the table is no source this set holds: read the
-                // tree again rather than miss a move.
-                return Ok(token
-                    .checked_sub(1)
-                    .and_then(|at| WAKE_SOURCES.get(usize::try_from(at).ok()?))
-                    .map_or(Woken::Tree, |source| source.woken));
             }
+        }
+
+        fn has_moved(&mut self) -> bool {
+            while let Ok(Some(token)) = tairix_rt::waitset_wait(self.set, 0) {
+                match self.answer(token) {
+                    Some(Woken::Tree) => return true,
+                    Some(woken) if !self.met.contains(&woken) => self.met.push(woken),
+                    _ => {}
+                }
+            }
+            false
         }
 
         fn on_header(&mut self, header: &HwTreeHeader) {

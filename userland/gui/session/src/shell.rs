@@ -57,7 +57,6 @@ use tairix_icon::{
     IconSet, InlineArtwork, Landed, NoArtworkSeam,
 };
 use tairix_log::{EventId, Field, FieldValue, Level, Sink};
-use tairix_proglib::Catalog;
 use tairix_reclaim::PressureGauge;
 use tairix_taskbar::system::SETTINGS_BUNDLE;
 use tairix_taskbar::{
@@ -92,6 +91,7 @@ use crate::switchuser::park_within;
 use crate::tasks::TaskBridge;
 use crate::thumbs::WindowThumbnails;
 use crate::tip::{SeatTooltip, TipSource};
+use crate::wallpaper::Paper;
 use crate::windows::chain_geometry;
 use tairix_abi::window_ipc::{StackPlace, WindowRegion};
 
@@ -290,6 +290,9 @@ pub struct DesktopShell {
     /// embedder prepares it (it holds the read capability and the decode
     /// sandbox); the shell only blits it.
     wallpaper: Option<Surface>,
+    /// The layer [`wallpaper`](Self::wallpaper) brought, until the desktop is first
+    /// painted over it.
+    laid_layer: Option<Surface>,
     /// The ground [`wallpaper`](Self::wallpaper) is dissolving out of, while
     /// it is: the whole screen changing at once is never cut to.
     backdrop_fade: BackdropFade,
@@ -462,8 +465,9 @@ impl DesktopShell {
     /// ([`track_pointer`](Self::track_pointer)); the presenter has placed no
     /// window yet, the renderer draws the
     /// built-in icon set until [`set_icons`](Self::set_icons) installs a loaded
-    /// one, and the program library is empty until
-    /// [`set_library`](Self::set_library) hands it the resolved catalog.
+    /// one, and the program library is empty until its
+    /// [bar](tairix_taskbar::Taskbar::set_library_catalog) is handed the
+    /// resolved catalog.
     /// `output_bytes` is the byte size of one frame of the output this
     /// session drives; every rasterised-asset cache derives its budget
     /// from it, so a 4K desktop is allowed proportionately more cached
@@ -523,6 +527,7 @@ impl DesktopShell {
             abandoned: Abandoned::default(),
             lock_news: VecDeque::new(),
             wallpaper: None,
+            laid_layer: None,
             backdrop_fade: BackdropFade::default(),
             menu_windows: Vec::new(),
             menu_owner: None,
@@ -1725,9 +1730,10 @@ impl DesktopShell {
         desktop.mark_artwork(&layout, compositor.scale(), theme, landed, damage);
     }
 
-    /// Install the screen-sized, already-fitted `wallpaper` the desktop layer
-    /// is painted over, or `None` to leave the backdrop colour as the whole
-    /// base. The next [`present_desktop`](Self::present_desktop) shows it.
+    /// Install the already-fitted `wallpaper` the desktop layer is painted over,
+    /// or `None` to leave the backdrop colour as the whole base. The next
+    /// [`present_desktop`](Self::present_desktop) shows it, on the layer it brings
+    /// where it brings one.
     ///
     /// The embedder prepares the pixels: it holds the capability to read the
     /// user's chosen image and the sandbox that decodes it, and it fits them
@@ -1740,11 +1746,13 @@ impl DesktopShell {
     /// picture's margins and the whole ground when there is no picture.
     /// [`advance_backdrop`](Self::advance_backdrop) then steps it until
     /// [`backdrop_settled`](Self::backdrop_settled).
-    pub fn set_wallpaper(&mut self, wallpaper: Option<Surface>, backdrop: Backdrop, now_ns: u64) {
+    pub fn set_wallpaper(&mut self, wallpaper: Option<Paper>, backdrop: Backdrop, now_ns: u64) {
+        let (picture, layer) = wallpaper.map(Paper::into_parts).unzip();
         let left = Ground {
             colour: self.backdrop_colour(backdrop),
-            picture: core::mem::replace(&mut self.wallpaper, wallpaper),
+            picture: core::mem::replace(&mut self.wallpaper, picture),
         };
+        self.laid_layer = layer.flatten();
         // Neither ground has a picture in it, so there is nothing to dissolve
         // between: a desktop with no wallpaper, told again that it has none,
         // arms no timer.
@@ -1857,11 +1865,12 @@ impl DesktopShell {
     /// backdrop in the margins it does not cover, rather than whatever the
     /// previous frame happened to leave there.
     ///
-    /// The first repaint after the ground changed paints the layer whole over the new
-    /// one and [dissolves](Compositor::dissolve_desktop) into it. While that runs a
-    /// rectangle is repainted on both layers, each over its own ground, so it goes on
-    /// dissolving with its neighbours. Where the machine has no memory for a second
-    /// layer the new ground replaces the old at once.
+    /// The first repaint after the ground changed draws a second layer over the new one
+    /// and [dissolves](Compositor::dissolve_desktop) into it: the icons alone, where the
+    /// wallpaper brought the rest of it. While that runs a rectangle is repainted on both
+    /// layers, each over its own ground, so it goes on dissolving with its neighbours.
+    /// Where the machine has no memory for a second layer the new ground replaces the old
+    /// at once.
     pub fn present_desktop_area<S: DirectorySource>(
         &mut self,
         compositor: &mut Compositor,
@@ -1898,11 +1907,36 @@ impl DesktopShell {
                 });
             }
         };
-        if self.backdrop_fade.take_unpainted() {
-            if compositor.dissolve_desktop(|surface, rects| lay(surface, rects, arriving)) {
+        let dissolves = self.backdrop_fade.take_unpainted();
+        let laid = if dissolves || area.rects() == [screen] {
+            self.laid_layer.take()
+        } else {
+            None
+        };
+        let over_screen =
+            |layer: &Surface| (layer.width(), layer.height()) == (screen.width, screen.height);
+        let layer = if let Some(mut layer) = laid.filter(over_screen) {
+            let mut drawn = damage::sink();
+            desktop.mark_drawn(&layout, &mut drawn);
+            lay(&mut layer, drawn.rects(), arriving);
+            Some(layer)
+        } else if dissolves {
+            Surface::new(screen.width, screen.height).map(|mut layer| {
+                lay(&mut layer, &[screen], arriving);
+                layer
+            })
+        } else {
+            None
+        };
+        if let Some(layer) = layer {
+            if compositor.dissolve_desktop(layer) {
                 compositor.arrive_desktop(self.backdrop_fade.strength());
-                return;
+            } else {
+                self.backdrop_fade.arrive();
             }
+            return;
+        }
+        if dissolves {
             self.backdrop_fade.arrive();
             let whole = Region::from(screen);
             compositor.repaint_desktop(&whole, |surface, rects| lay(surface, rects, arriving));
@@ -2411,23 +2445,6 @@ impl DesktopShell {
             compositor.scale(),
             self.session.active_theme(),
         )
-    }
-
-    /// Hand the taskbar's program-library popup the resolved `catalog` (the
-    /// machine store merged with the user's overlay) and re-present, so an
-    /// open popup refreshes in the same frame it is re-catalogued.
-    pub fn set_library(&mut self, compositor: &mut Compositor, catalog: Catalog) {
-        self.session.taskbar_mut().set_library_catalog(catalog);
-        self.present(compositor);
-    }
-
-    /// Hand the launcher each entry's manifest facts, read in the same scan
-    /// as the catalog.
-    pub fn set_library_facts(
-        &mut self,
-        facts: alloc::collections::BTreeMap<tairix_proglib::EntryId, tairix_taskbar::AppIdentity>,
-    ) {
-        self.session.taskbar_mut().set_library_facts(facts);
     }
 
     /// Hand the launcher the account's shelf and re-present, so a favourite

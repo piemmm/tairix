@@ -112,10 +112,10 @@ mod program {
     use tairix_abi::{DESKTOP_RUN_PATH, GRAPHICAL_LOGIN_PROGRAMS, GREETER_RUN_PATH};
     use tairix_log::{log, Event, EventId, Field, FieldValue, Level};
     use tairix_login::{
-        audit_launch_ended_abnormally, audit_wired_ended, configured_session_kind, drain_bounded,
-        effective_session_kind, elevated_attach, end_live_sessions, end_session, events,
-        forget_ended_sessions, handle_elevate_request, handle_session_request, home_refusal,
-        presenter_attach, seat, session_environment, session_program, supervise,
+        audit_launch_ended_abnormally, audit_wired_ended, await_display, configured_session_kind,
+        drain_bounded, effective_session_kind, elevated_attach, end_live_sessions, end_session,
+        events, forget_ended_sessions, handle_elevate_request, handle_session_request,
+        home_refusal, presenter_attach, seat, session_environment, session_program, supervise,
         text_session_attach, Ahead, AttemptBudget, AuthenticatedUser, Authenticator, Authority,
         Call, Caller, Captured, ConfigStore, ConsoleMode, Credentials, CursesView, DbAccounts,
         DbLoad, ElevateDirectory, GuessMeter, HashOffer, InputWait, InputWake, LiveSessions, Login,
@@ -281,6 +281,12 @@ mod program {
                 }
             }
         }
+    }
+
+    /// Whether a display service is all a graphical login is short of.
+    fn display_awaited() -> bool {
+        matches!(graphical_availability(), Graphical::NoDisplay(_))
+            && session_default() == SessionKind::Graphical
     }
 
     /// Whether a round starting now would run the graphical login.
@@ -2176,9 +2182,9 @@ mod program {
     /// service the login screen waits for before it can show a word up, while the
     /// machine waits: first for its root, then for somebody to log in.
     ///
-    /// The programs are read only while nothing else wants the disk, so nothing
-    /// starting meanwhile is slowed, and one that is not installed, or that the
-    /// machine has no memory to keep, is loaded as it is started.
+    /// The programs are read once the machine has its keyboard, and only while nothing
+    /// else wants the disk, so nothing starting meanwhile is slowed. One that is not
+    /// installed, or that the machine has no memory to keep, is loaded as it is started.
     fn prepare_graphical_login() {
         for program in GRAPHICAL_LOGIN_PROGRAMS {
             let ready = tairix_rt::spawn_prepare(program.as_bytes()) == 0;
@@ -2258,6 +2264,7 @@ mod program {
             || {
                 let _ = tairix_rt::users_db_wait(DB_WAIT_TIMEOUT_NS);
             },
+            || await_display(display_awaited(), &input),
             |authenticator, db| {
                 let broker = Broker {
                     authenticator,

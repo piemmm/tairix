@@ -56,6 +56,7 @@ extern crate std;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::num::NonZeroUsize;
 
 use tairix_abi::driver::block::{Block, BlockClass, MAX_BLOCK_LEN};
@@ -78,6 +79,7 @@ use zeroize::Zeroize;
 
 mod allocator;
 mod allocmap;
+mod author;
 mod btree;
 mod check;
 mod cluster;
@@ -101,6 +103,7 @@ mod xform;
 #[cfg(test)]
 mod tests;
 
+pub use author::{plant_nested_file, plant_nested_folder};
 pub use check::{CheckReport, RescueReport, RescueSink, StructureVerdict};
 use crypto::{CryptoHeader, Established, MetaSeal, Protection, CRYPTO_HEADER_LEN, CRYPTO_TRAILER};
 pub use crypto::{EntropySource, Keying, VolumeKey, VolumeProtection, VOLUME_KEY_LEN};
@@ -153,59 +156,6 @@ pub fn register(host: &dyn DriverHost) -> Result<DriverHandle, DriverError> {
         return Err(DriverError::PermissionDenied);
     }
     DriverHandle::from_raw(REGISTER_HANDLE_MARKER)
-}
-
-/// Plant a regular file at `components` (a path of directory names ending in
-/// the file name) under `parent`, creating each intermediate directory that
-/// does not already exist.
-///
-/// The single definition of the store-planting helper:
-/// the image builder (`tools/mkimage`) lays the signed driver bundles into a
-/// `/System` volume's `Drivers/` store with it, and the image-fixture crates
-/// reuse the same routine so the test images and the real installation give
-/// the autoload scan an identical on-disk shape. `components`
-/// is the path *under `parent`* of the bundle's leaf file (for example,
-/// relative to the `/System` volume root,
-/// `&[b"Drivers", b"bus_mailbox", b"vcmailbox", b"Run"]`). The bytes are the
-/// signed `.rxe` bundle exactly as the store scanner reads it back. Every node
-/// it creates is born with the system user's creation default for its kind
-/// ([`Security::created`]).
-///
-/// # Errors
-///
-/// Propagates any [`DriverError`] from the underlying create/write, or
-/// [`DriverError::Unsupported`] for an empty `components` path. The bytes are
-/// stored whole across any short write the write-back bound imposes, so a
-/// truncated bundle is never planted.
-pub fn plant_nested_file<B>(
-    fs: &mut ARXFS<B>,
-    parent: NodeId,
-    components: &[&[u8]],
-    bytes: &[u8],
-) -> Result<(), DriverError>
-where
-    B: Block,
-{
-    let (file_name, dirs) = components.split_last().ok_or(DriverError::Unsupported)?;
-    let mut node = parent;
-    for dir in dirs {
-        node = match fs.lookup(node, dir) {
-            Ok(existing) => existing,
-            Err(_) => fs.create(
-                node,
-                dir,
-                NodeKind::Directory,
-                &Security::created(NodeKind::Directory, 0, 0),
-            )?,
-        };
-    }
-    let file = fs.create(
-        node,
-        file_name,
-        NodeKind::RegularFile,
-        &Security::created(NodeKind::RegularFile, 0, 0),
-    )?;
-    fs.write_all(file, 0, bytes)
 }
 
 /// Widest value any of the driver's B-trees stores beside a key.
@@ -1044,6 +994,10 @@ const EXTENT_VALUE_LEN: usize = 24;
 /// random access O(log n) regardless of file size.
 const COMPRESS_CLUSTER_BLOCKS: u64 = 16;
 
+/// The longest a file may be: what a signed 64-bit offset reaches. The volume
+/// bounds what a file stores, not its length, since its holes store nothing.
+const MAX_FILE_BYTES: u64 = i64::MAX.unsigned_abs();
+
 /// The inode tree's record shape: a 256-byte inode keyed by its number.
 fn inode_spec() -> btree::TreeSpec {
     btree::TreeSpec {
@@ -1310,11 +1264,16 @@ impl<B: Block> ARXFS<B> {
     /// stamps, transient scratch pages, committed-block mirror repair, and the
     /// publishing superblock slot. A read-only handle is refused here too.
     fn write_device(&mut self, phys: u64, buf: &[u8]) -> Result<(), DriverError> {
-        self.deny_if_read_only()?;
         let block = buf
             .get(..self.block_size)
             .ok_or(DriverError::BufferTooSmall)?;
-        write_run(&mut self.block, self.block_size, phys, block)
+        self.write_device_run(phys, block)
+    }
+
+    /// [`Self::write_device`] for the whole of `run`, consecutive blocks from `phys`.
+    fn write_device_run(&mut self, phys: u64, run: &[u8]) -> Result<(), DriverError> {
+        self.deny_if_read_only()?;
+        write_run(&mut self.block, self.block_size, phys, run)
     }
 
     /// Drain one ordering phase as bounded physical runs.
@@ -2843,43 +2802,11 @@ impl<B: Block> ARXFS<B> {
         fs.read_only = read_only;
         let mut buf = [0u8; MAX_BLOCK_LEN];
 
-        let mut best: Option<(Superblock, u64, ServedBy)> = None;
-        let uuid_pin: Option<u128> = Some(fs.fs_uuid);
-        for slot in 0..RING_SLOTS {
-            let primary = slot_block(slot);
-            let Some((sb, uuid, copy)) = fs.read_sb_slot(primary, uuid_pin, &mut buf)? else {
-                continue;
-            };
-            // The superblock pins the *filesystem's* committed block count,
-            // which may be smaller than the backing device when the device
-            // was enlarged but the volume not yet grown ([`Self::grow`]).
-            // Accept any committed size that fits within the device; reject
-            // one that claims more blocks than the device has (a truncated or
-            // corrupt device) or one too small to hold the reserved region.
-            if sb.block_size as usize != fs.block_size
-                || sb.total_blocks > fs.total_blocks
-                || sb.total_blocks <= RING_BLOCKS + 8
-            {
-                continue;
-            }
-            if sb.root_phys < RING_BLOCKS || sb.root_phys >= sb.total_blocks {
-                continue;
-            }
-            if fs
-                .read_txn_root(uuid, sb.root_phys, sb.generation, &mut buf)
-                .is_err()
-            {
-                continue;
-            }
-            if best.is_none_or(|(b, _, _)| sb.generation > b.generation) {
-                best = Some((sb, slot, copy));
-            }
-        }
-        let (sb, best_slot, slot_copy) = best.ok_or(DriverError::BadMagic)?;
+        let (sb, best_slot, slot_copy) = fs.newest_committed(&mut buf)?;
         if slot_copy == ServedBy::Companion {
             let primary = slot_block(best_slot);
             if let Some((_, _, ServedBy::Companion)) =
-                fs.read_sb_slot(primary, uuid_pin, &mut buf)?
+                fs.read_sb_slot(primary, Some(fs.fs_uuid), &mut buf)?
             {
                 fs.repair_chosen(primary, &buf);
             }
@@ -3202,6 +3129,61 @@ impl<B: Block> ARXFS<B> {
         verified.or(claimed).ok_or_else(|| walk.missed(refused))
     }
 
+    /// The ring's newest slot whose root committed, and the copy that served it.
+    ///
+    /// Every slot is read, and then roots from the newest slot down, so an older root
+    /// is read only where no newer slot names one that committed.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::BadMagic`] where no slot names a committed root, and what
+    /// [`Self::read_sb_slot`] refuses a volume with.
+    fn newest_committed(
+        &mut self,
+        buf: &mut [u8],
+    ) -> Result<(Superblock, u64, ServedBy), DriverError> {
+        let mut tried = None;
+        loop {
+            let mut newest = None;
+            for slot in 0..RING_SLOTS {
+                let Some((sb, copy)) = self.usable_slot(slot, buf)? else {
+                    continue;
+                };
+                let age = (Reverse(sb.generation), slot);
+                let older = tried.is_none_or(|tried| age > tried);
+                if older && newest.is_none_or(|(_, _, least)| age < least) {
+                    newest = Some((sb, copy, age));
+                }
+            }
+            let (sb, copy, age) = newest.ok_or(DriverError::BadMagic)?;
+            let root = self.read_txn_root(self.fs_uuid, sb.root_phys, sb.generation, buf);
+            if root.is_ok() {
+                return Ok((sb, age.1, copy));
+            }
+            tried = Some(age);
+        }
+    }
+
+    /// The superblock in ring slot `slot` with the copy that served it, where it
+    /// describes this volume on this device.
+    fn usable_slot(
+        &mut self,
+        slot: u64,
+        buf: &mut [u8],
+    ) -> Result<Option<(Superblock, ServedBy)>, DriverError> {
+        let found = self.read_sb_slot(slot_block(slot), Some(self.fs_uuid), buf)?;
+        // A committed size below the device's is a volume its device has outgrown and
+        // [`Self::grow`] has not met yet; one above it, or too small for the reserved
+        // region, is a truncated or corrupt volume.
+        Ok(found
+            .filter(|(sb, _, _)| {
+                sb.block_size as usize == self.block_size
+                    && (RING_BLOCKS + 9..=self.total_blocks).contains(&sb.total_blocks)
+                    && (RING_BLOCKS..sb.total_blocks).contains(&sb.root_phys)
+            })
+            .map(|(sb, _, copy)| (sb, copy)))
+    }
+
     /// Read a superblock-ring slot at primary block `primary`, falling back to
     /// its companion mirror (`docs/src/filesystem/arxfs-spec.md` §8). Returns
     /// the decoded slot, its UUID and the copy that served it, or `Ok(None)`
@@ -3375,13 +3357,6 @@ impl<B: Block> ARXFS<B> {
             self.mark_meta_used_checked(inode.attr_root)?;
         }
         Ok(())
-    }
-
-    /// Upper bound on a file's block count: the whole device. The extent tree
-    /// removes the Stage-1 direct/indirect addressing cap, so a file may span
-    /// the volume (`docs/src/filesystem/arxfs-spec.md` §6).
-    fn max_file_blocks(&self) -> u64 {
-        self.total_blocks
     }
 
     /// The extent covering logical block `bi` of `inode`, with its starting
@@ -4026,11 +4001,11 @@ impl<B: Block> ARXFS<B> {
         let spec = extent_spec(ino);
         let mirrored = inode.kind.content_is_metadata();
         let stride = self.content_block_bytes(inode.kind);
-        // No extent can map at or above the volume's block count, so the first
-        // floor query finds the genuinely highest mapping whatever the inode's
-        // recorded size claims. The bound then only ever descends, which is
-        // what stops a corrupt overlapping pair being freed twice.
-        let mut top = self.max_file_blocks();
+        // No extent maps past the longest file, so the first floor query finds
+        // the genuinely highest mapping whatever the inode's recorded size
+        // claims. The bound then only ever descends, which is what stops a
+        // corrupt overlapping pair being freed twice.
+        let mut top = MAX_FILE_BYTES.div_ceil(stride);
         let mut freed = false;
         loop {
             if top <= keep {
@@ -4231,7 +4206,8 @@ impl<B: Block> ARXFS<B> {
             }
         }
         let blk_index = self.dir_block_count(dir);
-        if blk_index >= self.max_file_blocks() {
+        // A directory has no holes.
+        if blk_index >= self.total_blocks {
             return Err(DriverError::NoSpace);
         }
         for byte in &mut buf[HEADER_LEN..bs] {
@@ -4450,7 +4426,7 @@ impl<B: Block> ARXFS<B> {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(DriverError::LengthOutOfRange)?;
-        if end.div_ceil(cap) > self.max_file_blocks() {
+        if end > MAX_FILE_BYTES {
             return Err(DriverError::LengthOutOfRange);
         }
         let cluster_bytes = capu * as_usize(COMPRESS_CLUSTER_BLOCKS);
@@ -4515,7 +4491,7 @@ impl<B: Block> ARXFS<B> {
         size: u64,
     ) -> Result<bool, DriverError> {
         let cap = self.data_capacity();
-        if size.div_ceil(cap) > self.max_file_blocks() {
+        if size > MAX_FILE_BYTES {
             return Err(DriverError::LengthOutOfRange);
         }
         if size >= inode.size {

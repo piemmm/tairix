@@ -18,9 +18,9 @@ use tairix_theme::motion::{seconds, SceneClock};
 use tairix_util::mathf::single;
 
 use super::{
-    along, bernstein, curtain, falloff_reach, gang_of, gather, index_of, monotone, needed_pushes,
-    sample_across, tone_entry, tone_index, Fall, Lanes, Light, Rows, Scratch, Tally, CHUNK,
-    CHUNK_LANES, CONTROLS, DITHER_LANES, EDGE_MARGIN, EMBER, EMBER_TOP, GANG, LANE_ONES,
+    along, along_curve, bernstein, curtain, curve, falloff_reach, gang_of, gather, index_of,
+    needed_pushes, sample_across, tone_entry, tone_index, Fall, Lanes, Light, Rows, Scratch, Tally,
+    CHUNK, CHUNK_LANES, CONTROLS, DITHER_LANES, EDGE_MARGIN, EMBER, EMBER_TOP, GANG, LANE_ONES,
     LEAST_GIVE, LEAST_LIGHT, LEAST_SEEN, PIXELS_PER_SAMPLE, QUIET_LIGHT, STRANDS, STRAND_COUNT,
     TERM_CUT, TONE_LEN,
 };
@@ -123,9 +123,6 @@ fn the_ember_matches_the_storyboard_where_it_was_measured() {
     }
 }
 
-/// Every strand is lit from the left edge to the right, and wherever the
-/// ribbon roams each path meets both edges on the screen: inside its margins
-/// with no clock to pass, and on the screen however one bends it.
 /// Light that shows is the first toning step that lifts every pixel a whole
 /// level, whatever the dither; the step below it lifts none.
 #[test]
@@ -146,6 +143,9 @@ fn the_light_that_shows_lifts_every_pixel_a_whole_level() {
     assert_eq!(tone_index(single(LEAST_LIGHT)), seen - 1);
 }
 
+/// Every strand is lit from the left edge to the right, and wherever the
+/// ribbon roams each path meets both edges on the screen: inside its margins
+/// with no clock to pass, and on the screen however one bends it.
 #[test]
 fn every_strand_runs_from_the_left_edge_to_the_right() {
     for (size, clock) in LAYOUTS {
@@ -969,16 +969,16 @@ fn an_empty_screen_has_no_ribbon_and_a_tiny_one_does() {
     let _ = painted(&mut odd);
 }
 
-/// A falloff drawn to its reach has fallen below the cut it was drawn for.
+/// A falloff drawn to its reach has only just fallen below the cut it was
+/// drawn for: a hundredth of a length sooner it had not.
 #[test]
-fn a_falloff_ends_below_its_cut() {
+fn a_falloff_ends_just_below_its_cut() {
     for light in [0.001, 0.05, 0.3, 1.35, 4.0] {
         let x = falloff_reach(light, TERM_CUT);
-        let left = light * (1.0 + x) * tairix_util::mathf::exp(-x);
-        assert!(left <= TERM_CUT, "{light}: {left} left at {x}");
-        let before = light * x * tairix_util::mathf::exp(1.0 - x);
+        let left = |x: f64| light * (1.0 + x) * tairix_util::mathf::exp(-x);
+        assert!(left(x) <= TERM_CUT, "{light}: {} left at {x}", left(x));
         assert!(
-            before > TERM_CUT * 0.5,
+            left(x - 0.01) > TERM_CUT,
             "{light}: reach {x} is longer than it needs"
         );
     }
@@ -1061,23 +1061,32 @@ fn every_strands_curtain_fades_and_overlaps_additively() {
 /// stations either side, so light never goes below nothing.
 #[test]
 fn a_station_curve_meets_its_stations_and_never_overshoots() {
-    let stations = [(0.0, 0.0), (0.2, 0.5), (0.3, 0.1), (0.6, 0.1), (1.0, 2.0)];
-    for (at, value) in stations {
-        assert!((monotone(&stations, at) - value).abs() < 1e-12, "{at}");
+    let stations = curve([(0.0, 0.0), (0.2, 0.5), (0.3, 0.1), (0.6, 0.1), (1.0, 2.0)]);
+    for station in stations {
+        let (at, value) = (station.at, station.value);
+        assert!((along_curve(&stations, at) - value).abs() < 1e-12, "{at}");
     }
-    for pair in stations.windows(2) {
-        let (low, high) = (pair[0].1.min(pair[1].1), pair[0].1.max(pair[1].1));
+    for [from, to] in stations.array_windows::<2>() {
+        let (low, high) = (from.value.min(to.value), from.value.max(to.value));
         for step in 0..=50 {
-            let at = pair[0].0 + (pair[1].0 - pair[0].0) * f64::from(step) / 50.0;
-            let value = monotone(&stations, at);
+            let at = from.at + (to.at - from.at) * f64::from(step) / 50.0;
+            let value = along_curve(&stations, at);
             assert!(
                 value >= low - 1e-12 && value <= high + 1e-12,
                 "{at}: {value}"
             );
         }
     }
-    assert!((monotone(&stations, -1.0)).abs() < 1e-12);
-    assert!((monotone(&stations, 2.0) - 2.0).abs() < 1e-12);
+    assert!((along_curve(&stations, -1.0)).abs() < 1e-12);
+    assert!((along_curve(&stations, 2.0) - 2.0).abs() < 1e-12);
+    // Level wherever it turns or runs flat, which is what keeps it from
+    // overshooting there.
+    let slopes = stations.map(|station| station.slope);
+    assert!(slopes[0] > 0.0 && slopes[4] > 0.0, "{slopes:?}");
+    assert!(
+        slopes[1..4].iter().all(|slope| slope.abs() < f64::EPSILON),
+        "{slopes:?}"
+    );
 }
 
 /// De Casteljau's construction of the Bézier curve on `points` at `u`: the

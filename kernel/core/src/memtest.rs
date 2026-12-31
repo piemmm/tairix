@@ -1,45 +1,38 @@
-//! Early-boot RAM self-test display and halt-on-fault wiring.
+//! The kernel's half of the RAM self-test: what it shows, records and stops for.
 //!
-//! The memory-test *engine* is architecture-neutral and lives in
-//! `tairix_kernel_mem::ramtest`; this module is the kernel-core half that
-//! drives it during the [`Phase::Mem`](crate::init) boot phase and shows the
-//! result on the boot console. It is the one place the `TAIRiX <version>
-//! <RAM>MiB` identity line is drawn: the figure starts at zero and climbs to
-//! the installed total as each region of RAM is proven, so the operator
-//! watches the machine verify its own memory before a single frame is handed
-//! out.
+//! The *engine* is architecture-neutral and lives in `tairix_kernel_mem`. The
+//! [`Phase::Mem`](crate::init) boot phase has it tell all of RAM apart, before a
+//! frame is handed out, and draws the one `TAIRiX <version> <RAM>MiB` identity
+//! line: the machine has been shown to have that much memory, each part its own.
+//! A word of every page is then proven to hold what it is given before anything of
+//! the 2 MiB it lies in is used, by whoever draws from them first or, for the rest,
+//! by CPUs with nothing to run (`Rest::prove_more`), so no boot waits for it.
 //!
-//! * While the test runs, the byte count of *verified* RAM is redrawn in
-//!   place (a leading carriage return) with the number in **yellow** — RAM
-//!   being verified, but not yet fully proven.
-//! * When it completes, the line settles on the installed total, redrawn in
-//!   **light green** — the RAM has passed.
-//! * If a fault is found, the number is redrawn in **red** as the MiB offset
-//!   of the failing location, a diagnostic line states the physical address
-//!   and the mismatch, and the boot is **halted** — TAIRiX never runs on RAM
-//!   it could not trust (fail closed, fail loud).
+//! Where a fault is found, however late, the number is redrawn in **red** as the MiB
+//! offset of the failing location, a diagnostic line states the physical address and
+//! the mismatch, and every CPU is stopped — TAIRiX never runs on RAM it could not
+//! trust (fail closed, fail loud).
 //!
 //! The colour is applied to the *number only*, never the `MiB` unit, so the
 //! unit stays legible on a monochrome serial line while the figure carries
 //! the pass/fail signal on a colour console.
 
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::fmt::Write as _;
 
+use tairix_kernel_mem::{
+    ram_prove_apart, BootMemoryMap, FaultyRam, FrameAllocator, Proving, RamFault, RamProof,
+    RegionKind,
+};
+use tairix_log::Sink;
 use tairix_util::fmt::format_hex_u64;
 
 use crate::bootinfo::KernelArch;
 use crate::console::ConsoleDevice;
 
-/// One binary mebibyte — the unit the counter is shown in.
+/// One binary mebibyte — the unit the figure is shown in.
 const MIB: u64 = 1024 * 1024;
-
-/// Upper bound on in-place counter redraws over the whole test.
-///
-/// The engine reports progress far more often than this (every couple of
-/// MiB); the driver coalesces those into at most this many on-screen updates,
-/// spread evenly across installed RAM, so the animation is smooth on a small
-/// machine yet never pays thousands of framebuffer blits on a large one.
-const PROGRESS_REDRAWS: u64 = 256;
 
 /// The identity prefix, `TAIRiX <version>`, drawn ahead of the RAM figure.
 ///
@@ -49,10 +42,6 @@ const PROGRESS_REDRAWS: u64 = 256;
 /// prints only the machine-summary line beneath it, never a second copy.
 const BANNER_PREFIX: &str = concat!("TAIRiX ", env!("CARGO_PKG_VERSION"));
 
-/// Select-graphic-rendition escape for the in-progress figure while the
-/// test is still running (bright yellow): the RAM is being verified but not
-/// yet proven, so it is neither the pass green nor the fault red.
-const SGR_PROGRESS: &str = "\x1b[93m";
 /// Select-graphic-rendition escape for the passed/verified figure
 /// (bright — "light" — green).
 const SGR_PASS: &str = "\x1b[92m";
@@ -105,27 +94,16 @@ impl core::fmt::Write for Line {
     }
 }
 
-/// Render the in-progress / final counter line: `\rTAIRiX <v> <N>MiB`.
-///
-/// The figure is drawn in **yellow** while the test is still running (the RAM
-/// is being verified but not yet proven) and in **light green** once every
-/// region has passed. `newline` appends a line feed only on that final,
-/// completed line so the next console output (userland `init`'s machine
-/// summary) starts on its own line; while the test runs the line is left open
-/// for the next in-place redraw.
-fn counter_line(mib: u64, complete: bool) -> Line {
-    let colour = if complete { SGR_PASS } else { SGR_PROGRESS };
+/// Render the identity line, `\rTAIRiX <v> <N>MiB`, its figure in light green.
+fn identity_line(mib: u64) -> Line {
     let mut line = Line::new();
-    let _ = write!(line, "\r{BANNER_PREFIX} {colour}{mib}{SGR_RESET}MiB");
-    if complete {
-        let _ = line.write_str("\n");
-    }
+    let _ = writeln!(line, "\r{BANNER_PREFIX} {SGR_PASS}{mib}{SGR_RESET}MiB");
     line
 }
 
 /// Render the fault line: the failing MiB offset in red, then a diagnostic
 /// line naming the physical address and the mismatch. Fail loud.
-fn fault_lines(fault: tairix_kernel_mem::RamFault) -> Line {
+fn fault_lines(fault: RamFault) -> Line {
     let mib = fault.phys.as_u64() / MIB;
     let mut line = Line::new();
     let _ = write!(line, "\r{BANNER_PREFIX} {SGR_FAIL}{mib}{SGR_RESET}MiB");
@@ -160,18 +138,18 @@ fn emit(consoles: &[ConsoleDevice], bytes: &[u8]) {
     }
 }
 
-/// Record what the self-test actually proved.
+/// Record what the self-test proved in the end, read from the memory or only from the
+/// caches over it.
 ///
-/// The engine leaves a span the direct map does not cover untested rather
-/// than trusting it, which the on-screen counter cannot show: it settles on
-/// the machine's advertised size either way. Unreachable RAM means the
-/// kernel cannot address some of its own memory by pointer — every consumer
-/// that draws such a frame will fail closed — so it is recorded at `Warn`
-/// with both totals rather than passing silently.
-fn log_selftest(sink: &(dyn tairix_log::Sink + Sync), totals: tairix_kernel_mem::RamTestTotals) {
+/// RAM the direct map does not cover is left untested rather than trusted, which the
+/// identity line cannot show: it gives the machine's advertised size either way. It
+/// means the kernel cannot address some of its own memory by pointer — every consumer
+/// that draws such a frame will fail closed — so it is recorded at `Warn` with both
+/// totals rather than passing silently.
+fn log_selftest(sink: &(dyn Sink + Sync), proof: RamProof, from_memory: bool) {
     use tairix_log::{Event, Field, FieldValue, Level};
 
-    let (level, message) = if totals.unreachable == 0 {
+    let (level, message) = if proof.unreachable == 0 {
         (Level::Info, "ram self-test covered every usable page")
     } else {
         (
@@ -188,81 +166,117 @@ fn log_selftest(sink: &(dyn tairix_log::Sink + Sync), totals: tairix_kernel_mem:
             fields: &[
                 Field {
                     key: "verified_bytes",
-                    value: FieldValue::UnsignedInt(totals.verified),
+                    value: FieldValue::UnsignedInt(proof.proven),
                 },
                 Field {
                     key: "unreachable_bytes",
-                    value: FieldValue::UnsignedInt(totals.unreachable),
+                    value: FieldValue::UnsignedInt(proof.unreachable),
+                },
+                Field {
+                    key: "read_from",
+                    value: FieldValue::Str(if from_memory { "memory" } else { "cache" }),
                 },
             ],
         },
     );
 }
 
-/// Run the early-boot RAM self-test and display its progress on every boot
-/// console in `consoles`.
+/// Ends the machine over RAM that does not hold what it is given.
+struct Halting<A: 'static> {
+    arch: Arc<A>,
+    consoles: &'static [ConsoleDevice],
+}
+
+impl<A: KernelArch + 'static> FaultyRam for Halting<A> {
+    fn found(&self, fault: RamFault) -> ! {
+        crate::panic::halt_showing(self.arch.as_ref(), self.consoles, || {
+            emit(self.consoles, fault_lines(fault).as_bytes());
+        })
+    }
+}
+
+/// How the RAM of a machine that passed [`begin`] is proven from then on.
+pub(crate) struct Begun {
+    /// What ends the machine over a fault.
+    pub(crate) faulty: &'static dyn FaultyRam,
+    /// What is read back comes from the memory, not a cache over it.
+    pub(crate) from_memory: bool,
+}
+
+/// Tell every part of `map`'s usable RAM, none of it in use yet, apart through the
+/// port's direct physical map, and draw the machine's identity line on every one of
+/// `consoles` — the framebuffer screen and the serial line alike, so a headless boot
+/// shows what a graphical one does. A machine with less memory than it reports ends
+/// here.
 ///
-/// Tests every usable region of `map` through the port's direct physical map
-/// before the frame allocator hands out a frame, drawing the verified-MiB
-/// counter on each console as it goes — the framebuffer screen and the serial
-/// line alike, so a headless boot shows the same identity/RAM line a
-/// graphical one does. On success it returns and the boot continues, having
-/// set every cell it wrote back to zero. On a fault it draws the failing location
-/// in red and calls [`KernelArch::halt`], which never returns.
-///
-/// A port with no direct physical map (the host/`wasm32` environment) cannot
-/// reach physical RAM to test it; the self-test is skipped rather than faked,
-/// and the boot continues.
-pub fn run<A: KernelArch>(
-    arch: &A,
-    map: &tairix_kernel_mem::BootMemoryMap,
+/// A port with no direct physical map (the host/`wasm32` environment) cannot reach
+/// physical RAM to test it: nothing is drawn, rather than faked, and the boot goes on.
+pub(crate) fn begin<A: KernelArch + 'static>(
+    arch: &Arc<A>,
+    map: &BootMemoryMap,
     installed_bytes: u64,
-    consoles: &[ConsoleDevice],
-    log_sink: &(dyn tairix_log::Sink + Sync),
-) {
-    let Some(physmap) = arch.direct_phys_map() else {
-        return;
+    consoles: &'static [ConsoleDevice],
+) -> Option<Begun> {
+    let physmap = arch.direct_phys_map()?;
+    let faulty: &'static Halting<A> = crate::forever(Box::new(Halting {
+        arch: Arc::clone(arch),
+        consoles,
+    }));
+    let from_memory = match ram_prove_apart(map, physmap) {
+        Ok(from_memory) => from_memory,
+        Err(fault) => faulty.found(fault),
     };
+    // The installed total to the nearest MiB, as the machine is advertised; where the
+    // port reported none, what there is to use.
+    let bytes = if installed_bytes > 0 {
+        installed_bytes
+    } else {
+        let usable = map
+            .regions()
+            .iter()
+            .filter(|region| region.kind == RegionKind::Usable);
+        usable.map(|region| region.length).sum()
+    };
+    let mib = bytes.saturating_add(MIB / 2) / MIB;
+    emit(consoles, identity_line(mib).as_bytes());
+    Some(Begun {
+        faulty,
+        from_memory,
+    })
+}
 
-    // Open the line at zero: the machine starts unverified.
-    emit(consoles, counter_line(0, false).as_bytes());
+/// The RAM the boot does not wait for.
+pub(crate) struct Rest {
+    frames: &'static FrameAllocator,
+    from_memory: bool,
+    log_sink: &'static (dyn Sink + Sync),
+}
 
-    // The engine reports progress every couple of MiB, which on a
-    // many-gigabyte machine is thousands of steps — far more in-place
-    // redraws than an operator can see and, on a framebuffer console, a real
-    // per-step blit cost. Throttle to a bounded number of updates spread
-    // across the whole test (`PROGRESS_REDRAWS`), so the counter animates
-    // just as smoothly on 256 MiB as on 64 GiB without the redraw dominating
-    // the test's run time.
-    let redraw_bytes = (installed_bytes / PROGRESS_REDRAWS).max(MIB);
-    let mut next_redraw = 0u64;
-    let outcome = tairix_kernel_mem::ram_selftest(map, physmap, |verified_bytes| {
-        if verified_bytes >= next_redraw {
-            emit(
-                consoles,
-                counter_line(verified_bytes / MIB, false).as_bytes(),
-            );
-            next_redraw = verified_bytes.saturating_add(redraw_bytes);
+impl Rest {
+    /// What is left to prove of `frames`' RAM, and `log_sink` to record it in once it
+    /// all is.
+    pub(crate) const fn new(
+        frames: &'static FrameAllocator,
+        from_memory: bool,
+        log_sink: &'static (dyn Sink + Sync),
+    ) -> Self {
+        Self {
+            frames,
+            from_memory,
+            log_sink,
         }
-    });
+    }
 
-    match outcome {
-        Ok(totals) => {
-            log_selftest(log_sink, totals);
-            // Settle the line on the installed total (rounded to the nearest
-            // MiB, matching the machine's advertised size) and close it. When
-            // the port reported no installed figure, show the verified total
-            // rather than a bare zero — never a figure the test did not earn.
-            let mib = if installed_bytes > 0 {
-                installed_bytes.saturating_add(MIB / 2) / MIB
-            } else {
-                totals.verified / MIB
-            };
-            emit(consoles, counter_line(mib, true).as_bytes());
-        }
-        Err(fault) => {
-            emit(consoles, fault_lines(fault).as_bytes());
-            arch.halt();
+    /// Prove a little more, for a CPU with nothing to run, answering whether there was
+    /// any left to.
+    pub(crate) fn prove_more(&self) -> bool {
+        match self.frames.prove_next() {
+            Proving::Proved => true,
+            Proving::Done(proof) => {
+                log_selftest(self.log_sink, proof, self.from_memory);
+                false
+            }
+            Proving::Nothing => false,
         }
     }
 }
@@ -270,33 +284,20 @@ pub fn run<A: KernelArch>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tairix_kernel_mem::{PhysAddr, RamFault};
+    use crate::test_sink::TestSink;
+    use crate::AuditEvent;
+    use tairix_kernel_mem::{MemoryRegion, PhysAddr, SimPhysMap, PAGE_SIZE};
 
     fn text(line: &Line) -> &str {
         core::str::from_utf8(line.as_bytes()).expect("ascii banner")
     }
 
     #[test]
-    fn in_progress_counter_line_colours_only_the_number_yellow() {
-        let line = counter_line(4096, false);
+    fn the_identity_line_colours_the_number_alone_light_green_and_closes() {
+        let line = identity_line(256);
         let s = text(&line);
-        assert!(s.starts_with('\r'), "redraws in place");
-        assert!(s.contains(BANNER_PREFIX));
-        // While the test runs the number is wrapped in the yellow escape and
-        // reset, and the `MiB` unit sits *outside* the colouring.
-        assert!(s.contains(&std::format!("{SGR_PROGRESS}4096{SGR_RESET}MiB")));
-        assert!(!s.ends_with('\n'), "an in-progress line stays open");
-    }
-
-    #[test]
-    fn final_counter_line_colours_the_number_light_green_and_closes_it() {
-        let line = counter_line(256, true);
-        let s = text(&line);
-        // The completed figure is light green (proven RAM), never yellow, and
-        // the line is closed with a newline for the following summary.
-        assert!(s.contains(&std::format!("{SGR_PASS}256{SGR_RESET}MiB")));
-        assert!(!s.contains(SGR_PROGRESS), "the final line is not yellow");
-        assert!(s.ends_with("MiB\n"));
+        assert!(s.starts_with(&std::format!("\r{BANNER_PREFIX} ")));
+        assert!(s.ends_with(&std::format!("{SGR_PASS}256{SGR_RESET}MiB\n")));
     }
 
     #[test]
@@ -312,6 +313,51 @@ mod tests {
         assert!(s.contains(&std::format!("{SGR_FAIL}3{SGR_RESET}MiB")));
         assert!(s.contains("RAM self-test FAILED"));
         assert!(s.contains("halting"));
+    }
+
+    /// Nothing is recorded of RAM still being proven, and all of it once it has been,
+    /// with where what was read back came from; after that there is nothing to do.
+    #[test]
+    fn the_ram_is_recorded_once_all_of_it_is_proven() {
+        const FRAMES: usize = 1100;
+        let base = PhysAddr::new(2 * MIB);
+        let ram: &'static SimPhysMap =
+            crate::forever(Box::new(SimPhysMap::new(base, FRAMES * PAGE_SIZE)));
+        let mut map = BootMemoryMap::new();
+        map.push(MemoryRegion {
+            start: base,
+            length: (FRAMES * PAGE_SIZE) as u64,
+            kind: RegionKind::Usable,
+        });
+        let halting: &'static Halting<crate::test_arch::TestArch> =
+            crate::forever(Box::new(Halting {
+                arch: Arc::new(crate::test_arch::TestArch::with_cpus(1)),
+                consoles: &[],
+            }));
+        let frames =
+            FrameAllocator::with_dma_reaches_carved(&map, &[], ram, halting).expect("RAM enough");
+        let sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let rest = Rest::new(crate::forever(Box::new(frames)), true, sink);
+
+        for section in 0..3 {
+            assert!(rest.prove_more(), "section {section}");
+            assert!(sink.snapshot().is_empty());
+        }
+        assert!(!rest.prove_more());
+        assert!(!rest.prove_more());
+        let recorded = sink.snapshot();
+        let [record] = &recorded[..] else {
+            panic!("recorded {} times", recorded.len());
+        };
+        assert_eq!(record.id, AuditEvent::RamSelfTest.id());
+        let field = |key: &str| {
+            let found = record.fields.iter().find(|(name, _)| name == key);
+            found.map(|(_, value)| value.as_str())
+        };
+        let bytes = std::format!("{}", FRAMES * PAGE_SIZE);
+        assert_eq!(field("verified_bytes"), Some(bytes.as_str()));
+        assert_eq!(field("unreachable_bytes"), Some("0"));
+        assert_eq!(field("read_from"), Some("memory"));
     }
 
     #[test]

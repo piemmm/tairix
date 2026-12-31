@@ -107,6 +107,12 @@ broken login screen is not retried at every move of the display. A console
 the wait-set cannot watch is recorded once (`TEXT_ROUND_UNWATCHED`), and its
 prompt reads exactly as before.
 
+The first round of a boot whose default is the graphical login gives a display service
+that is not there yet half a second to come before it prompts, and prompts at once if
+somebody types. The boot lets go of the screen and of login in the same moment, and an
+engine that waited for the screen has it a few hundredths of a second later: the
+prompt would be on it for a blink.
+
 The bundle probes are a read-only `fs_open` of each `Run` path, closed
 again at once: the probe wants existence, not bytes, and keeps no
 descriptor. The display probe is one `Query` call — login holds no seat
@@ -175,11 +181,13 @@ What a graphical login starts — the login screen, the desktop, and the monitor
 file manager a desktop comes up with (`GRAPHICAL_LOGIN_PROGRAMS`) — is in memory by
 then. As `login` starts it asks for each in turn on a thread of its own
 (`tairix_rt::spawn_prepare`), and the kernel reads and verifies them while the machine
-waits for its root to be mounted, and then for somebody to log in, using the disk only
+waits for its root to be mounted, and then for somebody to log in: not before it has a
+keyboard, which the whole boot waits for, and using the disk only
 while nothing else does. One that is not installed, or that there is no room to keep,
 is read as it is started; one started before it is ready waits for what is already
 being read. With the login screen in memory it has the font service up as well
-(`tairix_rt::services`), which the login screen's first word waits for, and lets it go
+(`tairix_rt::services`), which draws the letters the login screen's first words are
+made of ([The store](fontd.md#the-store-discovered-not-hardcoded)), and lets it go
 at once: the service lingers long enough for the login screen to come, and ends on a
 machine that logs in as text.
 

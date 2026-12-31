@@ -912,8 +912,9 @@ source of truth for the on-disk format (`AGENTS.md` §2.2).
 `register` is the driver entry point. `ARXFS` itself is exported so the driver
 host can construct an instance (`ARXFS::format` / `ARXFS::open`) and reach into
 it through the filesystem traits and the `set_security` accessor, and
-`plant_nested_file` authors a file at a nested path for the image builders and
-store fixtures. The rest is the vocabulary those calls need: the report and
+an image author fills a new volume with `ARXFS::for_author`, which makes one
+transaction of what it plants before a flush, and `plant_nested_folder` and
+`plant_nested_file`. The rest is the vocabulary those calls need: the report and
 option types the capability-gated operations return or take, the volume-key and
 entropy seam, and the behavioural constants a caller or an acceptance test holds
 the driver to — `RUN_BYTES` (the device transfer window both I/O directions

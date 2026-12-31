@@ -32,6 +32,7 @@
 
 use crate::driver::net::{AttachedTo, MacAddress, MAC_ADDRESS_LEN};
 use crate::hwtree::NodeEndpointBlock;
+use crate::ipc::ProcessPorts;
 use crate::le::{decode_bool, Reader, Writer};
 use crate::reply::{decode_status_reply, encode_status_reply, STATUS_REPLY_LEN};
 use crate::wlan::{
@@ -56,34 +57,23 @@ pub const WLAN_CHANNEL_EVENT_MAGIC: u32 = u32::from_le_bytes(*b"WCEV");
 /// The `wlanchan-v1` protocol version.
 pub const WLAN_CHANNEL_VERSION_V1: u16 = 1;
 
-/// High tag of a wireless service's event-port id (see
-/// [`wlan_notify_endpoint_for`]).
-const WLAN_NOTIFY_ENDPOINT_TAG: u64 = 0x574E_0000_0000_0000;
-
 /// Event ports one wireless-service process can name: the slot is a byte.
-pub const WLAN_NOTIFY_SLOTS: u64 = crate::ipc::TAGGED_PORT_SLOTS;
+pub const WLAN_NOTIFY_SLOTS: u64 = ProcessPorts::SLOTS;
 
-/// The event-port id the wireless service binds for its `index`th radio: its
-/// task id and the slot under a fixed tag, so it is non-reserved, collision
-/// free, and bound without privilege; the service admits only the driver
-/// instance it attached. [`None`] for an `index` past [`WLAN_NOTIFY_SLOTS`].
+/// The event-port id the wireless service binds for its `index`th radio, named
+/// for its own process ([`ProcessPorts`]), so bound without privilege; the
+/// service admits only the driver instance it attached. [`None`] for an `index`
+/// past [`WLAN_NOTIFY_SLOTS`].
 #[must_use]
 pub const fn wlan_notify_endpoint_for(pid: u64, index: u64) -> Option<u64> {
-    if index >= WLAN_NOTIFY_SLOTS {
-        return None;
-    }
-    Some(crate::ipc::tagged_port(
-        WLAN_NOTIFY_ENDPOINT_TAG,
-        pid,
-        index,
-    ))
+    ProcessPorts::WlanChannel.checked_port(pid, index)
 }
 
 /// Whether `id` is one of the event ports [`wlan_notify_endpoint_for`]
 /// derives for `pid`: the only ports a radio's driver is told to send to.
 #[must_use]
 pub const fn is_wlan_notify_endpoint_of(pid: u64, id: u64) -> bool {
-    crate::ipc::is_tagged_port_of(WLAN_NOTIFY_ENDPOINT_TAG, pid, id)
+    ProcessPorts::WlanChannel.is_port_of(pid, id)
 }
 
 /// The Ethernet type of an EAPOL frame (IEEE 802.1X-2010 §11.1): the one data

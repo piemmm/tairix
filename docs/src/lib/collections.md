@@ -97,7 +97,8 @@ costs four nodes, and none costs more than eleven.
 * Each node keeps a bitmap of its occupied slots and, per tag, one of the
   slots whose subtree holds a tagged entry, so a successor or predecessor
   search, and a walk of only the tagged entries, skip empty and untagged
-  subtrees a word at a time.
+  subtrees a word at a time, and `count_below`, how many of the keys just
+  below one are held, counts a leaf's sixty-four at once.
 * A walk keeps the path to the entry it last found and resumes from the
   deepest node that entry and its successor share, so a whole walk reaches
   each node it passes a bounded number of times, never a descent per entry.
@@ -405,7 +406,7 @@ a timing measurement over exactly that.
 A target whose vector unit is off compiles no candidate at all and calls the
 baseline directly, paying neither the resolved-cell load nor an indirect call.
 That is riscv64 and wasm32, which have no candidate; `x86_64-tairix-none` and
-`aarch64-unknown-none` carry SSE2 and NEON in their own feature sets.
+`aarch64-tairix-none` carry SSE2 and NEON in their own feature sets.
 The build script makes that decision from the target's own feature set, so no
 target-conditional predicate appears in the crate source.
 

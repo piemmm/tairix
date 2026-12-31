@@ -1,21 +1,20 @@
-//! Early-boot physical-RAM self-test.
+//! Physical-RAM self-test.
 //!
-//! Run once, on the boot CPU, before the [`crate::FrameAllocator`] hands
-//! out a single frame: every byte of *usable* RAM in the boot memory map is
-//! written and read back through the kernel's direct physical map to prove
-//! it stores what was written. A machine that silently mis-reports its RAM,
-//! or whose DRAM has a stuck data bit or a broken address line, is caught
-//! here — before that memory is trusted to hold a page table, a
-//! capability token, or a user's data — and the boot is halted rather than
-//! run on faulty storage (fail closed).
+//! A word of every page of *usable* RAM in the boot memory map is written and
+//! read back through the kernel's direct physical map to prove it stores what was
+//! written, before the page is first handed out: the [`crate::FrameAllocator`]
+//! proves RAM as it comes to need it, and idle CPUs the rest. A machine that
+//! silently mis-reports its RAM, or whose DRAM has a stuck data bit or a broken
+//! address line, is caught here — before that memory is trusted to hold a page
+//! table, a capability token, or a user's data — and stopped rather than run on
+//! faulty storage (fail closed).
 //!
 //! # Why this is safe to run
 //!
 //! The test is destructive: it overwrites every word it touches. It is
-//! confined to [`RegionKind::Usable`] regions, which are by definition the
-//! RAM the allocator has not yet handed out and nothing is using — the
-//! kernel image, its stack, the boot page tables, the device tree and every
-//! other live datum sit in [`RegionKind::Reserved`] regions the boot map
+//! confined to frames of [`RegionKind::Usable`] regions nobody has been handed
+//! yet — the kernel image, its stack, the boot page tables, the device tree and
+//! every other live datum sit in [`RegionKind::Reserved`] regions the boot map
 //! already carves out, and are never touched. The sampled words the test
 //! writes are restored to zero, but the test does **not** scrub whole
 //! regions: the allocator knows nothing of what a frame holds until someone
@@ -25,50 +24,56 @@
 //!
 //! Reads and writes go through the *cacheable* direct map, so a naive
 //! write-then-read would be served from the CPU cache and never reach the
-//! DRAM cell under test. Before reading cells back the engine flushes just
-//! their cache lines ([`WordWindow::flush_words`], backed by
-//! [`PhysMap::clean_invalidate_each`]), which writes the dirty lines back to
-//! DRAM and drops the cached copies, so each read observes the value the DRAM
-//! actually holds. Cells are flushed a batch at a time under one barrier, so
-//! their DRAM round trips overlap instead of serialising one per page. On an I/O-coherent host or simulator the flush is a
-//! documented no-op and the model is identical.
+//! DRAM cell under test. Before reading cells back the engine has just
+//! their cache lines written back and dropped ([`PhysMap::evict_strided`]), so
+//! each read observes the value the DRAM actually holds. Cells are evicted a
+//! run at a time under one barrier, so their DRAM round trips overlap instead
+//! of serialising one per page. A port with no instruction for it tests no more
+//! than its caches, which [`prove_apart`] says.
 //!
 //! # The algorithm
 //!
-//! This is a *boot sanity check*, not an exhaustive march test: it must
-//! finish in a couple of seconds on many gigabytes, so it does not touch
-//! every byte. Two complementary passes are applied to each window (after
-//! Michael Barr, *"Software-Based Memory Testing"*, 2000):
+//! This is a *sanity check*, not an exhaustive march test: a draw waits for it,
+//! so it does not touch every byte. Three passes (the first two after Michael
+//! Barr, *"Software-Based Memory Testing"*, 2000):
 //!
-//! * a whole-window **address-line** test that walks power-of-two offsets to
-//!   catch an address bit that is stuck or shorted (writes that land in the
-//!   wrong cell) in `O(log² n)` accesses, covering the address decode across
-//!   the full span, and
+//! * an **address-line** test of each window's first page, which walks
+//!   power-of-two offsets to catch an address bit that is stuck or shorted (a
+//!   write that lands in the wrong cell),
 //! * a sampling **device** test that proves one word per 4 KiB holds both a
-//!   `1` and a `0` (writing an alternating pattern then its complement and
-//!   reading each back), catching a stuck data bit, row, column, or bank —
-//!   the faults that occur in practice, which span many contiguous cells.
+//!   `1` and a `0` (writing a pattern then its complement and reading each
+//!   back), catching a stuck data bit, row, column, or bank — the faults that
+//!   occur in practice, which span many contiguous cells. Each page's pattern
+//!   is its own and all of a window's are written before any is read, so two
+//!   pages of it that share a cell are caught too, and
+//! * before anything is kept in RAM, a stamp in the first word of every 2 MiB
+//!   of all of it, which catches memory that answers at two addresses: a machine
+//!   reporting more than it has, or an address line broken above those.
 //!
-//! Only the address pass's handful of offsets and the device pass's periodic
-//! sample are ever written, read, or flushed, so the whole test costs
+//! Only those cells are ever written, read, or evicted, so the whole test costs
 //! `O(usable_bytes / sample_interval)` cache-line accesses rather than
-//! `O(usable_bytes)` — the difference between seconds and minutes on a large
-//! machine. The words between samples are left untouched; a lone single-cell
-//! fault that falls between two samples is the coverage this check trades
-//! away for speed (that is `memtest86`'s job). Every cell either pass writes
-//! is restored to zero, so the test leaves no pattern behind.
+//! `O(usable_bytes)` — the difference between a fraction of a second and
+//! minutes on a large machine. The words between samples are left untouched; a
+//! lone single-cell fault that falls between two samples is the coverage this
+//! check trades away for speed (that is `memtest86`'s job). Every cell a pass
+//! writes is restored to zero, so the test leaves no pattern behind.
 //!
 //! The engine itself is architecture-neutral and host-testable: it operates
 //! over the [`WordWindow`] trait, which the production path backs with the
 //! arch direct map and the unit tests back with an ordinary host buffer
 //! (including deliberately faulty ones).
 
+use core::ops::Range;
 use core::ptr::NonNull;
 
 use crate::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
 use crate::frame::{FrameAllocator, PhysAddr, PAGE_SIZE};
 use crate::phys::PhysMap;
 use crate::ptr::offset_within;
+
+/// The shortest cache line of any part this kernel runs on, so that a stretch evicted at
+/// this stride leaves none of its lines behind.
+const LEAST_LINE_BYTES: usize = 32;
 
 /// The machine word the test reads and writes, one aligned unit at a time.
 ///
@@ -81,13 +86,8 @@ pub type Word = u64;
 /// Bytes in one [`Word`].
 const WORD_BYTES: usize = core::mem::size_of::<Word>();
 
-/// Bytes tested per progress step.
-///
-/// Each window is tested in full (address then device passes) before the
-/// next, and the caller is told the cumulative byte total after every one,
-/// so the on-screen counter advances smoothly rather than jumping a whole
-/// region at a time. 2 MiB is a fine granularity for the counter while still
-/// giving the address pass a wide span of power-of-two offsets to walk.
+/// Bytes a sweep covers between one report of its progress and the next, and the
+/// distance between the stamps that tell RAM apart.
 pub const PROGRESS_STEP_BYTES: usize = 2 * 1024 * 1024;
 
 /// The location and nature of the first detected RAM fault.
@@ -104,6 +104,25 @@ pub struct RamFault {
     pub observed: Word,
 }
 
+/// A run of words of a [`WordWindow`], a page apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cells {
+    first: usize,
+    count: usize,
+}
+
+impl Cells {
+    /// The index of the one `at` along the run.
+    const fn word(self, at: usize) -> usize {
+        self.first + at * DEVICE_SAMPLE_STRIDE_WORDS
+    }
+
+    /// The index of each.
+    fn words(self) -> impl Iterator<Item = usize> {
+        (0..self.count).map(move |at| self.word(at))
+    }
+}
+
 /// A contiguous run of testable RAM, accessed one aligned [`Word`] at a time.
 ///
 /// Reads and writes hit the underlying storage directly (a direct-mapped
@@ -112,6 +131,9 @@ pub struct RamFault {
 /// [`write`](WordWindow::write) out to — and drops any cached copy of — that
 /// storage so a following [`read`](WordWindow::read) observes what the
 /// storage actually holds.
+///
+/// The operations on [`Cells`] are those of a word on each of them, for a window
+/// to do in one: a boot waits for the sampling pass, which makes seven a page.
 pub trait WordWindow {
     /// Number of [`Word`]s in the window.
     fn words(&self) -> usize;
@@ -123,165 +145,144 @@ pub trait WordWindow {
     /// backing store and drop the cached copy, so the next
     /// [`read`](Self::read) of `i` observes the value the DRAM cell actually
     /// holds rather than a cached copy.
-    ///
-    /// The test only ever touches scattered individual words (the address
-    /// pass's power-of-two offsets, the device pass's strided sample), so a
-    /// per-word flush is exactly what is needed: a whole-window flush would
-    /// pay to write back and invalidate every cache line of RAM that is
-    /// never read, which is the `O(all bytes)` cost this sampling test
-    /// exists to avoid.
     fn flush_word(&self, i: usize);
 
-    /// [`flush_word`](Self::flush_word) each of `indices`, every flush
-    /// complete before this returns: a window whose flush ends in a barrier
-    /// pays one for the set, so the cells' DRAM round trips overlap.
-    fn flush_words(&self, indices: &[usize]) {
-        for &i in indices {
+    /// Write to each of `cells` its own marker, `turned` over.
+    fn stamp(&self, cells: Cells, turned: Word) {
+        for i in cells.words() {
+            self.write(i, marker(i) ^ turned);
+        }
+    }
+
+    /// [`flush_word`](Self::flush_word) each of `cells`, every flush complete
+    /// before this returns: a window whose flush ends in a barrier pays one
+    /// for the run, so the cells' DRAM round trips overlap.
+    fn flush(&self, cells: Cells) {
+        for i in cells.words() {
             self.flush_word(i);
+        }
+    }
+
+    /// [`flush_word`](Self::flush_word) each of the `words`, as
+    /// [`flush`](Self::flush) does a run of cells.
+    fn flush_stretch(&self, words: Range<usize>) {
+        for i in words {
+            self.flush_word(i);
+        }
+    }
+
+    /// The first of `cells` that does not read as [`stamp`](Self::stamp) left
+    /// it, and what it reads as.
+    fn first_unlike(&self, cells: Cells, turned: Word) -> Option<(usize, Word)> {
+        cells
+            .words()
+            .map(|i| (i, self.read(i)))
+            .find(|&(i, observed)| observed != marker(i) ^ turned)
+    }
+
+    /// Write zero to each of `cells`.
+    fn clear(&self, cells: Cells) {
+        for i in cells.words() {
+            self.write(i, 0);
         }
     }
 }
 
 /// Test pattern: alternating `1010…` bits.
 const PATTERN: Word = 0xAAAA_AAAA_AAAA_AAAA;
-/// The complement of [`PATTERN`]: alternating `0101…` bits.
-const ANTIPATTERN: Word = 0x5555_5555_5555_5555;
 
-/// A marker value unique to word offset `off`, for the address pass.
+/// A value unique to word offset `off`, for the address and sampling passes.
 ///
-/// Each power-of-two offset (and offset 0) is stamped with its own value so
-/// that an address line which makes two offsets alias shows up as a marker
-/// read back from the wrong place. Folding the offset into [`PATTERN`] with
-/// exclusive-or keeps every marker distinct *and* exercises a spread of
-/// set/clear data bits, so the markers do not read back correctly by accident
-/// on a stuck-bit cell.
-fn address_marker(off: usize) -> Word {
+/// Folding the offset into [`PATTERN`] with exclusive-or keeps every marker
+/// distinct, so one read back from the wrong place shows, *and* exercises a
+/// spread of set/clear data bits, so none reads back correctly by accident on a
+/// stuck-bit cell.
+fn marker(off: usize) -> Word {
     (off as Word) ^ PATTERN
 }
 
-/// Walk the address lines of `w`, catching a bit that is stuck or shorted.
+/// Walk the address lines below a page's of `w`, catching a bit that is stuck or
+/// shorted.
 ///
-/// Stamps offset 0 and every power-of-two word offset with its own
-/// [`address_marker`], flushing each to DRAM, then reads them all back: if a
+/// Stamps offset 0 and every power-of-two word offset of the first page with
+/// its own [`marker`], flushing each to DRAM, then reads them all back: if a
 /// stuck or shorted address line makes a write to one offset land on
 /// another, the aliased-over offset reads back the wrong marker and the pass
-/// fails closed at that offset. Exercising every power-of-two offset touches
-/// each address bit individually — the textbook quick address-line test — in
-/// `O(log n)` accesses. The window base is index 0, so its physical address
-/// is `base`.
+/// fails closed at that offset. The window base is index 0, so its physical
+/// address is `base`. The lines above a page's are [`device_pass`]'s to prove.
 fn address_pass<W: WordWindow>(w: &W, base: PhysAddr) -> Result<(), RamFault> {
-    let n = w.words();
-    if n < 2 {
-        // A single word has no address bit to walk; the device pass still
-        // proves that lone cell.
-        return Ok(());
+    let end = w.words().min(DEVICE_SAMPLE_STRIDE_WORDS);
+    let offsets = || {
+        let powers = (0..usize::BITS).map(|bit| 1 << bit);
+        core::iter::once(0).chain(powers.take_while(move |&off| off < end))
+    };
+    for off in offsets() {
+        w.write(off, marker(off));
+        w.flush_word(off);
     }
-    let mut offsets = [0; usize::BITS as usize + 1];
-    let mut count = 1;
-    let mut off = 1;
-    while off < n {
-        offsets[count] = off;
-        count += 1;
-        off <<= 1;
+    for off in offsets() {
+        check(w, base, off, marker(off))?;
     }
-    let offsets = &offsets[..count];
-    for &off in offsets {
-        w.write(off, address_marker(off));
-    }
-    // The flushes write the markers back in ascending order, as one flush per
-    // stamp did, so an aliasing line leaves the same marker in DRAM.
-    w.flush_words(offsets);
-    for &off in offsets {
-        check(w, base, off, address_marker(off))?;
-    }
-    // Restore the handful of cells this pass wrote back to zero (no flush
-    // needed: nothing reads them again before the allocator has the frames, and
-    // it takes RAM to hold anything until it is first cleared).
-    for &off in offsets {
+    // No flush: nothing reads them again before the allocator has the frames, and
+    // it takes RAM to hold anything until it is first cleared.
+    for off in offsets() {
         w.write(off, 0);
     }
     Ok(())
 }
 
-/// Bytes between the device pass's sampled words.
-///
-/// One aligned word is tested per this span. It is exactly the page size, so
-/// the sample lands one word in every page. Chosen so the whole test still
-/// finishes in a few seconds on many gigabytes (measured under QEMU/TCG,
-/// where a cache-line flush is far dearer than on real silicon) while
-/// hitting every stuck DRAM cell, row, column, or bank many times over —
-/// those faults span far more than this interval.
+/// Bytes between the device pass's sampled words: a page, so each has one. The
+/// faults that occur in practice, a stuck cell, row, column, or bank, span far
+/// more.
 const DEVICE_SAMPLE_INTERVAL_BYTES: usize = 4 * 1024;
 
 /// Word stride of the device pass's sample: one word tested per this many.
-///
-/// The device pass deliberately does **not** touch every cell — that is the
-/// `O(all bytes)` write-back-and-verify cost this boot-time test exists to
-/// avoid. Instead it samples one aligned word per
-/// [`DEVICE_SAMPLE_INTERVAL_BYTES`], while the whole-window [`address_pass`]
-/// proves the address decode across the full span. A stuck DRAM cell, row,
-/// column, or bank — the faults that actually occur — spans many contiguous
-/// cells and is caught by the sample; a lone single-cell fault that falls
-/// between two samples is the coverage a *boot sanity check* trades away to
-/// finish in a couple of seconds on many gigabytes. An exhaustive march test
-/// is `memtest86`'s job, not the boot path's.
 const DEVICE_SAMPLE_STRIDE_WORDS: usize = DEVICE_SAMPLE_INTERVAL_BYTES / WORD_BYTES;
 
-/// Sampled cells driven through each pattern under one flush. A flush ends in
-/// a barrier that waits out every write-back before it, so a cell per barrier
-/// serialises a DRAM round trip per page; a batch overlaps them.
-const SAMPLE_BATCH: usize = 64;
+/// Sampled cells evicted under one barrier, which waits out every write-back before
+/// it: a cell per barrier serialises a DRAM round trip per page, a run overlaps
+/// them.
+const SAMPLE_RUN: usize = 128;
 
-/// Prove a sampled word of every page holds both a `1` and a `0` — the fast,
-/// sampling device test.
+/// Prove a sampled word of every page of `w` holds both a `1` and a `0`, and is
+/// no other page's — the fast, sampling device test.
 ///
 /// For each sampled word (one per [`DEVICE_SAMPLE_STRIDE_WORDS`]) the pass
-/// drives the cell to [`PATTERN`] and reads it back, then to [`ANTIPATTERN`]
+/// drives the cell to its [`marker`] and reads it back, then to the complement
 /// and reads it back: between the two, every one of that word's 64 bits is
 /// proven to hold both a `1` and a `0`, so a bit stuck at either polarity
 /// mismatches on one of the two reads — full stuck-at coverage *of the
-/// sampled cell*. The cell is then set back to zero (a plain store, no
-/// flush: nothing reads it again here, and the allocator takes RAM to hold
-/// anything until it is first cleared).
+/// sampled cell*. No two cells' markers are alike, and each is written before
+/// any is read, so a cell that two pages share reads as the later one's.
 ///
 /// Only the sampled words are ever written, read, or flushed, so the pass
-/// costs `O(words / stride)` accesses rather than `O(words)` — the
-/// difference between a couple of seconds and many minutes on a large
-/// machine. The unsampled words are left untouched: a frame is cleared before
-/// a program is first shown it, so this pass owes them no whole-region scrub.
+/// costs `O(words / stride)` accesses rather than `O(words)`. The unsampled
+/// words are left untouched: a frame is cleared before a program is first shown
+/// it, so this pass owes them no whole-region scrub.
 fn device_pass<W: WordWindow>(w: &W, base: PhysAddr) -> Result<(), RamFault> {
-    let n = w.words();
-    let mut batch = [0; SAMPLE_BATCH];
-    let mut next = 0;
-    while next < n {
-        let mut len = 0;
-        while len < SAMPLE_BATCH && next < n {
-            batch[len] = next;
-            len += 1;
-            next += DEVICE_SAMPLE_STRIDE_WORDS;
+    let samples = w.words().div_ceil(DEVICE_SAMPLE_STRIDE_WORDS);
+    let runs = || {
+        (0..samples).step_by(SAMPLE_RUN).map(|at| Cells {
+            first: at * DEVICE_SAMPLE_STRIDE_WORDS,
+            count: SAMPLE_RUN.min(samples - at),
+        })
+    };
+    for turned in [0, !0] {
+        for cells in runs() {
+            w.stamp(cells, turned);
         }
-        prove_cells(w, base, &batch[..len])?;
-    }
-    Ok(())
-}
-
-/// Drive each of `cells` to each bit polarity in turn, reading them back
-/// through a flush so every read observes DRAM and not the cache, then set
-/// them back to zero. Fails closed naming the first cell that mismatches.
-fn prove_cells<W: WordWindow>(w: &W, base: PhysAddr, cells: &[usize]) -> Result<(), RamFault> {
-    for pattern in [PATTERN, ANTIPATTERN] {
-        for &i in cells {
-            w.write(i, pattern);
+        for cells in runs() {
+            w.flush(cells);
         }
-        w.flush_words(cells);
-        for &i in cells {
-            check(w, base, i, pattern)?;
+        for cells in runs() {
+            if let Some((i, observed)) = w.first_unlike(cells, turned) {
+                return Err(fault_at(base, i, marker(i) ^ turned, observed));
+            }
         }
     }
-    // Leave the sampled cells zeroed; no flush — nothing reads them again in
-    // this test, and a frame is cleared before a program is first shown it.
-    for &i in cells {
-        w.write(i, 0);
+    // No flush, as in the address pass.
+    for cells in runs() {
+        w.clear(cells);
     }
     Ok(())
 }
@@ -293,17 +294,20 @@ fn check<W: WordWindow>(w: &W, base: PhysAddr, i: usize, expected: Word) -> Resu
     if observed == expected {
         Ok(())
     } else {
-        let phys = PhysAddr::new(base.as_u64() + (i as u64) * WORD_BYTES as u64);
-        Err(RamFault {
-            phys,
-            expected,
-            observed,
-        })
+        Err(fault_at(base, i, expected, observed))
     }
 }
 
-/// Run every pass over one window: the whole-window address-line pass then
-/// the sampling device pass. Returns the first mismatch, or `Ok` if every
+/// The fault of word `i` of the window at `base`.
+fn fault_at(base: PhysAddr, i: usize, expected: Word, observed: Word) -> RamFault {
+    RamFault {
+        phys: PhysAddr::new(base.as_u64() + (i as u64) * WORD_BYTES as u64),
+        expected,
+        observed,
+    }
+}
+
+/// Run both passes over one window. Returns the first mismatch, or `Ok` if every
 /// tested cell read back correctly.
 fn test_window<W: WordWindow>(w: &W, base: PhysAddr) -> Result<(), RamFault> {
     address_pass(w, base)?;
@@ -320,7 +324,7 @@ struct PhysWindow<'a, M: PhysMap + ?Sized> {
     len: usize,
     /// Number of whole words in the window.
     words: usize,
-    /// Physical base address the window covers, for [`PhysMap::clean_invalidate`].
+    /// Physical base address the window covers, for [`PhysMap::evict_strided`].
     base: PhysAddr,
     /// The direct map, used only to flush the window.
     physmap: &'a M,
@@ -367,6 +371,13 @@ impl<'a, M: PhysMap + ?Sized> PhysWindow<'a, M> {
         let byte = offset_within(self.ptr.as_ptr(), self.len, offset)?;
         Some(byte.cast::<Word>())
     }
+
+    /// CPU pointer to the first of `cells`, or [`None`] unless every one of them lies
+    /// in the window.
+    fn cells_ptr(&self, cells: Cells) -> Option<*mut Word> {
+        let last = cells.word(cells.count.checked_sub(1)?);
+        self.word_ptr(last).and(self.word_ptr(cells.first))
+    }
 }
 
 impl<M: PhysMap + ?Sized> WordWindow for PhysWindow<'_, M> {
@@ -399,17 +410,69 @@ impl<M: PhysMap + ?Sized> WordWindow for PhysWindow<'_, M> {
     }
 
     fn flush_word(&self, i: usize) {
-        self.physmap.clean_invalidate(self.phys_of(i), WORD_BYTES);
+        self.physmap.evict_strided(self.phys_of(i), WORD_BYTES, 1);
     }
 
-    fn flush_words(&self, indices: &[usize]) {
-        let mut starts = [PhysAddr::new(0); SAMPLE_BATCH];
-        for chunk in indices.chunks(SAMPLE_BATCH) {
-            for (start, &i) in starts.iter_mut().zip(chunk) {
-                *start = self.phys_of(i);
+    fn stamp(&self, cells: Cells, turned: Word) {
+        let Some(first) = self.cells_ptr(cells) else {
+            return;
+        };
+        for at in 0..cells.count {
+            let on = at * DEVICE_SAMPLE_STRIDE_WORDS;
+            // SAFETY: `cells_ptr` proved the last cell inside the window, so each up to
+            // it is; otherwise as in `write`.
+            unsafe {
+                first
+                    .wrapping_add(on)
+                    .write_volatile(marker(cells.first + on) ^ turned);
             }
-            self.physmap
-                .clean_invalidate_each(&starts[..chunk.len()], WORD_BYTES);
+        }
+    }
+
+    fn flush(&self, cells: Cells) {
+        self.physmap.evict_strided(
+            self.phys_of(cells.first),
+            DEVICE_SAMPLE_INTERVAL_BYTES,
+            cells.count,
+        );
+    }
+
+    fn flush_stretch(&self, words: Range<usize>) {
+        let bytes = words.len() * WORD_BYTES;
+        self.physmap.evict_strided(
+            self.phys_of(words.start),
+            LEAST_LINE_BYTES,
+            bytes.div_ceil(LEAST_LINE_BYTES),
+        );
+    }
+
+    fn first_unlike(&self, cells: Cells, turned: Word) -> Option<(usize, Word)> {
+        // Cells there is no reaching prove nothing, so the first is answered as wrong.
+        let Some(first) = self.cells_ptr(cells) else {
+            return Some((cells.first, !(marker(cells.first) ^ turned)));
+        };
+        for at in 0..cells.count {
+            let on = at * DEVICE_SAMPLE_STRIDE_WORDS;
+            // SAFETY: inside the window, as in `stamp`; otherwise as in `read`.
+            let observed = unsafe { first.wrapping_add(on).read_volatile() };
+            if observed != marker(cells.first + on) ^ turned {
+                return Some((cells.first + on, observed));
+            }
+        }
+        None
+    }
+
+    fn clear(&self, cells: Cells) {
+        let Some(first) = self.cells_ptr(cells) else {
+            return;
+        };
+        for at in 0..cells.count {
+            // SAFETY: inside the window, as in `stamp`; otherwise as in `write`.
+            unsafe {
+                first
+                    .wrapping_add(at * DEVICE_SAMPLE_STRIDE_WORDS)
+                    .write_volatile(0);
+            }
         }
     }
 }
@@ -426,114 +489,70 @@ fn align_down(addr: u64, align: u64) -> u64 {
     addr & !(align - 1)
 }
 
-/// What one [`run`] of the RAM self-test proved, in bytes.
-///
-/// The two totals are reported separately because a short `verified` has two
-/// very different causes, and only one of them is a defect: RAM the direct
-/// map does not reach is a kernel that cannot address its own memory
-/// (`unreachable`), whereas the frames the walk deliberately never touches
-/// are not RAM the test was ever going to prove.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-pub struct RamTestTotals {
-    /// Bytes written and read back through the direct map.
-    pub verified: u64,
-    /// Bytes of walkable usable RAM the direct map does not cover, so they
-    /// were left untested rather than trusted.
-    pub unreachable: u64,
+/// The start of each [`PROGRESS_STEP_BYTES`] of the usable regions of `map`. Regions
+/// are rounded *inward* to whole frames, as the frame allocator rounds them, and frame
+/// zero is left out, as it never enrols it.
+fn steps(map: &BootMemoryMap) -> impl Iterator<Item = PhysAddr> + '_ {
+    let usable = map
+        .regions()
+        .iter()
+        .filter(|region| region.kind == RegionKind::Usable);
+    usable
+        .filter_map(|region| Some((region.start.as_u64(), region.end()?.as_u64())))
+        .flat_map(|(start, end)| {
+            let start = align_up(start, PAGE_SIZE as u64).max(PAGE_SIZE as u64);
+            let end = align_down(end, PAGE_SIZE as u64);
+            (start..end).step_by(PROGRESS_STEP_BYTES).map(PhysAddr::new)
+        })
 }
 
-/// Test every usable region of `map`, one progress step at a time.
+/// Prove each stretch of `map`'s usable RAM, none of it in use yet, is memory of its
+/// own: stamp the first word of every one with where it lies, then read them all back.
+/// One that shares its memory with a later one reads as that.
 ///
-/// Each [`RegionKind::Usable`] region is rounded *inward* to whole frames
-/// (matching the frame allocator, so no partial frame is ever touched) and
-/// walked in [`PROGRESS_STEP_BYTES`] windows. After each window passes,
-/// `on_progress` is called with the cumulative number of bytes verified so
-/// far, so the caller can advance an on-screen counter.
+/// Answers whether the stamps were read from the memory. Where the port has no way to
+/// take a word out of the caches they came from those, and so does everything
+/// `prove` reads.
 ///
-/// Frame zero is skipped, exactly as the frame allocator never enrols it: an
-/// identity direct map translates it to the null pointer, so a window that
-/// began there would fail to map and take the whole first chunk of low RAM
-/// down with it.
+/// # Errors
 ///
-/// Returns the [`RamTestTotals`] on success, or the first [`RamFault`]
-/// found. A span the direct map cannot reach is left untested and counted in
-/// [`RamTestTotals::unreachable`] rather than trusted — the boot continues on
-/// the RAM that *was* proven; it never fabricates a pass for memory it could
-/// not read.
-pub fn run<M, F>(
-    map: &BootMemoryMap,
-    physmap: &M,
-    mut on_progress: F,
-) -> Result<RamTestTotals, RamFault>
-where
-    M: PhysMap + ?Sized,
-    F: FnMut(u64),
-{
-    let mut totals = RamTestTotals::default();
-    for region in map.regions() {
-        if region.kind != RegionKind::Usable {
-            continue;
-        }
-        let Some(region_end) = region.end() else {
-            continue;
-        };
-        let start = align_up(region.start.as_u64(), PAGE_SIZE as u64).max(PAGE_SIZE as u64);
-        let end = align_down(region_end.as_u64(), PAGE_SIZE as u64);
-        let mut addr = start;
-        while addr < end {
-            let remaining = end - addr;
-            let chunk = remaining.min(PROGRESS_STEP_BYTES as u64);
-            let Ok(chunk_len) = usize::try_from(chunk) else {
-                break;
-            };
-            if let Some(window) = PhysWindow::new(physmap, PhysAddr::new(addr), chunk_len) {
-                test_window(&window, PhysAddr::new(addr))?;
-                totals.verified += chunk;
-                on_progress(totals.verified);
-            } else {
-                totals.unreachable += chunk;
-            }
-            addr += chunk;
-        }
-    }
-    Ok(totals)
-}
-
-/// Test one caller-**owned**, frame-aligned physical window
-/// `[base, base + len)` through `physmap`, running the whole-window
-/// address-line pass and the sampling device pass over it.
-///
-/// Unlike [`run`], which is sound only on the pre-allocator boot path where
-/// every `Usable` region is by definition idle, this tests a window the
-/// caller *owns* — frames it has itself allocated from the
-/// [`crate::FrameAllocator`] and will free afterwards. The passes write
-/// markers into the window and restore them to zero, so running them over
-/// memory another part of the running kernel holds would corrupt it; a caller
-/// that owns the frames keeps the operation non-destructive to live state
-/// while still exercising real DRAM cells (the per-word flush defeats the
-/// cache exactly as on the boot path). This is the entry point the pre-boot
-/// Supervisor's `memtest` drives, one owned frame span at a time, so its
-/// heavier repeated-pass test never touches RAM in use.
-///
-/// `len` must be a non-zero multiple of the word size; a whole frame count
-/// satisfies it. Returns:
-///
-/// * `Ok(true)` — the window was mapped and every tested cell read back
-///   correctly.
-/// * `Ok(false)` — the direct map does not cover the window, so it was left
-///   untested rather than trusted (fail closed; the caller reports the skip).
-/// * `Err(`[`RamFault`]`)` — the first cell that failed to read back.
-pub fn test_owned_window<M>(physmap: &M, base: PhysAddr, len: usize) -> Result<bool, RamFault>
+/// The first [`RamFault`] found.
+pub fn prove_apart<M>(map: &BootMemoryMap, physmap: &M) -> Result<bool, RamFault>
 where
     M: PhysMap + ?Sized,
 {
-    match PhysWindow::new(physmap, base, len) {
-        Some(window) => {
-            test_window(&window, base)?;
-            Ok(true)
-        }
-        None => Ok(false),
+    let stamps = || {
+        steps(map).filter_map(|base| {
+            let word = PhysWindow::new(physmap, base, WORD_BYTES)?;
+            Some((base, word, base.as_u64() ^ PATTERN))
+        })
+    };
+    let mut from_memory = true;
+    for (base, word, stamp) in stamps() {
+        word.write(0, stamp);
+        from_memory &= physmap.evict_strided(base, WORD_BYTES, 1);
     }
+    for (base, word, stamp) in stamps() {
+        check(&word, base, 0, stamp)?;
+    }
+    Ok(from_memory)
+}
+
+/// Prove the `len` bytes of RAM at `base`, whole frames nobody else uses, hold what
+/// they are given: whether they do, or that the direct map does not reach them, so
+/// they are left untested rather than trusted.
+///
+/// # Errors
+///
+/// The first [`RamFault`] found.
+pub(crate) fn prove<M>(physmap: &M, base: PhysAddr, len: usize) -> Result<bool, RamFault>
+where
+    M: PhysMap + ?Sized,
+{
+    let Some(window) = PhysWindow::new(physmap, base, len) else {
+        return Ok(false);
+    };
+    test_window(&window, base).map(|()| true)
 }
 
 /// One whole-RAM test pattern the machine-takeover memtest applies to every
@@ -636,6 +655,28 @@ fn verify_word(
     }
 }
 
+/// The words a sweep writes before it evicts them: a page's, far fewer than any
+/// cache holds and enough that the barrier ending an eviction costs little beside
+/// them.
+const SWEEP_STRETCH_WORDS: usize = PAGE_SIZE / WORD_BYTES;
+
+/// The stretches a sweep takes a window of `words` in.
+fn stretches(words: usize) -> impl DoubleEndedIterator<Item = Range<usize>> {
+    (0..words)
+        .step_by(SWEEP_STRETCH_WORDS)
+        .map(move |at| at..words.min(at + SWEEP_STRETCH_WORDS))
+}
+
+/// Write to every word of `w` the value of its index.
+fn fill(w: &dyn WordWindow, value: &dyn Fn(usize) -> Word) {
+    for stretch in stretches(w.words()) {
+        for i in stretch.clone() {
+            w.write(i, value(i));
+        }
+        w.flush_stretch(stretch);
+    }
+}
+
 /// A moving-inversions pass over the whole window with `value` and its
 /// complement, reporting every mismatch through `on_fault` without stopping.
 fn moving_inversions(
@@ -644,31 +685,31 @@ fn moving_inversions(
     value: Word,
     on_fault: &mut dyn FnMut(RamFault),
 ) {
-    let n = w.words();
     let complement = !value;
-    for i in 0..n {
-        w.write(i, value);
-        w.flush_word(i);
-    }
+    fill(w, &|_| value);
     // Ascending: expect the value, drive the complement in its place.
-    for i in 0..n {
-        verify_word(w, base, i, value, on_fault);
-        w.write(i, complement);
-        w.flush_word(i);
+    for stretch in stretches(w.words()) {
+        for i in stretch.clone() {
+            verify_word(w, base, i, value, on_fault);
+            w.write(i, complement);
+        }
+        w.flush_stretch(stretch);
     }
     // Descending: expect the complement, drive the value back.
-    for i in (0..n).rev() {
-        verify_word(w, base, i, complement, on_fault);
-        w.write(i, value);
-        w.flush_word(i);
+    for stretch in stretches(w.words()).rev() {
+        for i in stretch.clone().rev() {
+            verify_word(w, base, i, complement, on_fault);
+            w.write(i, value);
+        }
+        w.flush_stretch(stretch);
     }
 }
 
 /// Apply one [`RamTestPattern`] to every word of window `w`, reporting each
 /// mismatch through `on_fault` and continuing.
 ///
-/// Every pattern writes the whole window and reads it back through a per-word
-/// flush (so the read observes DRAM, not the cache) and leaves the window
+/// Every pattern writes the whole window and reads it back once it was flushed
+/// (so the read observes DRAM, not the cache) and leaves the window
 /// holding its final pattern — the caller owns the machine and it never
 /// resumes, so nothing is restored.
 fn sweep_window(
@@ -677,30 +718,19 @@ fn sweep_window(
     pattern: RamTestPattern,
     on_fault: &mut dyn FnMut(RamFault),
 ) {
-    let n = w.words();
-    match pattern {
-        RamTestPattern::OwnAddress => {
-            for i in 0..n {
-                w.write(i, address_marker(i));
-                w.flush_word(i);
-            }
-            for i in 0..n {
-                verify_word(w, base, i, address_marker(i), on_fault);
-            }
+    let mut fill_and_verify = |value: &dyn Fn(usize) -> Word| {
+        fill(w, value);
+        for i in 0..w.words() {
+            verify_word(w, base, i, value(i), on_fault);
         }
+    };
+    match pattern {
+        RamTestPattern::OwnAddress => fill_and_verify(&marker),
+        RamTestPattern::WalkingOnes => fill_and_verify(&|i| walking_value(i, false)),
+        RamTestPattern::WalkingZeros => fill_and_verify(&|i| walking_value(i, true)),
         RamTestPattern::MovingInversionsZeros => moving_inversions(w, base, 0, on_fault),
         RamTestPattern::MovingInversionsCheckerboard => {
             moving_inversions(w, base, PATTERN, on_fault);
-        }
-        RamTestPattern::WalkingOnes | RamTestPattern::WalkingZeros => {
-            let zeros = matches!(pattern, RamTestPattern::WalkingZeros);
-            for i in 0..n {
-                w.write(i, walking_value(i, zeros));
-                w.flush_word(i);
-            }
-            for i in 0..n {
-                verify_word(w, base, i, walking_value(i, zeros), on_fault);
-            }
         }
     }
 }
@@ -952,7 +982,7 @@ pub trait SweepObserver {
 /// writing one would race its owner and can wedge the machine. It therefore
 /// **overwrites and does not restore** the
 /// memory it tests; the machine cannot resume and the only sequel is a reset.
-/// The safety argument that lets [`run`] run pre-allocator does not apply —
+/// The safety argument that lets the self-test run beside others does not apply —
 /// the caller must have already taken the machine over (masked interrupts,
 /// stopped the watchdog, quiesced the other CPUs) and must have kept out of
 /// `regions` every frame the still-running takeover itself depends on (the
@@ -968,8 +998,8 @@ pub trait SweepObserver {
 /// before it is tested, so a UI can name the exact frame under test (the last
 /// one shown pins where the sweep was if a bad cell or a wedged access ever
 /// stalls it). A window the direct map cannot reach is left untested and
-/// uncounted rather than faked as tested (fail closed), exactly as in
-/// [`run`].
+/// uncounted rather than faked as tested (fail closed), exactly as in the
+/// self-test.
 pub fn sweep_pattern<M>(
     regions: &[MemoryRegion],
     physmap: &M,
@@ -1011,9 +1041,11 @@ mod tests {
     use super::*;
     use crate::frame::MemoryClass;
     use crate::phys::SimPhysMap;
+    use crate::test_fixture::StuckMap;
 
     extern crate std;
-    use core::cell::Cell;
+    use core::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::vec::Vec;
 
     /// The usable regions of `map` as a slice the slice-based
@@ -1056,27 +1088,48 @@ mod tests {
     }
 
     /// A host-memory [`WordWindow`] that can inject a fault, for exercising
-    /// the engine without real hardware.
+    /// the engine without real hardware. What is written stays in a cache over the
+    /// memory, where no fault touches it, until it is flushed. Only the words touched
+    /// are kept, a cell never written being zero.
     struct FakeRam {
-        cells: Vec<Cell<Word>>,
+        words: usize,
+        cells: RefCell<BTreeMap<usize, Word>>,
+        cached: RefCell<BTreeMap<usize, Word>>,
         fault: Fault,
         flushes: Cell<usize>,
-        /// Batched flushes: each is one barrier on a port that pays one.
-        batches: Cell<usize>,
+        /// Flushes complete at one barrier, on a port that pays one.
+        barriers: Cell<usize>,
     }
 
     impl FakeRam {
         fn new(words: usize, fault: Fault) -> Self {
-            let mut cells = Vec::with_capacity(words);
-            for _ in 0..words {
-                cells.push(Cell::new(0));
-            }
             Self {
-                cells,
+                words,
+                cells: RefCell::default(),
+                cached: RefCell::default(),
                 fault,
                 flushes: Cell::new(0),
-                batches: Cell::new(0),
+                barriers: Cell::new(0),
             }
+        }
+
+        /// Take word `i` out of the cache, into the memory if it was written.
+        fn write_back(&self, i: usize) {
+            self.flushes.set(self.flushes.get() + 1);
+            let Some(value) = self.cached.borrow_mut().remove(&i) else {
+                return;
+            };
+            let j = self.index(i);
+            let stored = match self.fault {
+                Fault::StuckLow { word, bit } if j == word => value & !(1 << bit),
+                Fault::StuckHigh { word, bit } if j == word => value | (1 << bit),
+                _ => value,
+            };
+            self.cells.borrow_mut().insert(j, stored);
+        }
+
+        fn barrier(&self) {
+            self.barriers.set(self.barriers.get() + 1);
         }
 
         /// Redirect an index through an aliasing fault, if any.
@@ -1090,32 +1143,34 @@ mod tests {
 
     impl WordWindow for FakeRam {
         fn words(&self) -> usize {
-            self.cells.len()
+            self.words
         }
 
         fn read(&self, i: usize) -> Word {
-            self.cells[self.index(i)].get()
+            assert!(i < self.words);
+            let cached = self.cached.borrow().get(&i).copied();
+            let held = || self.cells.borrow().get(&self.index(i)).copied();
+            cached.or_else(held).unwrap_or(0)
         }
 
         fn write(&self, i: usize, value: Word) {
-            let j = self.index(i);
-            let stored = match self.fault {
-                Fault::StuckLow { word, bit } if j == word => value & !(1 << bit),
-                Fault::StuckHigh { word, bit } if j == word => value | (1 << bit),
-                _ => value,
-            };
-            self.cells[j].set(stored);
+            assert!(i < self.words);
+            self.cached.borrow_mut().insert(i, value);
         }
 
-        fn flush_word(&self, _i: usize) {
-            self.flushes.set(self.flushes.get() + 1);
+        fn flush_word(&self, i: usize) {
+            self.write_back(i);
+            self.barrier();
         }
 
-        fn flush_words(&self, indices: &[usize]) {
-            self.batches.set(self.batches.get() + 1);
-            for &i in indices {
-                self.flush_word(i);
-            }
+        fn flush(&self, cells: Cells) {
+            cells.words().for_each(|i| self.write_back(i));
+            self.barrier();
+        }
+
+        fn flush_stretch(&self, words: Range<usize>) {
+            words.for_each(|i| self.write_back(i));
+            self.barrier();
         }
     }
 
@@ -1123,28 +1178,117 @@ mod tests {
     /// tests so a fault can be placed on (or deliberately between) samples.
     const STRIDE: usize = DEVICE_SAMPLE_STRIDE_WORDS;
 
-    /// The boot test's cost is its barriers, so a window pays a fixed few per
-    /// batch of samples rather than one per sampled page, while every sample
-    /// is still flushed before it is read.
+    /// A barrier waits out every write-back before it, so a window pays one for a
+    /// run of samples rather than one per sampled page.
     #[test]
-    fn a_window_flushes_its_samples_a_batch_per_barrier() {
-        let samples = 2 * SAMPLE_BATCH + 2;
+    fn a_window_flushes_its_samples_a_run_per_barrier() {
+        let samples = 2 * SAMPLE_RUN + 2;
         let ram = FakeRam::new(samples * STRIDE, Fault::None);
         assert_eq!(test_window(&ram, PhysAddr::new(0x4000)), Ok(()));
-        let markers = (samples * STRIDE).ilog2() as usize + 2;
-        assert_eq!(
-            ram.batches.get(),
-            1 + 2 * 3,
-            "one marker batch, three per pattern"
-        );
-        assert_eq!(ram.flushes.get(), markers + 2 * samples);
+        let walked = STRIDE.ilog2() as usize + 1;
+        assert_eq!(ram.barriers.get(), walked + 2 * 3, "three runs a pattern");
+        assert_eq!(ram.flushes.get(), walked + 2 * samples);
     }
 
-    /// A stuck cell in a later batch is named exactly as one in the first.
+    /// The full test writes back a page of words per barrier, not each word.
     #[test]
-    fn a_stuck_cell_past_the_first_batch_is_named() {
-        let samples = 2 * SAMPLE_BATCH + 2;
-        let word = (SAMPLE_BATCH + 5) * STRIDE;
+    fn a_sweep_writes_back_a_page_per_barrier() {
+        let words = SWEEP_STRETCH_WORDS + 1;
+        let ram = FakeRam::new(words, Fault::None);
+        assert!(faults_of(&ram, 0, RamTestPattern::OwnAddress).is_empty());
+        assert_eq!((ram.barriers.get(), ram.flushes.get()), (2, words));
+    }
+
+    /// Two pages of a window that share a cell are caught, wherever they lie.
+    ///
+    /// Regression: every sampled page was given the same pattern, so only a pair a
+    /// power of two apart from the window's start was.
+    #[test]
+    fn two_pages_that_share_a_cell_are_caught() {
+        for (from, to) in [(3, 5), (SAMPLE_RUN + 1, 2)] {
+            let shared = Fault::Alias {
+                from: from * STRIDE,
+                to: to * STRIDE,
+            };
+            let ram = FakeRam::new((SAMPLE_RUN + 2) * STRIDE, shared);
+            let fault = test_window(&ram, PhysAddr::new(0)).expect_err("caught");
+            let first = from.min(to) * STRIDE * WORD_BYTES;
+            assert_eq!(fault.phys, PhysAddr::new(first as u64));
+        }
+    }
+
+    /// Memory that is there twice over: `real` bytes of it answer at every address.
+    struct Folded {
+        base: u64,
+        real: u64,
+        sim: SimPhysMap,
+    }
+
+    impl PhysMap for Folded {
+        fn translate(&self, phys: PhysAddr, len: usize) -> Option<NonNull<u8>> {
+            let into = phys.as_u64().checked_sub(self.base)? % self.real;
+            self.sim.translate(PhysAddr::new(self.base + into), len)
+        }
+        fn reverse(&self, _virt: usize) -> Option<PhysAddr> {
+            None
+        }
+        fn clean_invalidate(&self, _phys: PhysAddr, _len: usize) {}
+        fn cleans_caches(&self) -> bool {
+            false
+        }
+        fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {}
+        fn fence_instruction_fetch(&self) -> bool {
+            true
+        }
+    }
+
+    /// What the memory does with a word is seen through the direct map, in the first run
+    /// of samples and past it, and in the page whose address lines are walked.
+    #[test]
+    fn a_fault_of_the_memory_is_seen_through_the_direct_map() {
+        let (base, pages) = (0x10_0000, SAMPLE_RUN + 2);
+        let len = pages * PAGE_SIZE;
+        for word in [2, STRIDE, (SAMPLE_RUN + 1) * STRIDE] {
+            let at = PhysAddr::new(base + (word * WORD_BYTES) as u64);
+            let sim = SimPhysMap::new(PhysAddr::new(base), len);
+            let stuck = StuckMap { sim, at, bit: 3 };
+            let fault = prove(&stuck, PhysAddr::new(base), len).expect_err("caught");
+            assert_eq!(fault.phys, at);
+            assert_eq!(fault.expected ^ fault.observed, 1 << 3);
+        }
+    }
+
+    /// A machine that reports twice the memory it has is not run on, and one whose port
+    /// cannot take a word out of the caches says so.
+    ///
+    /// Regression: each window was tested alone, and passed at both its addresses.
+    #[test]
+    fn memory_that_answers_at_two_addresses_is_caught() {
+        let (base, real) = (0x40_0000, PROGRESS_STEP_BYTES as u64);
+        let folded = Folded {
+            base,
+            real,
+            sim: SimPhysMap::new(PhysAddr::new(base), PROGRESS_STEP_BYTES),
+        };
+        let reports = |length| {
+            let mut map = BootMemoryMap::new();
+            map.push(MemoryRegion {
+                start: PhysAddr::new(base),
+                length,
+                kind: RegionKind::Usable,
+            });
+            map
+        };
+        assert_eq!(prove_apart(&reports(real), &folded), Ok(false));
+        let fault = prove_apart(&reports(2 * real), &folded).expect_err("caught");
+        assert_eq!(fault.phys, PhysAddr::new(base));
+    }
+
+    /// A stuck cell in a later run is named exactly as one in the first.
+    #[test]
+    fn a_stuck_cell_past_the_first_run_is_named() {
+        let samples = 2 * SAMPLE_RUN + 2;
+        let word = (SAMPLE_RUN + 5) * STRIDE;
         let ram = FakeRam::new(samples * STRIDE, Fault::StuckHigh { word, bit: 3 });
         let fault = test_window(&ram, PhysAddr::new(0x4000)).expect_err("caught");
         assert_eq!(
@@ -1157,10 +1301,7 @@ mod tests {
     fn healthy_window_passes_and_is_left_zeroed() {
         let ram = FakeRam::new(64, Fault::None);
         assert_eq!(test_window(&ram, PhysAddr::new(0x4000)), Ok(()));
-        assert!(ram.cells.iter().all(|c| c.get() == 0));
-        // Every pass flushed at least once, so a read can never be served a
-        // stale cached value.
-        assert!(ram.flushes.get() >= 3);
+        assert!((0..64).all(|i| ram.read(i) == 0));
     }
 
     #[test]
@@ -1176,8 +1317,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stuck_low_bit_at_an_even_position_is_caught_by_the_antipattern_sweep() {
-        // `ANTIPATTERN` (0x5555…, every even bit set) catches a bit stuck low
+    fn a_stuck_low_bit_at_an_even_position_is_caught_by_the_complement() {
+        // The complement (0x5555…, every even bit set) catches a bit stuck low
         // at an even position (bit 4), the polarity `PATTERN` alone would
         // have read back as correct.
         let ram = FakeRam::new(STRIDE, Fault::StuckLow { word: 0, bit: 4 });
@@ -1258,35 +1399,40 @@ mod tests {
         assert_eq!(align_up(u64::MAX, 4096), !4095u64);
     }
 
-    /// Build a one-region usable map and drive [`run`] over a [`SimPhysMap`],
-    /// proving the production `PhysWindow` accessor's pointer arithmetic and
-    /// the whole-map driver on the host, and that the passes leave no test
-    /// pattern behind (every cell they wrote is restored to zero).
+    /// RAM is proven through the direct map, and what that wrote is set back to zero.
     #[test]
-    fn run_tests_the_usable_region_over_the_direct_map_and_leaves_no_pattern() {
+    fn ram_is_proven_through_the_direct_map_and_keeps_no_pattern() {
         let base = 0x10_0000u64;
         let len = 3 * PAGE_SIZE;
         let sim = SimPhysMap::new(PhysAddr::new(base), len);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            start: PhysAddr::new(base),
-            length: len as u64,
-            kind: RegionKind::Usable,
-        });
-
-        let mut steps = 0usize;
-        let mut last = 0u64;
-        let tested = run(&map, &sim, |cumulative| {
-            steps += 1;
-            last = cumulative;
-        })
-        .expect("healthy simulated RAM passes");
-        assert_eq!(tested.verified, len as u64);
-        assert_eq!(tested.unreachable, 0);
-        assert_eq!(last, len as u64);
-        assert_eq!(steps, 1, "a sub-step region reports progress once");
-
+        assert_eq!(prove(&sim, PhysAddr::new(base), len), Ok(true));
         assert_no_pattern_left(&sim, base, len);
+        let past = PhysAddr::new(base + len as u64);
+        assert_eq!(prove(&sim, past, PAGE_SIZE), Ok(false), "out of its reach");
+    }
+
+    /// The stamps go in usable RAM alone, whole frames of it, and never in frame zero,
+    /// which an identity map would translate to the null pointer.
+    #[test]
+    fn the_stamps_lie_in_whole_usable_frames_past_frame_zero() {
+        let step = PROGRESS_STEP_BYTES as u64;
+        let page = PAGE_SIZE as u64;
+        let mut map = BootMemoryMap::new();
+        for (start, length, kind) in [
+            (0, step + 2 * page, RegionKind::Usable),
+            (2 * step, step, RegionKind::Reserved),
+            (4 * step + 1, 3 * page, RegionKind::Usable),
+            (6 * step, page - 1, RegionKind::Usable),
+        ] {
+            let start = PhysAddr::new(start);
+            map.push(MemoryRegion {
+                start,
+                length,
+                kind,
+            });
+        }
+        let stamped: Vec<u64> = steps(&map).map(PhysAddr::as_u64).collect();
+        assert_eq!(stamped, [page, step + page, 4 * step + page]);
     }
 
     /// Every cell the passes wrote over `sim`'s `[base, base + len)` is
@@ -1301,96 +1447,6 @@ mod tests {
             .iter()
             .all(|&byte| byte == 0 || byte == SimPhysMap::STALE));
         assert!(held.contains(&0), "the passes wrote something");
-    }
-
-    #[test]
-    fn test_owned_window_tests_a_mapped_window_and_leaves_no_pattern() {
-        let base = 0x40_0000u64;
-        let len = PAGE_SIZE;
-        let sim = SimPhysMap::new(PhysAddr::new(base), len);
-        assert_eq!(
-            test_owned_window(&sim, PhysAddr::new(base), len),
-            Ok(true),
-            "healthy owned window passes"
-        );
-        assert_no_pattern_left(&sim, base, len);
-    }
-
-    #[test]
-    fn test_owned_window_reports_an_unmappable_window_as_skipped_not_a_pass() {
-        // The simulator covers one span; a window far outside it is not
-        // mappable, so the test is skipped (`Ok(false)`) rather than trusted.
-        let base = 0x50_0000u64;
-        let sim = SimPhysMap::new(PhysAddr::new(base), PAGE_SIZE);
-        assert_eq!(
-            test_owned_window(&sim, PhysAddr::new(base + 0x100_0000), PAGE_SIZE),
-            Ok(false),
-        );
-    }
-
-    #[test]
-    fn run_skips_reserved_regions_and_counts_only_usable_bytes() {
-        let base = 0x20_0000u64;
-        let len = 2 * PAGE_SIZE;
-        let sim = SimPhysMap::new(PhysAddr::new(base), len);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            start: PhysAddr::new(base),
-            length: PAGE_SIZE as u64,
-            kind: RegionKind::Reserved,
-        });
-        map.push(MemoryRegion {
-            start: PhysAddr::new(base + PAGE_SIZE as u64),
-            length: PAGE_SIZE as u64,
-            kind: RegionKind::Usable,
-        });
-        let tested = run(&map, &sim, |_| {}).expect("healthy");
-        assert_eq!(tested.verified, PAGE_SIZE as u64);
-        assert_eq!(tested.unreachable, 0);
-    }
-
-    #[test]
-    fn run_leaves_an_unmappable_region_untested_rather_than_trusting_it() {
-        // The simulator covers one region; a second usable region lies far
-        // outside it. The reachable region is tested; the unreachable one is
-        // reported as unreachable, never faked as a pass.
-        let base = 0x30_0000u64;
-        let sim = SimPhysMap::new(PhysAddr::new(base), PAGE_SIZE);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            start: PhysAddr::new(base),
-            length: PAGE_SIZE as u64,
-            kind: RegionKind::Usable,
-        });
-        map.push(MemoryRegion {
-            start: PhysAddr::new(base + 0x100_0000),
-            length: PAGE_SIZE as u64,
-            kind: RegionKind::Usable,
-        });
-        let tested = run(&map, &sim, |_| {}).expect("reachable region passes");
-        assert_eq!(tested.verified, PAGE_SIZE as u64);
-        assert_eq!(
-            tested.unreachable, PAGE_SIZE as u64,
-            "RAM the direct map cannot reach is reported, not silently dropped"
-        );
-    }
-
-    #[test]
-    fn run_skips_frame_zero_so_the_first_chunk_of_low_ram_is_still_tested() {
-        // An identity map translates physical zero to the null pointer, so a
-        // window that started there would fail to map and take the whole
-        // first chunk of low RAM with it — the low region would go untested.
-        let len = 4 * PAGE_SIZE;
-        let sim = SimPhysMap::new(PhysAddr::new(0), len);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            start: PhysAddr::new(0),
-            length: len as u64,
-            kind: RegionKind::Usable,
-        });
-        let tested = run(&map, &sim, |_| {}).expect("healthy");
-        assert_eq!(tested.verified, (len - PAGE_SIZE) as u64);
-        assert_eq!(tested.unreachable, 0);
     }
 
     /// Collect every fault a sweep of `ram` with `pattern` reports.
@@ -1434,11 +1490,11 @@ mod tests {
         // moving-inversions pattern ends with every word holding `PATTERN`
         // (its descending pass writes the value back), so every word was
         // written and nothing was zeroed.
-        let words = 3 * STRIDE + 7;
+        let words = SWEEP_STRETCH_WORDS + 7;
         let ram = FakeRam::new(words, Fault::None);
         assert!(faults_of(&ram, 0x4000, RamTestPattern::MovingInversionsCheckerboard).is_empty());
         assert!(
-            ram.cells.iter().all(|c| c.get() == PATTERN),
+            (0..words).all(|i| ram.read(i) == PATTERN),
             "every word is left holding the final moving-inversions pattern"
         );
     }
@@ -1486,7 +1542,7 @@ mod tests {
         // ascending + descending passes both still run to completion over the
         // whole window (proved by the fault appearing in the report at all —
         // the callback path never returns early).
-        let ram = FakeRam::new(4 * STRIDE, Fault::StuckLow { word: 7, bit: 3 });
+        let ram = FakeRam::new(16, Fault::StuckLow { word: 7, bit: 3 });
         let faults = faults_of(&ram, 0, RamTestPattern::MovingInversionsZeros);
         assert!(faults
             .iter()

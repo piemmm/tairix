@@ -79,8 +79,8 @@
 //! so the held pixels and the placement's source rectangle always share one
 //! coordinate space, and both are held until `OP_WALLPAPER_RELEASE`.
 //! `OP_WALLPAPER_BAND` then produces destination rows of that placement a
-//! band at a time — bounded by [`crate::proto::MAX_FRAME`], never raised to
-//! fit a larger reply — either by repeating the (possibly resampled) source
+//! band at a time, each small enough that both sides go on using one buffer
+//! for them all, either by repeating the (possibly resampled) source
 //! at 1:1 ([`tairix_wallpaper::WallpaperFit::Tile`]) or by resampling its
 //! placed source rectangle through the same shared resampler the icon path
 //! uses. Wherever the destination is not fully covered by the placement (a
@@ -155,7 +155,7 @@ use tairix_wallpaper::{Placement, WallpaperFit};
 
 use crate::host::{Launcher, ParserSandbox, SandboxError, Unbelieved};
 use crate::proto::MAX_FRAME;
-use crate::wire::{Reader, Refusable, Writer};
+use crate::wire::{Reader, Refusable, Writer, BYTES_PREFIX};
 use crate::worker::Service;
 
 #[cfg(test)]
@@ -1763,7 +1763,7 @@ impl ImageRenderService {
         self.wallpaper = Some(prepared);
         let mut w = Writer::new();
         w.u8(REPLY_WALLPAPER_PREPARED);
-        w.u32(rows_per_band(geometry.dest.0));
+        w.u32(wallpaper_rows_per_band(geometry.dest.0));
         Ok(w.finish())
     }
 
@@ -1795,8 +1795,8 @@ impl ImageRenderService {
             0
         };
         let (dest_w, dest_h) = geometry.dest;
-        // A band and the reply it is copied into.
-        let band_rows = rows_per_band(dest_w).min(dest_h);
+        // A band's reply, and as much again where it is drawn apart first.
+        let band_rows = wallpaper_rows_per_band(dest_w).min(dest_h);
         let bands = u64::from(band_rows) * u64::from(dest_w) * 4 * 2;
         let peak = [decode, tiled, bands]
             .into_iter()
@@ -1820,12 +1820,24 @@ impl ImageRenderService {
             .wallpaper
             .as_ref()
             .ok_or(WallpaperRefusal::NoPreparedSource)?;
-        let pixels = render_wallpaper_band(prepared, first_row, rows)?;
-        let mut w = Writer::new();
+        // Bounded by what a run holds as well as by the destination: a wider band
+        // would be drawn in full and only then found to be unsendable.
+        let last = first_row.checked_add(rows);
+        if rows == 0
+            || last.is_none_or(|last| last > prepared.dest_h)
+            || rows > wallpaper_rows_per_band(prepared.dest_w)
+        {
+            return Err(WallpaperRefusal::BandOutOfRange);
+        }
+        let len = pixel_buffer_len(prepared.dest_w, rows);
+        let mut w = Writer::try_with_capacity(BAND_REPLY_HEADER + len)
+            .ok_or(WallpaperRefusal::OutOfMemory)?;
         w.u8(REPLY_WALLPAPER_BAND);
         w.u32(first_row);
         w.u32(rows);
-        w.bytes(&pixels);
+        w.bytes_with(len, |pixels| {
+            render_wallpaper_band(prepared, first_row, rows, pixels)
+        })?;
         Ok(w.finish())
     }
 
@@ -1846,33 +1858,33 @@ impl ImageRenderService {
     }
 }
 
-/// The largest number of destination rows one band reply can carry for a
-/// `dest_w`-wide destination, respecting [`crate::proto::MAX_FRAME`] — the
-/// reason bands exist at all, never a bound to raise.
-///
-/// Shared by the wallpaper and view band replies, which is sound because
-/// they are the same reply shape: a tag, the echoed row range, and the
-/// pixel field's own length prefix.
+/// What a band reply holds besides its pixels: its tag, the echoed row range, and the
+/// pixel field's own length.
+const BAND_REPLY_HEADER: usize = 1 + 4 + 4 + BYTES_PREFIX;
+
+/// The most rows of a `dest_w`-wide view one band reply carries: what a frame holds,
+/// since a page is drawn afresh for every band of it.
 ///
 /// `dest_w` is validated to at most [`MAX_DESTINATION_WIDTH`] before this
 /// ever runs, so one row (`dest_w * 4` bytes) always fits comfortably
 /// below [`MAX_FRAME`]; the floor of one row keeps this total even so.
 fn rows_per_band(dest_w: u32) -> u32 {
-    // Tag (1) + echoed `first_row` (4) + echoed `rows` (4) + the pixel
-    // field's own length prefix (4): the fixed overhead of a band reply
-    // besides its pixel payload.
-    const BAND_REPLY_HEADER: usize = 1 + 4 + 4 + 4;
-    rows_fitting(u64::from(dest_w) * 4, BAND_REPLY_HEADER)
+    rows_fitting(MAX_FRAME, u64::from(dest_w) * 4, BAND_REPLY_HEADER)
 }
 
-/// How many rows of `row_bytes` each one reply with `header` bytes of fixed
-/// overhead can carry inside [`MAX_FRAME`]: at least one, and zero only for
-/// a zero-width row.
-pub(crate) fn rows_fitting(row_bytes: u64, header: usize) -> u32 {
+/// The most rows of a `dest_w`-wide wallpaper one band reply carries: what a run holds,
+/// since its rows are read from a picture already decoded.
+fn wallpaper_rows_per_band(dest_w: u32) -> u32 {
+    rows_fitting(TRANSFER_RUN, u64::from(dest_w) * 4, BAND_REPLY_HEADER)
+}
+
+/// How many rows of `row_bytes` each one reply of at most `reply` bytes, `header` of
+/// them fixed, carries: at least one, and zero only for a zero-width row.
+pub(crate) fn rows_fitting(reply: usize, row_bytes: u64, header: usize) -> u32 {
     if row_bytes == 0 {
         return 0;
     }
-    let budget = MAX_FRAME.saturating_sub(header) as u64;
+    let budget = reply.saturating_sub(header) as u64;
     u32::try_from((budget / row_bytes).max(1)).unwrap_or(u32::MAX)
 }
 
@@ -2127,49 +2139,34 @@ const fn fit_from_wire(raw: u8) -> Option<WallpaperFit> {
 }
 
 /// Draw destination rows `[first_row, first_row + rows)` of `prepared`'s
-/// placement as straight-alpha RGBA8, exactly `rows * dest_w * 4` bytes.
+/// placement into `out`, the zeroed straight-alpha RGBA8 bytes of exactly
+/// those rows.
 ///
 /// Every row outside the placement's destination rectangle is left fully
-/// transparent (the buffer's zeroed initial state), so a letterboxed or
-/// under-sized placement never draws anything the desktop's own backdrop
-/// should show through instead.
+/// transparent, so a letterboxed or under-sized placement never draws
+/// anything the desktop's own backdrop should show through instead.
 fn render_wallpaper_band(
     prepared: &PreparedWallpaper,
     first_row: u32,
     rows: u32,
-) -> Result<Vec<u8>, WallpaperRefusal> {
-    let last = first_row
-        .checked_add(rows)
-        .ok_or(WallpaperRefusal::BandOutOfRange)?;
-    // Bounded by what a reply frame carries as well as by the destination:
-    // a wider band would be drawn in full and only then found to be
-    // unsendable.
-    if rows == 0 || last > prepared.dest_h || rows > rows_per_band(prepared.dest_w) {
-        return Err(WallpaperRefusal::BandOutOfRange);
-    }
-    let mut out = vec![0u8; pixel_buffer_len(prepared.dest_w, rows)];
-
+    out: &mut [u8],
+) -> Result<(), WallpaperRefusal> {
     let dest_rect = prepared.destination;
     let dest_top = u32::try_from(dest_rect.top().max(0)).unwrap_or(0);
     let dest_bottom = dest_top.saturating_add(dest_rect.height);
     let band_start = first_row.max(dest_top);
-    let band_end = last.min(dest_bottom);
+    let band_end = first_row.saturating_add(rows).min(dest_bottom);
     if band_end <= band_start {
         // No row of this band lands inside the placement: the whole band
         // stays fully transparent.
-        return Ok(out);
+        return Ok(());
     }
 
     if prepared.tiled {
-        write_tiled_band(
-            prepared, dest_rect, band_start, band_end, first_row, &mut out,
-        );
-    } else {
-        write_resampled_band(
-            prepared, dest_rect, band_start, band_end, first_row, &mut out,
-        )?;
+        write_tiled_band(prepared, dest_rect, band_start, band_end, first_row, out);
+        return Ok(());
     }
-    Ok(out)
+    write_resampled_band(prepared, dest_rect, band_start, band_end, first_row, out)
 }
 
 /// The source pixel `(sx, sy)` a canvas pixel `(x, y)` samples under 1:1
@@ -2266,25 +2263,34 @@ fn write_resampled_band(
     let dest_left = u32::try_from(dest_rect.left().max(0)).unwrap_or(0);
     let local_first = band_start - dest_top;
     let local_rows = band_end - band_start;
-
-    let mut band_buf = fallible::filled(pixel_buffer_len(dest_rect.width, local_rows), 0u8)
-        .ok_or(WallpaperRefusal::OutOfMemory)?;
-    resample_window(
-        &image,
-        region,
-        dest_rect.width,
-        dest_rect.height,
-        Region {
-            x: 0,
-            y: local_first,
-            width: dest_rect.width,
-            height: local_rows,
-        },
-        &mut band_buf,
-    )
-    .map_err(refusal_of_resample)?;
+    let resample_rows = |into: &mut [u8]| {
+        resample_window(
+            &image,
+            region,
+            dest_rect.width,
+            dest_rect.height,
+            Region {
+                x: 0,
+                y: local_first,
+                width: dest_rect.width,
+                height: local_rows,
+            },
+            into,
+        )
+        .map_err(refusal_of_resample)
+    };
 
     let out_row_offset = band_start - canvas_first_row;
+    let len = pixel_buffer_len(dest_rect.width, local_rows);
+    if (dest_left, dest_rect.width) == (0, prepared.dest_w) {
+        let start = pixel_buffer_len(prepared.dest_w, out_row_offset);
+        let rows = out
+            .get_mut(start..start.saturating_add(len))
+            .ok_or(WallpaperRefusal::BandOutOfRange)?;
+        return resample_rows(rows);
+    }
+    let mut band_buf = fallible::filled(len, 0u8).ok_or(WallpaperRefusal::OutOfMemory)?;
+    resample_rows(&mut band_buf)?;
     splice_rows(
         &band_buf,
         dest_rect.width,
@@ -2363,13 +2369,13 @@ pub fn plan_wallpaper<L: Launcher, S: tairix_log::Sink>(
 /// on each side. What a caller accounting a render reserves until the plan
 /// says what the rest costs.
 pub const WALLPAPER_PREPARATION_BYTES: u64 =
-    tairix_wallpaper::MAX_WALLPAPER_BYTES as u64 + 2 * (DOC_PUSH_OVERHEAD + UPLOAD_RUN) as u64;
+    tairix_wallpaper::MAX_WALLPAPER_BYTES as u64 + 2 * (DOC_PUSH_OVERHEAD + TRANSFER_RUN) as u64;
 
 /// What drawing a `width`×`height` destination holds on this side: the run a
 /// source is pushed in and the band reply the pixels arrive in.
 fn client_render_bytes(width: u32, height: u32) -> u64 {
-    let band_rows = rows_per_band(width).min(height);
-    UPLOAD_RUN as u64 + u64::from(band_rows) * u64::from(width) * 4 + 16
+    let band_rows = wallpaper_rows_per_band(width).min(height);
+    TRANSFER_RUN as u64 + u64::from(band_rows) * u64::from(width) * 4 + BAND_REPLY_HEADER as u64
 }
 
 /// A source uploaded to a worker and costed ([`plan_wallpaper`]), which the
@@ -2403,6 +2409,27 @@ impl<L: Launcher, S: tairix_log::Sink> PlannedWallpaper<'_, L, S> {
                 WallpaperRefusal::MalformedRequest,
             ));
         }
+        let width = self.width;
+        self.render_rows(|first_row, rows| {
+            let start = pixel_buffer_len(width, first_row);
+            if let Some(into) = out.get_mut(start..start + rows.len()) {
+                into.copy_from_slice(rows);
+            }
+        })
+    }
+
+    /// Decode, place and draw the planned wallpaper, handing `lay` its rows a run of
+    /// whole ones at a time, from the top: the first one's place, and their
+    /// straight-alpha RGBA8 bytes. Where it fails `lay` has had only the rows above.
+    ///
+    /// # Errors
+    ///
+    /// [`WallpaperRenderFailure`]: the worker refused, failed, or answered beyond
+    /// belief.
+    pub fn render_rows(
+        self,
+        mut lay: impl FnMut(u32, &[u8]),
+    ) -> Result<(), WallpaperRenderFailure> {
         let (screen, width, height, fit) = (self.screen, self.width, self.height, self.fit);
         self.sandbox.ask(|sandbox| {
             let rows_per_band = prepare_wallpaper(sandbox, screen, width, height, fit)?;
@@ -2412,11 +2439,8 @@ impl<L: Launcher, S: tairix_log::Sink> PlannedWallpaper<'_, L, S> {
             let mut first_row = 0u32;
             while first_row < height {
                 let rows = rows_per_band.min(height - first_row);
-                let offset = pixel_buffer_len(width, first_row);
-                let band = out
-                    .get_mut(offset..offset + pixel_buffer_len(width, rows))
-                    .ok_or(WallpaperRenderFailure::ReplyMalformed)?;
-                band_wallpaper_into(sandbox, first_row, rows, band)?;
+                let len = pixel_buffer_len(width, rows);
+                band_wallpaper(sandbox, (first_row, rows), len, |rows| lay(first_row, rows))?;
                 first_row += rows;
             }
             Ok(())
@@ -2488,13 +2512,13 @@ fn prepare_wallpaper<L: Launcher, S: tairix_log::Sink>(
     }
 }
 
-/// Send one `OP_WALLPAPER_BAND` request and copy its validated pixels into
-/// `out`, which is exactly those rows.
-fn band_wallpaper_into<L: Launcher, S: tairix_log::Sink>(
+/// Send one `OP_WALLPAPER_BAND` request for the rows named and hand `take` their
+/// validated pixels, `len` bytes of them.
+fn band_wallpaper<L: Launcher, S: tairix_log::Sink>(
     sandbox: &mut ParserSandbox<L, S>,
-    first_row: u32,
-    rows: u32,
-    out: &mut [u8],
+    (first_row, rows): (u32, u32),
+    len: usize,
+    take: impl FnOnce(&[u8]),
 ) -> Result<(), WallpaperRenderFailure> {
     let mut w = Writer::refusable();
     w.u8(OP_WALLPAPER_BAND);
@@ -2518,12 +2542,12 @@ fn band_wallpaper_into<L: Launcher, S: tairix_log::Sink>(
                 return Err(WallpaperRenderFailure::ReplyMalformed);
             }
             let pixels = r
-                .bytes(out.len())
+                .bytes(len)
                 .map_err(|_| WallpaperRenderFailure::ReplyMalformed)?;
-            if pixels.len() != out.len() || !r.is_exhausted() {
+            if pixels.len() != len || !r.is_exhausted() {
                 return Err(WallpaperRenderFailure::ReplyMalformed);
             }
-            out.copy_from_slice(pixels);
+            take(pixels);
             Ok(())
         }
         REPLY_ERROR => Err(decode_wallpaper_error(&mut r)),
@@ -2575,13 +2599,13 @@ const DOC_PUSH_OVERHEAD: usize = 1 + crate::wire::BYTES_PREFIX;
 /// the request would then be refused by the framing rather than served.
 pub const MAX_DOCUMENT_CHUNK: usize = MAX_FRAME - DOC_PUSH_OVERHEAD;
 
-/// The run a client pushes a document in.
+/// The run a document travels to a worker in, and a decoded picture's rows back.
 ///
-/// A run rather than the file, so neither side holds a second copy of the
-/// document while it travels: the client reads or copies one run at a time,
-/// and the worker's frame buffer never grows past one. A quarter of a
-/// mebibyte keeps an 8 MiB source to 32 round trips.
-const UPLOAD_RUN: usize = 256 * 1024;
+/// A run rather than the whole, so neither side holds a second copy of either
+/// while it travels: each buffer it passes through is one run long, and used
+/// again for the next. A quarter of a mebibyte keeps an 8 MiB source to 32
+/// round trips.
+pub(crate) const TRANSFER_RUN: usize = 256 * 1024;
 
 /// Document upload opcodes, shared by every consumer that hands this
 /// service an untrusted file.
@@ -2922,11 +2946,12 @@ pub fn send_document<L: Launcher, S: tairix_log::Sink>(
     sandbox: &mut ParserSandbox<L, S>,
     bytes: &[u8],
 ) -> Result<(), DocumentFailure> {
-    let mut frame = PushFrame::new(bytes.len().min(UPLOAD_RUN)).ok_or(DocumentFailure::NoMemory)?;
+    let mut frame =
+        PushFrame::new(bytes.len().min(TRANSFER_RUN)).ok_or(DocumentFailure::NoMemory)?;
     sandbox.ask(|sandbox| {
         begin_document(sandbox, bytes.len())?;
         let mut sent = 0u64;
-        for chunk in bytes.chunks(UPLOAD_RUN) {
+        for chunk in bytes.chunks(TRANSFER_RUN) {
             frame.chunk()[..chunk.len()].copy_from_slice(chunk);
             frame.push(sandbox, chunk.len(), &mut sent)?;
         }
@@ -2999,7 +3024,7 @@ where
     L: Launcher,
     S: tairix_log::Sink,
 {
-    let mut frame = PushFrame::new(length.min(UPLOAD_RUN)).ok_or(UploadFailure::NoMemory)?;
+    let mut frame = PushFrame::new(length.min(TRANSFER_RUN)).ok_or(UploadFailure::NoMemory)?;
     sandbox.ask(|sandbox| {
         begin_document(sandbox, length)?;
         let mut sent = 0u64;

@@ -396,8 +396,8 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
         }
     }
 
-    /// The network moved: a request that could not leave is made again
-    /// shortly, rather than once its backoff ends.
+    /// The network moved: a request that waits for that is made shortly
+    /// ([`TimeSync::network_moved`]).
     ///
     /// `entropy` must be a fresh CSPRNG word.
     pub fn network_moved(&mut self, entropy: u64) {

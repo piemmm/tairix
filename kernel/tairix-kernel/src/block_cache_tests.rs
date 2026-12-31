@@ -598,7 +598,8 @@ impl<F: FnMut()> Block for Waiting<F> {
 fn memory_can_be_taken_back_while_the_disk_is_waited_on() {
     let cell: Rc<RefCell<Option<CachedBlocks>>> = Rc::default();
     let taken = Rc::new(RefCell::new(0));
-    let (_store, disk) = MemDisk::with_geometry(BS, 256);
+    let far = NEAR + PER_STRETCH;
+    let (_store, disk) = MemDisk::with_geometry(BS, 2 * far);
     let waiting = Waiting {
         disk,
         meanwhile: {
@@ -623,14 +624,14 @@ fn memory_can_be_taken_back_while_the_disk_is_waited_on() {
     let mut buf = block_of(0);
     // Single reads, one that reads on from another and so ahead, a sensitive
     // one, a write over what is kept, a discard and a flush.
-    for lba in [8u64, 20, 24] {
+    for lba in [8, far + 20, far + 24] {
         cache.read_blocks(lba, &mut buf).unwrap();
     }
     cache
-        .read_blocks_with_class(24, &mut buf, BufferClass::Sensitive)
+        .read_blocks_with_class(far + 24, &mut buf, BufferClass::Sensitive)
         .unwrap();
     cache.write_blocks(8, &block_of(7)).unwrap();
-    cache.discard(24, 1).unwrap();
+    cache.discard(far + 24, 1).unwrap();
     cache.flush().unwrap();
     assert_eq!(*taken.borrow(), 7, "every operation went to the disk");
     cache.read_blocks(8, &mut buf).unwrap();
@@ -639,7 +640,8 @@ fn memory_can_be_taken_back_while_the_disk_is_waited_on() {
         block_of(7),
         "read back from the disk, not a stale copy"
     );
-    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
+    let stretch = (1 << STRETCH_SHIFT) / PAGE_SIZE * PAGE_COST;
+    assert_eq!(cache.accounting().total_bytes(), stretch, "what it brought");
 }
 
 /// What a request was allowed to keep before it waited for the disk stands
@@ -1364,12 +1366,16 @@ fn a_prefetched_block_is_served_from_cache_not_the_device() {
 
 /// A scattered read costs the page its block lies in, in one command: a page is
 /// what a block of it costs the cache, and what it costs an SD card is hardly more.
-/// Only a read that goes on from another is read ahead of.
+/// Only a read that goes on from another is read ahead of, and only one near another
+/// brings what lies about it.
 #[test]
 fn a_scattered_read_brings_its_page_and_no_more() {
-    let (store, mut cache) = roomy_cached();
-    // Blocks 3 and 1 share a page.
-    for lba in [10u64, 3, 40, 1, 99] {
+    let far = NEAR + PER_STRETCH;
+    let (store, disk) = MemDisk::with_geometry(BS, 4 * far);
+    let mut cache =
+        BlockCache::new(disk, BOOT_DISK_OWNER, roomy_budget(), unpressured(), sink()).unwrap();
+    // Two of them share a page.
+    for lba in [far + 10, 3, 2 * far + 40, 1, 3 * far + 99] {
         let mut buf = block_of(0);
         cache.read_blocks(lba, &mut buf).unwrap();
         let at = usize::try_from(lba).unwrap() * BS as usize;
@@ -1397,6 +1403,137 @@ fn a_wide_read_brings_only_what_it_asked_for() {
     assert_eq!(brought(3, wide), wide, "read on its own");
     assert_eq!(brought(3 + wide, wide), wide, "on from another");
     assert!(brought(3 + 2 * wide, narrow) > narrow);
+}
+
+/// The blocks of one stretch of the test disk, and how many away is near.
+const PER_STRETCH: u64 = (1 << STRETCH_SHIFT) / BS as u64;
+const NEAR: u64 = NEAR_BYTES / BS as u64;
+
+/// An ask of the page at `start` that nothing was read on from.
+fn asked(start: u64) -> Stream {
+    Stream {
+        start,
+        tail: start + PER_PAGE,
+        window: 0,
+    }
+}
+
+/// What a filesystem reads one node at a time, each below the last, costs a command a
+/// stretch and not one a node, and no more than two where it is read in no order at all.
+///
+/// Regression: only reads that climbed were read ahead of, and the maps of a volume are
+/// laid from its end down: seven in ten of the commands a program's start cost were for
+/// one node of them each.
+#[test]
+fn maps_read_a_node_at_a_time_cost_a_command_a_stretch() {
+    let stretches = 6;
+    let nodes = stretches * PER_STRETCH / 8;
+    let down = commands_for(
+        stretches * PER_STRETCH,
+        (0..nodes).rev().map(|node| (node * 8 + 3, 1)),
+    );
+    // A stride no stretch holds twice in a row, over every node.
+    let strewn = commands_for(
+        stretches * PER_STRETCH,
+        (0..nodes).map(|node| (node * 19 % nodes * 8 + 3, 1)),
+    );
+    assert_eq!(down, 1 + stretches, "the first on its own");
+    assert!(strewn <= 2 * stretches, "{strewn} commands");
+}
+
+/// A miss lies near an ask up to so many blocks away on either side of it, and is then
+/// read with the stretch it lies in, to the disk's end at the most; one further away, or
+/// wider than a page, is not.
+#[test]
+fn a_miss_near_an_ask_is_read_with_its_stretch() {
+    let ask = 4 * PER_STRETCH;
+    let last = ask + PER_PAGE + NEAR - 1;
+    let brought = |lba: u64, blocks: u64| {
+        let (store, disk) = MemDisk::with_geometry(BS, last + 2);
+        let mut cache =
+            BlockCache::new(disk, BOOT_DISK_OWNER, roomy_budget(), unpressured(), sink()).unwrap();
+        cache.read_blocks(ask, &mut block_of(0)).unwrap();
+        let before = store.borrow().bytes_read;
+        let mut buf = vec![0u8; usize::try_from(blocks).unwrap() * BS as usize];
+        cache.read_blocks(lba, &mut buf).unwrap();
+        let at = usize::try_from(lba).unwrap() * BS as usize;
+        assert_eq!(buf, store.borrow().data[at..at + buf.len()]);
+        let read = store.borrow().bytes_read - before;
+        read as u64 / u64::from(BS)
+    };
+    assert_eq!(brought(ask - NEAR, 1), PER_STRETCH);
+    assert_eq!(brought(ask - NEAR - 1, 1), PER_PAGE);
+    assert_eq!(
+        brought(ask + 2 * PER_PAGE, 1),
+        PER_STRETCH,
+        "above it as below"
+    );
+    let end = last + 2;
+    assert_eq!(brought(last, 1), end % PER_STRETCH, "to the disk's end");
+    assert_eq!(brought(last + 1, 1), end % PER_PAGE, "past near");
+    assert_eq!(brought(ask - 64, PER_PAGE), PER_STRETCH, "a page of them");
+    let wide = PER_PAGE + 1;
+    assert_eq!(brought(ask - 64, wide), 2 * PER_PAGE, "more than a page");
+}
+
+/// Only the latest asks are looked near, so reads scattered over a large disk seldom
+/// find one, and what is read about them is not paid for in vain.
+#[test]
+fn only_the_latest_asks_are_looked_near() {
+    let mut streams = Streams::new(CacheBudget::from_backing(1 << 30));
+    let apart = 10 * NEAR;
+    for ask in 0..=NEAR_ASKS as u64 {
+        streams.follow(asked(ask * apart));
+    }
+    assert!(
+        !streams.near(&(PER_PAGE..PER_PAGE + 1), NEAR),
+        "too long ago"
+    );
+    assert!(streams.near(&(apart + PER_PAGE..apart + PER_PAGE + 1), NEAR));
+}
+
+/// What a miss lies near is followed no longer, the miss in its place; a stream being
+/// read ahead of goes on, whatever is read near it.
+#[test]
+fn a_stream_is_read_ahead_of_whatever_is_read_near_it() {
+    let mut streams = Streams::new(budget());
+    let stream = Stream {
+        start: 800,
+        tail: 864,
+        window: 64,
+    };
+    streams.follow(stream);
+    streams.follow(asked(2 * NEAR + 800));
+    assert!(streams.near(&(2 * NEAR + 700..2 * NEAR + 701), 100));
+    assert_eq!(
+        streams.followed.len(),
+        1,
+        "a reader goes from one to the next"
+    );
+    assert!(streams.near(&(700..701), 100));
+    let gone_on = streams.take(&(864..865)).expect("still followed");
+    assert_eq!(gone_on.window, 64);
+}
+
+/// A cache too small to hold a stretch for each stream it follows reads no more than
+/// the pages it is asked for: the rest would be gone before it was wanted.
+#[test]
+fn a_small_cache_reads_nothing_about_a_miss() {
+    let room = STREAMS_LEAST << STRETCH_SHIFT;
+    // The least that gives the cache that much to evict down to.
+    let backing = room.div_ceil(3) * 64;
+    for (backing, brings) in [(backing, PER_STRETCH), (backing - 64, PER_PAGE)] {
+        let budget = CacheBudget::from_backing(backing);
+        assert_eq!(budget.low() >= room, brings == PER_STRETCH);
+        let (store, disk) = MemDisk::with_geometry(BS, 2 * PER_STRETCH);
+        let mut cache =
+            BlockCache::new(disk, BOOT_DISK_OWNER, budget, unpressured(), sink()).unwrap();
+        cache.read_blocks(PER_STRETCH, &mut block_of(0)).unwrap();
+        let before = store.borrow().bytes_read;
+        cache.read_blocks(40, &mut block_of(0)).unwrap();
+        let read = store.borrow().bytes_read - before;
+        assert_eq!(read as u64 / u64::from(BS), brings);
+    }
 }
 
 /// How many times fewer requests a long run makes when interpreted, where one costs a
@@ -1485,6 +1622,7 @@ fn the_stream_read_longest_ago_is_let_go() {
     };
     for tail in 1..=STREAMS_LEAST as u64 {
         streams.follow(Stream {
+            start: tail * 100 - 8,
             tail: tail * 100,
             window: tail,
         });
@@ -1493,13 +1631,11 @@ fn the_stream_read_longest_ago_is_let_go() {
     let first = streams.take(&(95..110)).expect("followed");
     assert_eq!((first.tail, first.window), (100, 1));
     streams.follow(Stream {
+        start: 95,
         tail: 110,
         window: 64,
     });
-    streams.follow(Stream {
-        tail: 5000,
-        window: 0,
-    });
+    streams.follow(asked(4992));
     assert_eq!(ends(&streams), [300, 400, 500, 600, 700, 800, 110, 5000]);
     assert!(streams.take(&(100..110)).is_none(), "it has moved on");
     assert!(streams.take(&(111..120)).is_none(), "past where it ended");
@@ -1518,8 +1654,9 @@ fn as_many_streams_are_followed_as_the_cache_holds_windows_of() {
     assert_eq!(most(1 << 30), windows);
     assert_eq!(most(1 << 40), STREAMS_MOST);
     let mut none = tairix_fuzzseed::meter::refusing_above(0, || Streams::new(gibibyte));
-    none.follow(Stream { tail: 8, window: 0 });
+    none.follow(asked(0));
     assert!(none.take(&(8..9)).is_none());
+    assert!(!none.near(&(8..9), 1), "nor is anything near one");
 }
 
 /// A read the cache cannot hold is nothing's to go on from: what it read went to its
@@ -1600,13 +1737,13 @@ fn readahead_falls_back_to_the_exact_span_when_the_coalesced_read_faults() {
     }
 }
 
-/// A device with one unreadable block: any read covering it fails, as a
-/// scratched disc's does, and every such attempt is counted.
-struct OneBadBlock {
+/// A device with unreadable blocks: any read covering one fails, as a scratched
+/// disc's does, and every such attempt is counted.
+struct BadBlocks {
     store: Rc<RefCell<Store>>,
     geo: BlockGeometry,
-    bad: u64,
-    /// How many reads of it fail before it is read after all, and what they answer.
+    bad: Vec<u64>,
+    /// How many reads of one fail before it is read after all, and what they answer.
     fails: (u32, DriverError),
     attempts_on_bad: Rc<RefCell<u32>>,
 }
@@ -1614,19 +1751,19 @@ struct OneBadBlock {
 /// A block that is never read.
 const SCRATCHED: (u32, DriverError) = (u32::MAX, DriverError::MediumError);
 
-/// What a cache over a disk with one bad block is watched by: the disk's store, and the
-/// reads that met the block.
+/// What a cache over a disk with bad blocks is watched by: the disk's store, and the
+/// reads that met one.
 type Watched = (Rc<RefCell<Store>>, Rc<RefCell<u32>>);
 
-impl OneBadBlock {
-    /// A cache over a disk of `blocks` whose block `bad` [fails](Self::fails) so.
-    fn cached(blocks: u64, bad: u64, fails: (u32, DriverError)) -> (Watched, BlockCache<Self>) {
+impl BadBlocks {
+    /// A cache over a disk of `blocks` whose blocks `bad` [fail](Self::fails) so.
+    fn cached(blocks: u64, bad: &[u64], fails: (u32, DriverError)) -> (Watched, BlockCache<Self>) {
         let (store, disk) = MemDisk::with_geometry(BS, blocks);
         let attempts_on_bad = Rc::new(RefCell::new(0));
         let disk = Self {
             store: Rc::clone(&store),
             geo: disk.geo,
-            bad,
+            bad: bad.to_vec(),
             fails,
             attempts_on_bad: Rc::clone(&attempts_on_bad),
         };
@@ -1636,7 +1773,7 @@ impl OneBadBlock {
     }
 }
 
-impl Block for OneBadBlock {
+impl Block for BadBlocks {
     fn geometry(&self) -> Result<BlockGeometry, DriverError> {
         Ok(self.geo)
     }
@@ -1646,7 +1783,7 @@ impl Block for OneBadBlock {
         let span = (buf.len() / bs) as u64;
         let mut store = self.store.borrow_mut();
         store.reads += 1;
-        if (lba..lba + span).contains(&self.bad) {
+        if self.bad.iter().any(|bad| (lba..lba + span).contains(bad)) {
             let mut attempts = self.attempts_on_bad.borrow_mut();
             *attempts += 1;
             if *attempts <= self.fails.0 {
@@ -1670,7 +1807,7 @@ impl Block for OneBadBlock {
 #[test]
 fn a_stream_nearing_a_bad_block_reads_it_once_ahead_not_once_per_request() {
     let (blocks, bad) = (256, 20);
-    let ((_, attempts_on_bad), mut cache) = OneBadBlock::cached(blocks, bad, SCRATCHED);
+    let ((_, attempts_on_bad), mut cache) = BadBlocks::cached(blocks, &[bad], SCRATCHED);
     for lba in 0..blocks {
         let mut buf = block_of(0);
         assert_eq!(
@@ -1687,28 +1824,45 @@ fn a_stream_nearing_a_bad_block_reads_it_once_ahead_not_once_per_request() {
 }
 
 /// A stretch the disk failed to read ahead of once is read ahead of again the next time
-/// through it: a fault that passed is not held against it for good.
+/// through it, as on a disk that never failed: a fault that passed is not held against
+/// it for good.
 #[test]
 fn a_stretch_that_failed_once_is_read_ahead_of_again() {
     let blocks = 1024 / SPARING as u64;
     let once = (1, DriverError::TransferCorrupted);
-    let ((store, attempts), mut cache) = OneBadBlock::cached(blocks, 20, once);
-    let mut commands = || {
-        let before = store.borrow().reads;
-        for lba in 0..blocks {
-            cache.read_blocks(lba, &mut block_of(0)).unwrap();
-        }
-        cache.forget(0, store.borrow().data.len());
-        store.borrow().reads - before
+    let twice_through = |bad: &[u64]| {
+        let ((store, met), mut cache) = BadBlocks::cached(blocks, bad, once);
+        [(); 2].map(|()| {
+            let before = store.borrow().reads;
+            for lba in 0..blocks {
+                cache.read_blocks(lba, &mut block_of(0)).unwrap();
+            }
+            cache.forget(0, store.borrow().data.len());
+            (store.borrow().reads - before, *met.borrow())
+        })
     };
-    let (sound, _) = stream_whole_disk(BS, blocks);
-    assert!(commands() > sound, "the fault costs the run that meets it");
-    assert_eq!(
-        *attempts.borrow(),
-        2,
-        "read ahead into it, and then up to it"
-    );
-    assert_eq!(commands(), sound);
+    let [(first, _), (again, _)] = twice_through(&[]);
+    let [(meeting_it, met), (after_it, _)] = twice_through(&[20]);
+    assert!(meeting_it > first, "the fault costs the run that meets it");
+    assert_eq!(met, 2, "read ahead into it, and then up to it");
+    assert_eq!(after_it, again);
+}
+
+/// A stretch the disk failed is remembered for as long as reads go to and fro between
+/// it and another it failed: each bad block is met once for its stretch and once for
+/// itself.
+#[test]
+fn stretches_with_bad_blocks_are_each_met_once() {
+    let bad = [1, 3].map(|stretch| stretch * PER_STRETCH + 20);
+    let ((_, attempts), mut cache) = BadBlocks::cached(4 * PER_STRETCH, &bad, SCRATCHED);
+    for node in 0..PER_STRETCH / 8 {
+        for stretch in [1, 3] {
+            let lba = stretch * PER_STRETCH + node * 8 + 4;
+            let read = cache.read_blocks(lba, &mut block_of(0));
+            assert_eq!(read.is_err(), bad.contains(&lba), "block {lba}");
+        }
+    }
+    assert_eq!(*attempts.borrow(), 4);
 }
 
 /// A block beside a bad one is read, in whatever order the two are asked for, and the
@@ -1717,7 +1871,7 @@ fn a_stretch_that_failed_once_is_read_ahead_of_again() {
 fn a_block_beside_a_bad_one_is_read() {
     let bad = 3;
     for order in [[2u64, 5, bad], [5, bad, 2], [bad, 2, 5]] {
-        let ((_, attempts_on_bad), mut cache) = OneBadBlock::cached(64, bad, SCRATCHED);
+        let ((_, attempts_on_bad), mut cache) = BadBlocks::cached(64, &[bad], SCRATCHED);
         for lba in order {
             let read = cache.read_blocks(lba, &mut block_of(0));
             assert_eq!(read.is_err(), lba == bad, "block {lba} in {order:?}");
@@ -1737,7 +1891,7 @@ fn a_disk_that_is_gone_is_asked_once() {
         (DriverError::DeviceFault, 2),
         (DriverError::TimedOut, 2),
     ] {
-        let ((_, attempts), mut cache) = OneBadBlock::cached(64, 3, (u32::MAX, error));
+        let ((_, attempts), mut cache) = BadBlocks::cached(64, &[3], (u32::MAX, error));
         assert_eq!(cache.read_blocks(3, &mut block_of(0)), Err(error));
         assert_eq!(*attempts.borrow(), times, "{error:?}");
     }

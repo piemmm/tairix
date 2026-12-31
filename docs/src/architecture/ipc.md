@@ -79,6 +79,21 @@ kernel records and the driver cannot change, so a storage driver compromised
 by a hostile disk cannot take the clock or the RAID registry, nor an encoder
 the display engine's rendezvous (encoders are `display_encoder`).
 
+## Ports named for a process
+
+Most ports are a process's own mailbox: an application's window events, a mixer's
+or a network stack's wakes from each device's driver, a session's word from the
+login authority. Each protocol names them for the process that binds them
+(`tairix_abi::ipc::ProcessPorts`): the protocol's tag, the binder's pid and a slot,
+which tile the word, so a peer works the id out from the pid the kernel attests and
+the binder asks for no privilege.
+
+A pid is no secret, so anybody could work such an id out and bind it first, taking
+the wakes meant for its namesake or keeping it from having any. `port_bind`
+therefore refuses an id named for another process `PermissionDenied`
+(`ipc::port_namesake`), whatever the caller holds, and a port drawn at random
+(`tairix_rt::PrivatePort`) skips those ids.
+
 ## Per-sender lanes
 
 Ports and call endpoints are reached by many senders at once, so each keeps

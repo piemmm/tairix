@@ -100,6 +100,28 @@ fn successors_and_predecessors_cross_empty_subtrees_at_every_level() {
     assert_eq!(tree.prev(u64::MAX).map(|(at, ())| at), Some(u64::MAX - 1));
 }
 
+#[test]
+fn the_keys_held_below_one_are_counted_across_leaves_and_gaps() {
+    let mut tree: RadixTree<()> = RadixTree::new();
+    assert_eq!(tree.count_below(70, 8), 0, "an empty tree");
+    for key in (0..3).chain(60..130).chain([200, u64::MAX]) {
+        tree.try_insert(key, ()).unwrap();
+    }
+    assert_eq!(tree.count_below(130, 130), 73, "all from the first key up");
+    assert_eq!(tree.count_below(130, u64::MAX), 73, "and no key before it");
+    assert_eq!(tree.count_below(130, 69), 69, "no further down than asked");
+    assert_eq!(tree.count_below(130, 0), 0);
+    assert_eq!(tree.count_below(129, 1), 1, "nor the key itself");
+    assert_eq!(tree.count_below(131, 2), 1, "a gap is passed over");
+    assert_eq!(tree.count_below(61, 60), 3, "one on each side of it");
+    assert_eq!(tree.count_below(64, 4), 4, "up to a leaf's end");
+    assert_eq!(tree.count_below(68, 4), 4, "from a leaf's start");
+    assert_eq!(tree.count_below(0, 100), 0);
+    assert_eq!(tree.count_below(500, 299), 0, "leaves that are not there");
+    assert_eq!(tree.count_below(500, 300), 1);
+    assert_eq!(tree.count_below(u64::MAX, u64::MAX), 74, "over every level");
+}
+
 /// A predecessor found in an earlier slot of the top level is that slot's
 /// greatest key: every digit below the top's, all sixty bits of them.
 #[test]
@@ -290,6 +312,10 @@ fn every_operation_agrees_with_an_ordered_map() {
             tree.next_tagged(probe, DIRTY).map(|(k, _)| k),
             model.range(probe..).find(|(_, &(_, t))| t).map(|(&k, _)| k)
         );
+        for (near, within) in [(key, 70), (key.saturating_add(1), 1), (probe, probe >> 3)] {
+            let held = model.range(near.saturating_sub(within)..near).count();
+            assert_eq!(tree.count_below(near, within), held as u64, "{near:#x}");
+        }
     }
     assert!(tree
         .iter()

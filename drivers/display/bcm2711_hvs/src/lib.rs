@@ -34,7 +34,9 @@ pub use engine::{pipe_limits, Engine, Parts, Record, OUTPUTS_MAX};
 pub use hvs::Output;
 pub use valve::{Load, ValveKind};
 
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, EXACT_BIND_PRIORITY,
+};
 use tairix_vcmailbox::{DISPLAY_ENGINE_KEY, ENGINE_OUTPUTS};
 
 /// The capabilities the engine runs with, which its signed manifest requests:
@@ -52,13 +54,11 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
 ];
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table, the one source its signed manifest and
 /// the autoload match are built from: the HVS node, the device the mailbox
 /// service admits the takeover notice for.
-pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(BIND_PRIORITY, DISPLAY_ENGINE_KEY)];
+pub const BIND_KEYS: &[DriverBindKey] =
+    &[DriverBindKey::new(EXACT_BIND_PRIORITY, DISPLAY_ENGINE_KEY)];
 
 /// The HDMI-feeding pixel valves, as the BCM2711 wires them: each a named
 /// window on the engine's node, reading its HVS output, feeding the encoder

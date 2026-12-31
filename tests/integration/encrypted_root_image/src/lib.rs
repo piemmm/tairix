@@ -268,7 +268,8 @@ fn build_system_partition(
             64,
             Keying::Plaintext,
             &mut FixtureEntropy { next: 3 },
-        )?;
+        )?
+        .for_author()?;
         let root = fs.root();
         let dir = NodeSecurity::created(NodeKind::Directory, 0, 0);
         let security = fs.create(root, b"Security", NodeKind::Directory, &dir)?;
@@ -297,12 +298,19 @@ impl tairix_syshelp::SystemVolume for SystemVolume {
         matches!(error, DriverError::NoSpace)
     }
 
+    fn folder(&mut self, components: &[&[u8]]) -> Result<(), DriverError> {
+        root_image::plant_nested_folder(&mut self.fs, self.root, components).map(|_| ())
+    }
+
     fn plant(&mut self, components: &[&[u8]], bytes: &[u8]) -> Result<(), DriverError> {
         root_image::plant_nested_file(&mut self.fs, self.root, components, bytes)
     }
 
-    fn finish(mut self) -> Result<Vec<u8>, DriverError> {
-        self.fs.flush()?;
+    fn settle(&mut self) -> Result<(), DriverError> {
+        self.fs.flush()
+    }
+
+    fn finish(self) -> Result<Vec<u8>, DriverError> {
         Ok(self.fs.into_block()?.store)
     }
 }

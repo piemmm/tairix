@@ -40,11 +40,19 @@ pub trait AudioChannelTransport {
     /// The transport's typed [`Errno`] — a destroyed endpoint, an oversize
     /// message, or a reply larger than `reply`.
     fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno>;
+
+    /// The port the driver sends its notifies to, which is this channel's for as
+    /// long as it is held.
+    fn notify_endpoint(&self) -> u64;
 }
 
 impl AudioChannelTransport for alloc::boxed::Box<dyn AudioChannelTransport> {
     fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
         (**self).call(request, reply)
+    }
+
+    fn notify_endpoint(&self) -> u64 {
+        (**self).notify_endpoint()
     }
 }
 
@@ -57,6 +65,11 @@ impl<T: AudioChannelTransport> AudioChannelClient<T> {
     /// Wrap `transport` as a device-channel client.
     pub const fn new(transport: T) -> Self {
         Self { transport }
+    }
+
+    /// The port the driver sends its notifies to.
+    pub fn notify_endpoint(&self) -> u64 {
+        self.transport.notify_endpoint()
     }
 
     /// What the device is, and how many endpoints it presents.
@@ -183,13 +196,14 @@ impl<T: AudioChannelTransport> AudioChannelClient<T> {
         )
     }
 
-    /// Name the port the driver tells of a change to any endpoint's
+    /// Have the driver tell the channel's port of a change to any endpoint's
     /// connector.
     ///
     /// # Errors
     ///
     /// A transport failure, or the driver's typed refusal.
-    pub fn watch(&mut self, notify_endpoint: u64) -> Result<(), Errno> {
+    pub fn watch(&mut self) -> Result<(), Errno> {
+        let notify_endpoint = self.notify_endpoint();
         self.exchange(
             AudioChannelRequest::Watch { notify_endpoint },
             decode_status_reply,

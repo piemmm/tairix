@@ -69,18 +69,18 @@ use crate::menu::{
 };
 use crate::shell::{SettleWork, Timed};
 use crate::{
-    deliver_pending_open, desktop_info, drop_is_noteworthy, load_cursor_theme, load_icon_set,
-    load_library, load_programs, maybe_send_seat_report, open_tray, picker_cells, resolve_launch,
-    resolve_library_icons, resolve_window_identities, serve_switchboard_request,
+    deliver_pending_open, desktop_info, drop_is_noteworthy, is_installed, load_cursor_theme,
+    load_icon_set, load_installed, load_library, maybe_send_seat_report, open_tray, picker_cells,
+    resolve_launch, resolve_library_icons, resolve_window_identities, serve_switchboard_request,
     tool_move_abandoned_event, tool_move_event, AppBarService, AppGroup, ArtworkFileReader,
     BundleIndex, DesktopSession, DesktopShell, DocumentRelay, FrameContent, FramePacer,
     FrameReportGate, Handover, InputSource, Launch, LaunchHost, LaunchTable, LaunchTarget,
-    LockOutcome, OwnerBundleGate, OwnerWindow, PresentedOwners, ScreenFade, ScreenLock,
-    SessionFileReader, SessionInputResponse, SessionInputRouter, SessionWindows, ShellOutcome,
-    ShellWindowHost, Stopped, SwitchboardMailbox, SwitchboardOutcome, SwitchboardRefusal,
-    SwitchboardServe, TaskBridge, TaskbarPresenter, UnlockAnswer, UnlockAsk, DESKTOP_REVEALED,
-    DESKTOP_REVEALED_MESSAGE, DESKTOP_SESSION_RANGE_END, DESKTOP_SESSION_RANGE_START, MAX_BAR_APPS,
-    MIN_FRAME_REPORT_INTERVAL_NS,
+    LockOutcome, OwnerBundleGate, OwnerWindow, Paper, PresentedOwners, Programs, ScreenFade,
+    ScreenLock, SessionFileReader, SessionInputResponse, SessionInputRouter, SessionWindows,
+    ShellOutcome, ShellWindowHost, Stopped, SwitchboardMailbox, SwitchboardOutcome,
+    SwitchboardRefusal, SwitchboardServe, TaskBridge, TaskbarPresenter, UnlockAnswer, UnlockAsk,
+    DESKTOP_REVEALED, DESKTOP_REVEALED_MESSAGE, DESKTOP_SESSION_RANGE_END,
+    DESKTOP_SESSION_RANGE_START, MAX_BAR_APPS, MIN_FRAME_REPORT_INTERVAL_NS,
 };
 use tairix_svg::font::NoFonts;
 use tairix_window::WindowSizing;
@@ -733,6 +733,16 @@ fn open_library(taskbar: &mut tairix_taskbar::Taskbar) {
     assert!(taskbar.library().is_open());
 }
 
+/// Hand `shell`'s bar the program library `catalog` and show it, as the serve
+/// loop does one that has landed.
+fn hand_library(shell: &mut DesktopShell, comp: &mut Compositor, catalog: Catalog) {
+    shell
+        .session_mut()
+        .taskbar_mut()
+        .set_library_catalog(catalog);
+    shell.present(comp);
+}
+
 /// Open the popup by pressing the Library button on a shell that has
 /// presented its bar, asserting it opened.
 ///
@@ -1029,7 +1039,7 @@ fn sweeping_the_bar_repaints_the_controls_crossed_and_never_the_strip() {
 fn a_launch_through_the_launcher_costs_its_footprint_twice_and_one_page() {
     let mut shell = shell();
     let mut comp = compositor();
-    shell.set_library(&mut comp, office_and_games());
+    hand_library(&mut shell, &mut comp, office_and_games());
     shell
         .session_mut()
         .set_accessibility(tairix_theme::Accessibility {
@@ -1062,8 +1072,9 @@ fn a_launch_through_the_launcher_costs_its_footprint_twice_and_one_page() {
     );
     assert!(opened <= area(footprint));
 
-    shell.set_library(&mut comp, office_and_games());
-    shell.set_library_facts(alloc::collections::BTreeMap::new());
+    let taskbar = shell.session_mut().taskbar_mut();
+    taskbar.set_library_catalog(office_and_games());
+    taskbar.set_library_facts(alloc::collections::BTreeMap::new());
     shell.set_library_running(&mut comp, alloc::collections::BTreeSet::new());
     shell.present(&mut comp);
     assert!(
@@ -2649,7 +2660,7 @@ fn sync_theme_relays_a_programmatic_switch_to_the_compositor() {
 fn a_change_of_motion_alone_composes_nothing_and_restyles_nothing() {
     let mut shell = shell();
     let mut comp = compositor();
-    shell.set_library(&mut comp, office_and_games());
+    hand_library(&mut shell, &mut comp, office_and_games());
     shell.present(&mut comp);
     comp.composite();
     let (epoch, style) = (comp.chrome_epoch(), shell.style_generation());
@@ -8382,17 +8393,13 @@ fn library_host(overlay: Option<&str>) -> tairix_appdata::fake::FakeService {
     }
 }
 
-/// The catalogue, the associations, and the attested-identity index arrive as
-/// one snapshot, read on the worker rather than on the click that opens the
-/// launcher.
-///
-/// The bundles are **discovered**, not taken from the catalogue: an installed
-/// bundle nobody listed in the program library still declares its file types
-/// and still names itself on the icon bar, and a catalogue row naming a bundle
-/// that is not installed contributes nothing rather than being offered on a
-/// guess.
+/// The bundles are **discovered**, not taken from the program library: an
+/// installed bundle nobody listed there still declares its file types and still
+/// names itself on the icon bar, and a row naming a bundle that is not installed
+/// contributes nothing. Nor is the library read by the walk, which is long: the
+/// two are read apart so neither waits for the other.
 #[test]
-fn load_programs_walks_the_installed_stores_rather_than_the_catalogue() {
+fn the_walk_finds_what_is_installed_whatever_the_library_lists() {
     let machine_conf = "os.tairix.editor.name = Editor\nos.tairix.editor.bundle = /System/Applications/editor.app\nos.tairix.editor.category = Office\nos.tairix.ghost.name = Ghost\nos.tairix.ghost.bundle = /System/Applications/ghost.app\nos.tairix.ghost.category = Office\n";
     let mut reader = MemoryAssets::default()
         .with(LIBRARY_PATH, machine_conf.as_bytes())
@@ -8400,16 +8407,14 @@ fn load_programs_walks_the_installed_stores_rather_than_the_catalogue() {
             "/System/Applications/editor.app/AppInfo",
             &manifest_fixture(EDITOR_ID, "Editor", None),
         )
-        // Installed but uncatalogued: it used to contribute nothing at all.
         .with(
             "/System/Applications/view.app/AppInfo",
             &manifest_fixture("os.tairix.view", "View", None),
         );
-    let mut host = library_host(None);
 
-    let programs = load_programs(&mut reader, &mut host, None);
-    assert_eq!(programs.catalog.len(), 2);
-    assert!(programs.warnings.is_empty(), "{:?}", programs.warnings);
+    let programs = load_installed(&reader, None);
+    assert_eq!(programs.warning, None);
+    assert_eq!(reader.reads(LIBRARY_PATH), 0);
 
     let mut claimed: Vec<&str> = programs
         .associations
@@ -8440,11 +8445,72 @@ fn load_programs_walks_the_installed_stores_rather_than_the_catalogue() {
         None,
         "a catalogue row with no installed bundle attributes nothing"
     );
+    let manifest = "/System/Applications/editor.app/AppInfo";
+    assert_eq!(reader.reads(manifest), 1, "one read per installed bundle");
+
+    let library = load_library(&mut reader, &mut library_host(None));
+    assert_eq!(library.catalog.len(), 2);
     assert_eq!(
-        reader.reads("/System/Applications/editor.app/AppInfo"),
+        reader.reads(manifest),
         1,
-        "one read per installed bundle, not one per gesture"
+        "nor does the library read a bundle"
     );
+}
+
+/// A store that cannot be listed has the desktop act on nothing the walk found
+/// before it, and say so; a component asked of alone answers as the walk would.
+#[test]
+fn a_refused_walk_finds_nothing_and_one_bundle_can_be_asked_of_alone() {
+    const VIEW: &str = "/System/Applications/view.app";
+    let installed = MemoryAssets::default()
+        .with(
+            &format!("{VIEW}/AppInfo"),
+            &manifest_fixture("os.tairix.view", "View", None),
+        )
+        .with("/System/Applications/torn.app/AppInfo", b"not a manifest");
+    let walk = load_installed(&installed, None).bundles;
+    assert!(walk.identity_of(VIEW).is_some());
+    assert!(is_installed(&installed, VIEW));
+    for absent in [
+        "/System/Applications/torn.app",
+        "/System/Applications/no.app",
+    ] {
+        assert!(walk.identity_of(absent).is_none(), "{absent}");
+        assert!(!is_installed(&installed, absent), "{absent}");
+    }
+
+    let refused = load_installed(&installed.with_unlistable("/System/Services"), None);
+    let warning = refused.warning.expect("the refusal is stated");
+    assert!(warning.contains("could not be listed"), "{warning}");
+    assert!(refused.associations.is_empty() && refused.bundles.identity_of(VIEW).is_none());
+}
+
+/// What a program may ask of the desktop is judged by its manifest, so one opened
+/// from the library before the installed bundles are known is started when they
+/// are: once, however often it was pressed meanwhile, and whatever the walk found.
+#[test]
+fn a_program_opened_before_the_walk_lands_is_started_when_it_does() {
+    let entry = |name: &str| EntryId::new(&format!("os.tairix.{name}")).expect("id");
+    let walk = || load_installed(&MemoryAssets::default(), None);
+    let mut programs = Programs::new();
+    for name in ["write", "chess", "write"] {
+        assert_eq!(programs.open(entry(name)), None);
+    }
+    assert!(programs.take_opened().is_empty() && !programs.take_adopted());
+    assert!(programs.known().is_none());
+
+    assert_eq!(programs.adopt(walk()), None);
+    assert!(
+        programs.take_adopted(),
+        "a slot no bundle names is told so by the walk's end"
+    );
+    assert!(programs.known().is_some_and(<[_]>::is_empty));
+    assert_eq!(programs.take_opened(), [entry("write"), entry("chess")]);
+    assert!(programs.take_opened().is_empty());
+    assert_eq!(programs.open(entry("write")), Some(entry("write")));
+
+    assert_eq!(programs.adopt(walk()), None);
+    assert!(!programs.take_adopted(), "it found what was known");
 }
 
 /// A running service is a process whose window takes a slot and a title band
@@ -8455,7 +8521,7 @@ fn load_programs_walks_the_installed_stores_rather_than_the_catalogue() {
 #[test]
 fn the_service_store_names_its_bundles_identities_and_no_file_types() {
     const SWITCHBOARD: &str = "/System/Services/switchboard.app";
-    let mut reader = MemoryAssets::default()
+    let reader = MemoryAssets::default()
         .with(
             &format!("{SWITCHBOARD}/AppInfo"),
             &iconless_manifest_fixture("os.tairix.switchboard", "Switchboard"),
@@ -8468,10 +8534,9 @@ fn the_service_store_names_its_bundles_identities_and_no_file_types() {
             "/System/Applications/view.app/AppInfo",
             &manifest_fixture("os.tairix.view", "View", None),
         );
-    let mut host = library_host(None);
 
-    let programs = load_programs(&mut reader, &mut host, Some("/Users/ada"));
-    assert!(programs.warnings.is_empty(), "{:?}", programs.warnings);
+    let programs = load_installed(&reader, Some("/Users/ada"));
+    assert_eq!(programs.warning, None);
     assert_eq!(
         programs.bundles.path_of(&attested("os.tairix.switchboard")),
         Some(SWITCHBOARD),
@@ -8573,12 +8638,12 @@ fn load_library_merges_the_machine_store_and_the_published_overlay() {
 }
 
 #[test]
-fn shell_set_library_hands_catalog_to_popup_and_refreshes_open_one() {
+fn an_open_launcher_shows_the_library_and_the_facts_that_land_under_it() {
     let mut shell = shell();
     let mut comp = compositor();
 
     let cat1 = catalog(&[("write", "Write", LibraryCategory::Office)]);
-    shell.set_library(&mut comp, cat1);
+    hand_library(&mut shell, &mut comp, cat1);
     assert_eq!(shell.session().taskbar().library().catalog().len(), 1);
 
     // Open popup.
@@ -8599,13 +8664,26 @@ fn shell_set_library_hands_catalog_to_popup_and_refreshes_open_one() {
 
     // Refresh in place.
     let cat2 = office_and_games();
-    shell.set_library(&mut comp, cat2);
+    hand_library(&mut shell, &mut comp, cat2);
     assert_eq!(shell.session().taskbar().library().catalog().len(), 3);
     assert!(
         shell.session().taskbar().library().is_open(),
         "popup stays open"
     );
     assert_eq!(listed(&shell), 3, "and lists what was handed over");
+
+    comp.composite();
+    let write = EntryId::new("os.tairix.write").expect("id");
+    let facts = tairix_taskbar::AppIdentity {
+        purpose: Some(String::from("Writes letters")),
+        ..tairix_taskbar::AppIdentity::default()
+    };
+    shell
+        .session_mut()
+        .taskbar_mut()
+        .set_library_facts(alloc::collections::BTreeMap::from([(write, facts)]));
+    shell.present(&mut comp);
+    assert!(comp.has_damage(), "facts landing alone are drawn");
 }
 
 #[test]
@@ -9135,6 +9213,38 @@ fn the_bar_settles_only_once_it_is_revealed_and_holding_its_resolved_pictures() 
     assert_eq!(settled, 1, "revealed, seated, and resolved");
     service.report_settled(true, || settled += 1);
     assert_eq!(settled, 1, "and said once");
+}
+
+/// A slot that appears before the installed bundles have been walked wears the
+/// glyph of a process nobody vouches for, and changes once the walk names its
+/// bundle: the bar settles only on what the walk leaves it, which for a process no
+/// bundle claims, or a walk that was refused, is that glyph.
+#[test]
+fn a_bar_slot_no_walk_has_named_yet_has_not_settled() {
+    let owner = window_owner(1);
+    let mut service = AppBarService::new();
+    service
+        .declare(owner, &app_bar(AppBarClick::Open))
+        .expect("declared");
+    let refused = load_installed(
+        &MemoryAssets::default().with_unlistable("/System/Services"),
+        None,
+    );
+    assert!(refused.warning.is_some());
+    with_artwork_over(MemoryAssets::default(), |resolver, cache| {
+        let mut settles_on = |index: &BundleIndex| {
+            let strip = service.strip(&NO_WINDOWS, |_| None, index);
+            let _ = service.slots(&strip, (&mut *resolver, &mut *cache, 24));
+            let mut settled = false;
+            service.report_settled(true, || settled = true);
+            settled
+        };
+        assert!(
+            !settles_on(&BundleIndex::new()),
+            "the walk is still to come"
+        );
+        assert!(settles_on(&refused.bundles), "nothing more is coming");
+    });
 }
 
 #[test]
@@ -15016,7 +15126,7 @@ fn the_launcher_has_its_icons_before_it_is_first_drawn() {
     let mut comp = compositor();
     let mut shell = shell();
     let desk = deferred_artwork(&mut shell);
-    shell.set_library(&mut comp, cat);
+    hand_library(&mut shell, &mut comp, cat);
     shell.warm_icon_artwork(&comp);
 
     // The desktop has the catalog, so the decoder is asked for the whole set
@@ -15453,7 +15563,7 @@ fn install_wallpaper(
     backdrop: Backdrop,
     paper: Option<tairix_wm::Surface>,
 ) {
-    shell.set_wallpaper(paper, backdrop, WALLPAPER_AT_NS);
+    shell.set_wallpaper(paper.map(Paper::new), backdrop, WALLPAPER_AT_NS);
     let span = backdrop_span_ns(shell);
     shell.advance_backdrop(comp, WALLPAPER_AT_NS + span);
 }
@@ -15623,7 +15733,11 @@ fn a_wallpaper_arriving_over_the_backdrop_colour_fades_up_into_it() {
 
     let mut paper = Surface::new(640, 480).expect("a screen-sized wallpaper");
     paper.fill_rect(0, 0, 640, 480, Color::rgb(200, 100, 50));
-    shell.set_wallpaper(Some(paper), desktop.settings().backdrop, WALLPAPER_AT_NS);
+    shell.set_wallpaper(
+        Some(Paper::new(paper)),
+        desktop.settings().backdrop,
+        WALLPAPER_AT_NS,
+    );
     shell.present_desktop(&mut comp, &desktop);
     comp.composite();
     assert_eq!(
@@ -15690,7 +15804,11 @@ fn one_wallpaper_replacing_another_crossfades_margins_and_all() {
     // margins have somewhere to dissolve to.
     let mut arriving = Surface::new(640, 480).expect("a screen-sized wallpaper");
     arriving.fill_rect(0, 0, 640, 480, Color::rgb(0, 0, 200));
-    shell.set_wallpaper(Some(arriving), desktop.settings().backdrop, WALLPAPER_AT_NS);
+    shell.set_wallpaper(
+        Some(Paper::new(arriving)),
+        desktop.settings().backdrop,
+        WALLPAPER_AT_NS,
+    );
     shell.present_desktop(&mut comp, &desktop);
     let span = backdrop_span_ns(&shell);
     shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span / 2);
@@ -15728,9 +15846,116 @@ fn blue_desktop() -> (DesktopShell, Compositor, Desktop<TreeSource>) {
 
 /// Give it a flat red wallpaper, so a step's mix can be told from either ground.
 fn install_red_paper(shell: &mut DesktopShell, desktop: &Desktop<TreeSource>) {
-    let mut paper = Surface::new(640, 480).expect("a screen-sized wallpaper");
-    paper.fill(Color::rgb(200, 0, 0));
+    let paper = Paper::new(red_picture(640, 480));
     shell.set_wallpaper(Some(paper), desktop.settings().backdrop, WALLPAPER_AT_NS);
+}
+
+fn red_picture(width: u32, height: u32) -> Surface {
+    let mut picture = Surface::new(width, height).expect("a wallpaper");
+    picture.fill(Color::rgb(200, 0, 0));
+    picture
+}
+
+/// The red wallpaper without the layer it would bring, as from a preparer that had no
+/// room to lay one.
+fn red_paper_alone(width: u32, height: u32) -> Paper {
+    let picture = red_picture(width, height);
+    tairix_fuzzseed::meter::refusing_above(1024, || Paper::new(picture))
+}
+
+/// A desktop with a band being dragged from its ground over an icon, whose blue it
+/// leaves for `paper`; `seen` is whether anybody saw the blue.
+fn arriving_over_icons(paper: Paper, seen: bool) -> (DesktopShell, Compositor) {
+    let (mut shell, mut comp, mut desktop) = blue_desktop();
+    let layout = shell.desktop_layout(&comp, &desktop);
+    let (scale, theme) = (comp.scale(), shell.session().active_theme().clone());
+    let modifiers = tairix_input::Modifiers::default();
+    let mut cells = Region::new();
+    let ground = Point::new(500, 300);
+    desktop.press(
+        ground, modifiers, &layout, scale, &theme, 0, None, &mut cells,
+    );
+    desktop.follow_press(
+        centre_of(&layout, 1),
+        true,
+        &layout,
+        scale,
+        &theme,
+        &mut cells,
+    );
+    assert!(desktop.band().is_some() && desktop.selected() == Some(1));
+    shell.present_desktop_area(&mut comp, &desktop, &cells);
+    comp.composite();
+    shell.set_wallpaper(Some(paper), desktop.settings().backdrop, WALLPAPER_AT_NS);
+    if !seen {
+        shell.settle_backdrop();
+    }
+    shell.present_desktop(&mut comp, &desktop);
+    (shell, comp)
+}
+
+/// A wallpaper that brings its layer shows, at every step and whether or not it
+/// dissolves in, exactly what one the desktop laid itself would.
+#[test]
+fn a_layer_the_wallpaper_brought_shows_what_one_laid_here_would() {
+    for seen in [true, false] {
+        for (width, height) in [(640, 480), (320, 200), (700, 500)] {
+            let [brought, laid_here] = [
+                Paper::new(red_picture(width, height)),
+                red_paper_alone(width, height),
+            ]
+            .map(|paper| {
+                let (mut shell, mut comp) = arriving_over_icons(paper, seen);
+                let span = backdrop_span_ns(&shell);
+                [0, 1, 2, 3, 4].map(|quarters| {
+                    shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span * quarters / 4);
+                    comp.composite();
+                    comp.frame().to_vec()
+                })
+            });
+            for (step, (left, right)) in brought.iter().zip(&laid_here).enumerate() {
+                assert!(
+                    left == right,
+                    "{width}x{height}, seen {seen}: step {step} differs"
+                );
+            }
+        }
+    }
+}
+
+/// The loop lays no screenful for a wallpaper that brings its layer: it dissolves in, or
+/// is there, with no room for one.
+///
+/// Regression: a wallpaper landing in a login's fade held one frame up for five frames'
+/// time while a screen-sized layer was made, filled, and copied into.
+#[test]
+fn a_wallpaper_that_brings_its_layer_needs_no_other() {
+    let paper = Paper::new(red_picture(640, 480));
+    let (mut shell, mut comp, desktop) = blue_desktop();
+    shell.set_wallpaper(Some(paper), desktop.settings().backdrop, WALLPAPER_AT_NS);
+    tairix_fuzzseed::meter::refusing_above(640 * 480, || {
+        shell.present_desktop(&mut comp, &desktop);
+    });
+    assert!(!shell.backdrop_settled(), "it dissolves in");
+    let span = backdrop_span_ns(&shell);
+    shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span / 2);
+    comp.composite();
+    let (x, y) = CLEAR_OF_EVERYTHING;
+    let [red, _, blue, _] = frame_pixel(&comp, x, y);
+    assert!(red > 0 && blue > 0, "the mix, got {red} {blue}");
+}
+
+/// A layer a wallpaper brought goes with it: one replaced before the desktop was painted
+/// over it is never shown.
+#[test]
+fn a_layer_goes_with_the_wallpaper_that_brought_it() {
+    let (mut shell, mut comp, desktop) = blue_desktop();
+    install_red_paper(&mut shell, &desktop);
+    install_wallpaper((&mut shell, &mut comp), desktop.settings().backdrop, None);
+    shell.present_desktop(&mut comp, &desktop);
+    comp.composite();
+    let (x, y) = CLEAR_OF_EVERYTHING;
+    assert_eq!(frame_pixel(&comp, x, y)[..3], [0, 0, 200]);
 }
 
 /// The two with the desktop painted over the red, so it is dissolving.
@@ -15888,7 +16113,8 @@ fn a_dissolve_first_painted_part_way_comes_in_at_its_strength() {
 #[test]
 fn a_wallpaper_there_is_no_room_to_dissolve_in_is_simply_there() {
     let (mut shell, mut comp, desktop) = blue_desktop();
-    install_red_paper(&mut shell, &desktop);
+    let alone = red_paper_alone(640, 480);
+    shell.set_wallpaper(Some(alone), desktop.settings().backdrop, WALLPAPER_AT_NS);
     let cell = Region::from(Rect::new(0, 0, 8, 8));
     tairix_fuzzseed::meter::refusing_above(640 * 480, || {
         shell.present_desktop_area(&mut comp, &desktop, &cell);
@@ -20266,9 +20492,15 @@ struct ArrivalSink(RefCell<Vec<Vec<(&'static str, u64)>>>);
 impl Sink for ArrivalSink {
     fn write_event(&self, event: &Event<'_>) {
         let told = event.fields.iter().map(|field| {
-            let key = ["frames", "longest_us", "longest_from_us", "dark_us"]
-                .into_iter()
-                .find(|key| *key == field.key);
+            let key = [
+                "frames",
+                "longest_us",
+                "longest_from_us",
+                "dark_us",
+                "papered_us",
+            ]
+            .into_iter()
+            .find(|key| *key == field.key);
             match (key, &field.value) {
                 (Some(key), FieldValue::UnsignedInt(value)) => (key, *value),
                 _ => panic!("no field of an arrival"),
@@ -20308,9 +20540,29 @@ fn an_arrival_tells_how_long_the_screen_stood_dark_before_it() {
             ("longest_us", span / 1000),
             ("longest_from_us", 0),
             ("dark_us", dark_us),
+            ("papered_us", 0),
         ]
     };
     assert_eq!(*sink.0.borrow(), [told(70_000), told(4_000)]);
+}
+
+/// A wallpaper that came into an arrival already under way is told of by how far in it
+/// came, by that arrival alone.
+#[test]
+fn an_arrival_tells_how_far_into_it_the_wallpaper_came() {
+    let mut comp = compositor();
+    let sink = ArrivalSink::default();
+    let mut fade = arriving(&mut comp);
+    fade.papered(SESSION_START_NS + 195_000_000);
+    for came in [195_000, 0] {
+        let began = SESSION_START_NS + came;
+        fade.presented(began, false, &sink);
+        fade.advance(u64::MAX, &mut comp);
+        fade.presented(began + 1, false, &sink);
+        let told = sink.0.borrow_mut().pop().expect("an arrival");
+        assert_eq!(told.last(), Some(&("papered_us", came)));
+        fade.arrive(SESSION_START_NS, &mut comp);
+    }
 }
 
 /// A theme that reports a zero duration is fully revealed from its first
@@ -20659,9 +20911,9 @@ fn open_owned_window(
 /// the production walk over the real roots and manifests, so a test's attested
 /// identity is matched exactly as a running system matches one.
 fn installed_index(reader: &MemoryAssets) -> BundleIndex {
-    crate::library::installed_bundles(reader, None)
-        .expect("the fixture store walks")
-        .bundles
+    let installed = load_installed(reader, None);
+    assert_eq!(installed.warning, None, "the fixture store walks");
+    installed.bundles
 }
 
 /// The identity the kernel attests for a process running from the bundle
@@ -20737,6 +20989,34 @@ fn a_windows_identity_comes_from_the_bundle_the_kernel_attested() {
     );
 }
 
+/// A window opened before the installed bundles are known cannot be told whose it
+/// is, and is asked about again when they are rather than left bare for good.
+#[test]
+fn a_window_opened_before_the_walk_lands_wears_its_icon_once_it_has() {
+    let assets = identity_bundle(
+        MemoryAssets::default(),
+        EDITOR_BUNDLE,
+        "Editor",
+        &[EDITOR_TINT],
+    );
+    let walked = installed_index(&assets);
+    let (mut shell, mut comp, _reader, _rasteriser) = identity_desktop(assets);
+    let mut windows = SessionWindows::new();
+    open_owned_window(&mut shell, &mut comp, &mut windows, window_owner(1), 1);
+    let wm = windows.wm_id(1).expect("the window is live");
+    let mut identified = |index: &BundleIndex| {
+        resolve_window_identities(&mut shell, &mut comp, &mut windows, index, |_| {
+            Some(attested(EDITOR_ID))
+        });
+        window_identity(&comp, wm)
+    };
+    assert_eq!(identified(&BundleIndex::new()), (None, None));
+    assert_eq!(
+        identified(&walked),
+        (Some(IconKind::AppBundle), Some(EDITOR_TINT))
+    );
+}
+
 #[test]
 fn a_window_whose_owner_has_no_attested_bundle_gets_no_identity() {
     let assets = identity_bundle(
@@ -20769,6 +21049,10 @@ fn a_window_whose_owner_has_no_attested_bundle_gets_no_identity() {
         window_identity(&comp, unknown),
         (None, None),
         "an attested identity no installed bundle declares names nothing"
+    );
+    assert!(
+        windows.take_opened_owners().is_empty(),
+        "and neither is asked about for ever"
     );
 }
 

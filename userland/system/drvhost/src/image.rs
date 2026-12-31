@@ -24,6 +24,7 @@
 //! bytes, so the caller controls the lifetime (and the wipe) of the
 //! sensitive buffer that backs it.
 
+use tairix_abi::driver_store::FIRST_FOLDER_RANK;
 use tairix_abi::{
     decode_bind_keys, CapabilityId, DriverBindKey, DriverError, DriverImage, DriverManifest, Errno,
     DRIVER_MANIFEST_MAX_BIND_KEYS, DRIVER_MANIFEST_MAX_CAPABILITIES, DRIVER_SIGNATURE_LEN,
@@ -129,16 +130,24 @@ impl<'a> ParsedImage<'a> {
     /// * [`HostError::BindKeyInvalid`] if any entry fails the
     ///   [`DriverBindKey::from_bytes`] validation (non-zero reserved
     ///   field, unknown match-key kind, out-of-bounds `compatible`
-    ///   length).
+    ///   length), or declares a priority of the [rank] a driver has from
+    ///   its folder alone.
     /// * [`HostError::ImageTruncated`] if `out` cannot hold
     ///   `bind_key_count` entries (the caller sized the buffer too
     ///   small).
+    ///
+    /// [rank]: tairix_abi::driver_store::FIRST_FOLDER_RANK
     pub fn decode_bind_table(&self, out: &mut [DriverBindKey]) -> Result<usize, HostError> {
         let count = usize::from(self.manifest.bind_key_count);
-        decode_bind_keys(self.bind_table, count, out).map_err(|e| match e {
+        let count = decode_bind_keys(self.bind_table, count, out).map_err(|e| match e {
             DriverError::BufferTooSmall => HostError::ImageTruncated,
             other => HostError::BindKeyInvalid(other),
-        })
+        })?;
+        let ranked = |key: &DriverBindKey| key.priority >= FIRST_FOLDER_RANK;
+        if out[..count].iter().any(ranked) {
+            return Err(HostError::BindKeyInvalid(DriverError::OutOfRange));
+        }
+        Ok(count)
     }
 }
 

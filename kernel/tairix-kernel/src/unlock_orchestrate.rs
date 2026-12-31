@@ -43,7 +43,7 @@ use tairix_drv_storage_virtio_blk::VirtioBlk;
 use tairix_kernel_core::memstats::MEM_STATS;
 use tairix_kernel_core::waitq::{deadline_for, WakeKey};
 use tairix_kernel_core::{
-    park_on_until, wait_now_ns, ConsoleRead, ConsoleWrite, CooperativeYield, DriverLock,
+    park_on_until, wait_now_ns, ConsoleRead, ConsoleWrite, CooperativeYield, DriverLock, FirstRead,
     InitSpawnCtx, NotParkable, SecretFeedback, YieldHandle, HW_TREE_WAITQ,
 };
 use tairix_kernel_mem::FrameAllocator;
@@ -58,6 +58,7 @@ use tairix_virtio::{Transport, VirtioHost};
 
 use tairix_kernel_core::fs::blkmeter::MeteredBlock;
 
+use crate::app_store::APP_STORE;
 use crate::block_cache::BlockCache;
 use crate::driver_catalog::{FloorBringUp, HostFloor, InKernelDriver, KERNEL_DRIVER_SIGNER_PUBKEY};
 use crate::driver_loader::KernelDriverLoader;
@@ -214,7 +215,7 @@ pub fn spawn_unlock<P: UnlockPort>(
     // a store-bundle spawn fails closed rather than parking forever.
     let give_up = || {
         port.release_console0_to_login();
-        crate::app_store::APP_STORE.note_unavailable();
+        APP_STORE.note_unavailable();
     };
     let Some(binding) = boot.binding else {
         note(
@@ -249,7 +250,7 @@ pub fn spawn_unlock<P: UnlockPort>(
         let Err(stage) = run_unlock(port, yielder, &binding, dtb, frames, caps, env);
         note(audit, Level::Error, stage);
         port.release_console0_to_login();
-        crate::app_store::APP_STORE.note_unavailable();
+        APP_STORE.note_unavailable();
     };
     let Some(task_id) = admit_service(ctx, body) else {
         note(
@@ -391,6 +392,11 @@ pub const ROOT_PREFETCH_ADMITTED: EventId = EventId(4182);
 
 /// Audit event: the root prefetch finished, `elapsed_ms` after it began.
 pub const ROOT_PREFETCH_FINISHED: EventId = EventId(4183);
+
+/// How long whatever is read only for later waits for console 0's key source: its
+/// drivers come off the same disk, and the whole boot waits behind them. One not
+/// there by then may never be.
+const KEY_SOURCE_FIRST_NS: u64 = 5_000_000_000;
 
 /// The live [`WritableRootSink`]: on a successful unlock it opens a second,
 /// independent `'static` read-write [`ARXFS`] window onto the `ARXFSRoot`
@@ -652,6 +658,7 @@ impl KeyArrival for HwTreeKeyArrival {
             )
             .unwrap_or_else(|NotParkable| keyboard_present())
         });
+        APP_STORE.let_ahead();
         if !present {
             note(
                 self.audit,
@@ -779,6 +786,9 @@ pub fn finish_unlock<B: Block + 'static>(
     crate::reclaim_service::start(ctx, audit);
 
     let store = boot_store(blk, pressure, audit)?;
+    if let Some(now) = wait_now_ns() {
+        APP_STORE.hold_ahead(deadline_for(now, KEY_SOURCE_FIRST_NS));
+    }
 
     // Spawn the root unlock as its own preemptive task. The user-data
     // volume's protection is independent of the always-readable
@@ -874,6 +884,9 @@ pub fn finish_unlock<B: Block + 'static>(
             source: console0.keys,
             audit,
         };
+        if keys.key_source_ready() {
+            APP_STORE.let_ahead();
+        }
         match unlock_root_disk_interactively(
             store.window(),
             console_write,
@@ -926,25 +939,27 @@ pub fn finish_unlock<B: Block + 'static>(
     // serve loop below keeps its own independent window, so the two never
     // conflict. Fail-soft and audited: a disk with no readable `/System`
     // volume simply leaves the `fs_*` syscalls failing closed.
+    let first = APP_STORE.read_first();
     let system_cache = install_system_mount(store, audit, pressure, ctx.watches());
 
     // Become the persistent capability-gated driver-store serve loop the
     // user-space `devmgr` autoloads signed `/System` drivers through — bound
     // over the always-readable `/System` volume, independent of the user-data
     // passphrase (`plans/PI.md` design B). Never returns on success.
-    serve_driver_store(store, coop, env, system_cache)
+    serve_driver_store(store, coop, env, system_cache, first)
 }
 
 /// Take the root mount's reads off `store`'s disk while the Supervisor window
-/// waits: it can outlast its 2 s by however long console 0's input device
-/// takes to bind. Its admission and how long it ran are recorded
-/// ([`ROOT_PREFETCH_ADMITTED`], [`ROOT_PREFETCH_FINISHED`]).
+/// waits for a key, and none of them before there can be one: the drivers it comes
+/// through are read off that disk too. Its admission and how long it ran are
+/// recorded ([`ROOT_PREFETCH_ADMITTED`], [`ROOT_PREFETCH_FINISHED`]).
 fn spawn_root_prefetch<B: Block + 'static>(
     ctx: &'static (dyn InitSpawnCtx + Sync),
     store: &'static DriverStoreService<B>,
     audit: &'static (dyn Sink + Sync),
 ) {
     let prefetch = move |_: &mut dyn YieldHandle| {
+        APP_STORE.await_ahead(|| false);
         let began = wait_now_ns();
         crate::root_mount::prefetch_root(store.window());
         let elapsed_ns = began
@@ -1020,6 +1035,7 @@ fn serve_driver_store<B: Block + 'static>(
     coop: &CooperativeYield<'_>,
     env: UnlockEnv,
     system_cache: Option<SharedClusterCache>,
+    first: FirstRead<'_>,
 ) -> Result<Infallible, &'static str> {
     let audit = env.audit;
     // The driver-signing trust anchor the autoload load gate verifies each
@@ -1086,7 +1102,9 @@ fn serve_driver_store<B: Block + 'static>(
         let mut window = store.window();
         let integrity = Some(IntegrityLog::new(audit));
         with_system_volume(&mut window, audit, system_cache, integrity, |volume| {
-            crate::driver_store_server::serve_system_store(volume, &serve_ctx, &binder, coop, audit)
+            crate::driver_store_server::serve_system_store(
+                volume, &serve_ctx, &binder, coop, audit, first,
+            )
         })
     };
     match outcome {

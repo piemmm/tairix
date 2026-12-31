@@ -797,28 +797,38 @@ Each stage is independently reviewable and must leave the whole-project
   window whose application has no picture leaves it immediately.
 
 ### DESK-9 — The program catalog off the loop
-- The catalogue and the file-type associations are one snapshot read
-  on a worker (`load_programs`, `userland/gui/session/src/library.rs`): the two
-  layers merged as before, then one `AppInfo` per catalogued application, all
-  fail-closed per layer and per bundle. The `Catalogs` desk is a
-  `tairix_util::defer::JobDesk` — one scan waiting, one in flight, latest-wins —
-  and the `OpenLibrary` click submits and opens the popup on the catalogue
-  already in hand, adopting the fresh one on the wake it nudges. A re-list
-  submits the same job, coalesced.
-- **No popup pending state was needed after all.** The stage anticipated one,
-  but the popup opening on the catalogue it *has* is both simpler and better:
-  the launcher opens instantly on what the user last saw and updates in place,
-  where an empty-popup-that-fills would have shown nothing on the very gesture
-  that asked. A fresh session's first popup is the only case with nothing to
-  show, and its catalogue is read at bring-up on the session's own task, before
-  any window is on screen.
-- **One snapshot, not two reads.** The associations come from the bundles the
-  *same* scan catalogued, so a click can never resolve a bundle against a
-  catalogue it was not read from — which the two separate reads it replaced
-  could.
-- Tests: `load_programs_reads_one_manifest_per_catalogued_bundle`
-  (`userland/gui/session/src/tests.rs`) — one read per catalogued bundle, an
-  unreadable manifest claiming nothing.
+- Which programs there are is read on a worker (`ProgramWorker`, a
+  `tairix_rt::work::Worker` over a `JobQueue`) with two jobs
+  (`userland/gui/session/src/library.rs`): `load_library`, the two layers merged,
+  and `load_installed`, one `AppInfo` per installed bundle — all fail-closed per
+  layer and per bundle. The `OpenLibrary` click and a re-list ask for both, each in
+  place of one like it still waiting, and the popup opens on what is already in
+  hand, adopting each as it lands.
+- **The library is in hand before there is a desktop to open it on.** It is read
+  with the account's settings, which the first frame waits for, as is whether the
+  Settings component is installed. The walk is not: it is the longest read there
+  is, and landed after the reveal on a busy processor, when a launcher that waited
+  for it listed nothing and the system menu called Settings not installed.
+- **One snapshot of the walk.** The associations and the identities are found by the
+  *same* walk, so a click can never open a file with a bundle the identities no
+  longer name. A program's own facts follow it: until it lands its details strip
+  states none and *Run as Administrator…*, which names what the manifest attests, is
+  not offered.
+- **What comes before the walk waits for it.** A program opened from the library is
+  kept and started when it lands (`Programs::open`, `take_opened`), since what it may
+  ask of the desktop is judged by its manifest; a window opened by then is offered
+  its title icon again (`resolve_window_identities`); and the bar says it has settled
+  only once no slot is one the walk may yet name (`BundleIndex::is_whole`).
+- Tests (`userland/gui/session/src/tests.rs`):
+  `the_walk_finds_what_is_installed_whatever_the_library_lists` — one read per
+  bundle, and neither read making the other's;
+  `a_refused_walk_finds_nothing_and_one_bundle_can_be_asked_of_alone`;
+  `a_program_opened_before_the_walk_lands_is_started_when_it_does`;
+  `a_window_opened_before_the_walk_lands_wears_its_icon_once_it_has`;
+  `a_bar_slot_no_walk_has_named_yet_has_not_settled`. The desktop
+  verticals that launch from the library or open Settings press it as soon as the
+  desktop is revealed, or its file manager has its slot, whether or not the walk has
+  landed.
 
 ### DESK-10 — Settings writes off the loop (the reported slider)
 - A control's value is no longer tied to a store write anywhere on
@@ -1727,9 +1737,9 @@ Each stage is independently reviewable and must leave the whole-project
 - **DESK-4** (§4 above).
 - **DESK-8.** Icon artwork is decoded on a worker thread; no icon
   resolution happens inside a paint.
-- **DESK-9.** The program catalogue and the associations its bundles
-  declare are one snapshot read on a worker; the launcher opens on the
-  catalogue in hand and adopts the fresh one when it lands.
+- **DESK-9.** The program library and the walk of the installed bundles are read
+  on a worker, each a job of its own; the library is in hand before the first frame,
+  and the launcher opens on what it has and adopts what changed when it lands.
 - **DESK-10.** No control's value is tied to a store write: a
   continuous control reports where it settled, the terminal separates the
   profile it renders from the one the store holds, and the desktop session's

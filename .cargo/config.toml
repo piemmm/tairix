@@ -14,7 +14,7 @@ xtask = "run --manifest-path tools/xtask/Cargo.toml --quiet --"
 [build]
 # Host builds use the default target.
 
-# x86_64 builds against the first-party hard-float target spec beside this
+# aarch64 and x86_64 build against the first-party target specs beside this
 # file; cargo refuses a JSON target without this.
 [unstable]
 json-target-spec = true
@@ -26,7 +26,7 @@ rustflags = [
     "-C", "force-frame-pointers=yes",
 ]
 
-[target.aarch64-unknown-none]
+[target.aarch64-tairix-none]
 rustflags = [
     "-C", "force-frame-pointers=yes",
 ]

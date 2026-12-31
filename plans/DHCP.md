@@ -53,7 +53,8 @@ The ledger is the one status record; the `[x]` marks below predate it.
 - **Event-driven, tickless (§2.23).** The client exposes a folded one-shot
   `next_deadline()`; the stack arms a single timer and calls `poll(now)` when
   it fires or a reply arrives. Retransmission uses RFC 2131 §4.1 randomised
-  exponential backoff; the BOUND state arms only the T1/T2/expiry deadlines.
+  exponential backoff from 1 s, since what is sent as a link comes up is often
+  lost; the BOUND state arms only the T1/T2/expiry deadlines.
   There is no polling loop.
 - **Not in this plan:** stateless DHCPv6/RA option provisioning, DHCP
   INFORM, the DHCP *server*, address conflict detection (RFC 5227, with the
@@ -389,8 +390,8 @@ another network, so a lease held across it is checked before it is trusted.
   within the bound, keeps it. A client idle after a Release stays idle.
 - Each rejoin opens a fresh transaction, so a reply meant for the old
   attachment is dropped, and a full budget, but keeps the exchange's pace: the
-  opening message goes no sooner than one initial interval (DHCPv4 4 s ± 1 s,
-  DHCPv6 the IRT) after the client's last message, so a link that flaps is
+  opening message goes no sooner than one initial interval (DHCPv4 1 s ± a
+  quarter, DHCPv6 the IRT) after the client's last message, so a link that flaps is
   asked at the exchange's pace rather than once a flap.
 - The stack drives both from `Stack::rejoin` on a revalidating attachment, and
   replaces both clients outright on a fresh start, the new address their new

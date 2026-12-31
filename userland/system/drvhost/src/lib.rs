@@ -91,7 +91,7 @@ pub use host::{Host, HostConfig, LoadedSnapshot};
 pub use image::ParsedImage;
 pub use source::ImageSource;
 pub use spawner::{DriverEntry, DriverSpawner, SpawnContext, SpawnRegisterError};
-pub use store::{scan_store, DriverStore, ScannedDriver};
+pub use store::{DriverStore, ScannedDriver};
 
 // Re-export the canonical match-candidate type the store scan produces
 // (the single `lib/devmatch` definition) so the

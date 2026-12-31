@@ -1316,7 +1316,7 @@ fn a_controller_whose_reset_never_completes_is_never_declared_quiesced() {
 #[test]
 fn bind_table_matches_the_bcm2711_emmc2_node() {
     assert_eq!(BIND_KEYS.len(), 1);
-    assert_eq!(BIND_KEYS[0].priority, BIND_PRIORITY);
+    assert_eq!(BIND_KEYS[0].priority, EXACT_BIND_PRIORITY);
     let emmc2 = HwMatchKey::compatible(b"brcm,bcm2711-emmc2").expect("fits");
     assert!(BIND_KEYS[0].key.matches(&emmc2));
     let pcie = HwMatchKey::compatible(b"brcm,bcm2711-pcie").expect("fits");

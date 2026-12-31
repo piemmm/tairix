@@ -40,22 +40,16 @@
 extern crate alloc;
 
 use tairix_abi::driver::pci::CLASS_USB_XHCI;
-use tairix_abi::{compatible_key, CapabilityId, DriverBindKey, HwMatchKey};
+use tairix_abi::{
+    compatible_key, CapabilityId, DriverBindKey, HwMatchKey, CLASS_BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
+};
 use tairix_usb::XHCI_COMPATIBLE;
 
 pub mod bringup;
 pub mod domain;
 pub mod interfaces;
 pub mod serve;
-
-/// The priority the `compatible` key binds at, mirroring the other
-/// `compatible`-keyed drivers (priority 10).
-const BIND_PRIORITY: u16 = 10;
-
-/// The priority the class key binds at: below any driver naming a controller
-/// exactly (priority 20), which brings its function
-/// up first and publishes the `usb,xhci` node this driver then binds.
-const CLASS_BIND_PRIORITY: u16 = 5;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the register BAR, its DMA working set, the completion interrupt, the shared
@@ -84,7 +78,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// `drivers/bus/usb/xhci` signed manifest's bind table is authored from and
 /// `devmgr` resolves the controller node against.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(XHCI_COMPATIBLE)),
+    DriverBindKey::new(EXACT_BIND_PRIORITY, compatible_key!(XHCI_COMPATIBLE)),
     DriverBindKey::new(CLASS_BIND_PRIORITY, HwMatchKey::pci(0, 0, CLASS_USB_XHCI)),
 ];
 

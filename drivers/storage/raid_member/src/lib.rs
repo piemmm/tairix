@@ -55,15 +55,7 @@ pub use agent::{AgentStep, MemberAgent, REOFFER_BASE_NS, REOFFER_CEILING_NS};
 pub use offer::Transport;
 
 use tairix_abi::raid_ipc::{RAID_CANDIDATE_COMPATIBLE, RAID_MEMBER_COMPATIBLE};
-use tairix_abi::{compatible_key, CapabilityId, DriverBindKey};
-
-/// Bind priority of the member-agent keys.
-///
-/// Each of these nodes carries exactly one compatible string and no other
-/// driver binds it, so the priority only has to be a definite value rather
-/// than win a contest; it matches the storage policy drivers' priority so the
-/// resolution stays uniform across the class.
-const BIND_PRIORITY: u16 = 10;
+use tairix_abi::{compatible_key, CapabilityId, DriverBindKey, EXACT_BIND_PRIORITY};
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the block endpoint and data window it delegates to the array composer, and
@@ -78,6 +70,9 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// recognised as an array member, and a whole device it found empty enough to
 /// create an array over.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(RAID_MEMBER_COMPATIBLE)),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(RAID_CANDIDATE_COMPATIBLE)),
+    DriverBindKey::new(EXACT_BIND_PRIORITY, compatible_key!(RAID_MEMBER_COMPATIBLE)),
+    DriverBindKey::new(
+        EXACT_BIND_PRIORITY,
+        compatible_key!(RAID_CANDIDATE_COMPATIBLE),
+    ),
 ];

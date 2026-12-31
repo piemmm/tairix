@@ -61,13 +61,21 @@ than driven against a register layout that may not describe it.
   the frame carries a partial checksum, `SOP`, `EOP`), and rings the producer
   index.
 - **Link**: standard IEEE 802.3 clause-22 autonegotiation over the UniMAC's
-  MDIO master — reset, advertise 10/100/1000 half and full, resolve the
-  negotiated mode from the partner's ability registers, then program
-  `UMAC_CMD`'s speed selector and `EXT_RGMII_OOB_CTRL`. The board wires
-  `rgmii-rxid`, so `ID_MODE_DIS` is set: the receive delay is the PHY's and
-  the MAC adds none of its own. A link event on `INTRL2_0` re-resolves the
-  link on the next service doorbell, so a cable change is followed without a
-  driver restart.
+  MDIO master. The PHY negotiates by itself from the moment it is powered, so a
+  link it already has is kept, where it was made offering all the MAC can carry;
+  otherwise the PHY is reset, offers 10/100/1000 half and full, and negotiates
+  afresh, which takes seconds and is not waited for: the interface comes up
+  link-down. The negotiated mode is resolved from the partner's ability
+  registers and programmed into `UMAC_CMD`'s speed selector and
+  `EXT_RGMII_OOB_CTRL`. The board wires `rgmii-rxid`, so `ID_MODE_DIS` is set:
+  the receive delay is the PHY's and the MAC adds none of its own.
+- **Following it**: the MAC takes its link from what the driver programs into it,
+  so its own link interrupt may never come for what the external PHY sees. The
+  serve loop therefore looks at the PHY on a timer (`Net::link_look_ns`), ten
+  times a second while a link is being negotiated and once a second otherwise, and
+  follows a cable plugged in, pulled, or out and in between two looks — which the
+  PHY's latched status tells — without a driver restart. A link event on
+  `INTRL2_0`, should one come, is followed at the next service doorbell.
 - **The link-layer address is not in the controller.** The Pi's factory MAC is
   published by the platform firmware through the device tree's
   `mac-address` / `local-mac-address` ethernet-controller binding, carried to
@@ -130,7 +138,8 @@ out or whose segments would not fit a transmit buffer.
 
 ## Interrupts
 
-The serve loop parks on the device interrupt; it never polls. `INTRL2_0` is
+The serve loop parks on the device interrupt; nothing but the link is looked at on
+a timer (above). `INTRL2_0` is
 masked wholesale before bring-up touches the device, and only
 `{RXDMA done, TXDMA done, link up, link down}` are unmasked afterwards — an
 unhandled condition must not be able to re-assert the line faster than it can
@@ -164,7 +173,8 @@ machines hand the kernel no device tree), so there is no emulated vertical.
 `cargo test -p tairix-drv-network-genet` drives the engine against a
 register-level model of the controller: the revision gate, the reset/ring/
 enable sequence and its ordering, MDIO framing and its fail-closed timeout,
-PHY link resolution at every rate plus link-down and re-plug, transmit
+PHY link resolution at every rate, a link kept and one made again, the timed look
+finding a cable plugged in, pulled and bounced, transmit
 descriptor encoding with producer/consumer accounting and ring wrap, receive
 delivery past the alignment pad, every error/fragment/malformed drop, receive
 back-pressure without loss, the fail-closed refusal of an impossible ring

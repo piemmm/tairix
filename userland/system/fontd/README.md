@@ -33,9 +33,9 @@ parse. A store with not one usable family *is* fatal: the service cannot serve
 text at all, so it records `SERVICE_UNAVAILABLE` and exits rather than
 answering with fabricated coverage.
 
-**A face's bytes are read on first use, never at startup.** Discovery opens
-each declared face read-only and keeps that handle; the bytes are read once,
-the first time a request actually resolves to that face, and are then retained
+**A face's bytes are read on first use, never as the store is scanned.** Discovery
+opens each declared face read-only and keeps that handle; the bytes are read once,
+the first time a glyph is drawn from that face, and are then retained
 for the service's life (the handle is released at that point). A session that
 never draws Chinese therefore never pays for the Chinese face — which matters
 on a small machine, where the shipped CJK companions are tens of megabytes.
@@ -55,7 +55,9 @@ caller can grow.
   glyph cache from the machine's RAM figure and this process's pressure gauge
   and audit sink, binds the endpoint, and serves from a wait set carrying both
   the endpoint and the kernel's memory-pressure source — so it reacts to a band
-  change while idle and never polls for either. A pure-Rust freestanding
+  change while idle and never polls for either. Before it first parks it draws
+  the interface's first text into its cache (`interface_text`), between requests
+  and only while memory is plentiful. A pure-Rust freestanding
   program on the native Tier-1 targets, an inert stub on the host.
 - **`discovery` (the store seam).** `FontStore` (list the store, read a
   manifest, hand back a per-face loader) and `FaceLoad` (produce one face's

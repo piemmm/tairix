@@ -22,7 +22,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use tairix_abi::{DriverBindKey, HwMatchKey};
+use tairix_abi::{DriverBindKey, HwMatchKey, EXACT_BIND_PRIORITY};
 
 pub use tairix_virtio_net::VirtioNet;
 
@@ -32,15 +32,6 @@ pub use tairix_virtio_net::VirtioNet;
 /// [`BIND_KEYS`] match key is built from it, so a discovered virtio node whose
 /// probed device id is 1 binds this driver and nothing else.
 pub use tairix_virtio_net::VIRTIO_NET_DEVICE_ID;
-
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// A virtio device-id match is *exact* (the discovered node's probed device
-/// id either is `virtio-net` or it is not — there is no wildcard, see
-/// [`HwMatchKey::matches`]), so it ranks at the exact-match tier alongside
-/// the other concrete-identity drivers (higher matched priority binds; an
-/// unbroken tie is a packaging defect).
-const BIND_PRIORITY: u16 = 10;
 
 /// This driver's hardware bind table: a virtio network device, matched by
 /// its virtio device id ([`VIRTIO_NET_DEVICE_ID`]).
@@ -52,7 +43,7 @@ const BIND_PRIORITY: u16 = 10;
 /// it is attached, because the bus-agnostic `tairix_virtio::Transport`
 /// abstracts the transport.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     HwMatchKey::virtio(VIRTIO_NET_DEVICE_ID),
 )];
 
@@ -65,7 +56,7 @@ mod tests {
         // One entry at the declared exact-match priority, matching a
         // discovered virtio node whose probed device id is `virtio-net`.
         assert_eq!(BIND_KEYS.len(), 1);
-        assert_eq!(BIND_KEYS[0].priority, BIND_PRIORITY);
+        assert_eq!(BIND_KEYS[0].priority, EXACT_BIND_PRIORITY);
         let net = HwMatchKey::virtio(VIRTIO_NET_DEVICE_ID);
         assert!(BIND_KEYS[0].key.matches(&net));
 

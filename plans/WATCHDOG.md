@@ -561,9 +561,8 @@ both target builds clean).** The mechanism and its fail-closed capability:
   banked `IGROUPR0` for the SGIs/PPIs), `GICC_CTLR_ENABLE_GRP0`/
   `GICC_CTLR_ENABLE_GRP1`/`GICC_CTLR_ACKCTL`/`GICC_CTLR_FIQEN` (single-
   Security-state bits 0/1/2/3), the `igroupr_offset` helper, and
-  `Gicv2::{set_group0,set_group1,route_selfsample_fiq,read/write_gicc_ctlr,
-  read/write_gicd_ctlr}` with feature-gated freestanding wrappers. Host-tested
-  against the mock distributor.
+  `Gicv2::{owns_group,route_selfsample_fiq,fiq_route,restore_fiq}` with
+  feature-gated freestanding wrappers. Host-tested against the mock distributor.
 - **Single-line FIQ routing (`Gicv2::route_selfsample_fiq`).** `GICC_CTLR.FIQEn`
   is a *global* switch — it routes **every** Group-0 interrupt to the FIQ
   signal, and this board resets every interrupt to Group 0. Enabling `FIQEn`
@@ -585,14 +584,17 @@ both target builds clean).** The mechanism and its fail-closed capability:
   observational: it never clears `DAIF.F` (nested FIQ unsafe) and never
   preempts.
 - **Fail-closed capability (`watchdog.rs`).** `probe_fiq_deliverability`
-  applies the single-line FIQ split (`gic::route_selfsample_fiq`), arms a ~1 ms
-  one-shot, masks `DAIF.I` (leaving `DAIF.F` clear), and waits a bounded
-  interval (a `CNTPCT_EL0` deadline backed by a hard iteration cap) for an FIQ
-  to actually be taken. On success it stays routed; on failure it restores the
-  perturbed group/enable registers *verbatim* from values saved before the
-  probe (so the ordinary-IRQ enable bit is preserved on any GIC Security
-  configuration) and reports `FeatureSupport::Unsupported`, leaving the buddy
-  detector in place. The pure decision `fiq_support_from_probe` is
+  asks the GIC first whether Group 0 is this kernel's (below), then applies the
+  single-line FIQ split (`gic::route_selfsample_fiq`), arms a ~1 ms one-shot,
+  masks `DAIF.I` (leaving `DAIF.F` clear), and waits for an FIQ to actually be
+  taken. It gives up a millisecond after the GIC holds the interrupt pending
+  untaken (`await_fiq`), not at a fixed time from the start: an emulator raises
+  the interrupt on a thread its host may run late, and a second bounds only a
+  timer that never fires. On success it stays routed; on failure it puts back
+  *verbatim* the enables and every group it changed — an interrupt left in Group 1
+  on a GIC that forwards Group 0 alone never arrives again — and reports
+  `FeatureSupport::Unsupported`, leaving the buddy detector in place. The pure
+  decision `fiq_support_from_probe` is
   always-compiled and host-tested; the boot path calls the probe once on the
   boot CPU (`arm_preemption`), and `init_local_watchdog` applies the
   `route_selfsample_fiq` split on each online CPU only when the capability is
@@ -607,9 +609,12 @@ earlier assumption that QEMU `virt` was `Unsupported`; it was never measured).
 A two-Security-state GIC (QEMU `virt,secure=on`, or a real Pi 4 GIC-400 whose
 Group 0 belongs to the secure world) returns `Unsupported`, and the debug
 image falls back to the complete cross-CPU buddy detector with no broken
-channel (fail closed). A GICv3 is asked first (`GICD_CTLR.DS`), before any
-Group 0 system register is touched, since firmware owning Group 0 traps those
-accesses from non-secure EL1.
+channel (fail closed). Either version is asked first. A GICv3 answers by
+`GICD_CTLR.DS`, before any Group 0 system register is touched, since firmware
+owning Group 0 traps those accesses from non-secure EL1. A GICv2 answers by
+whether the cadence PPI's group takes a write, which it does not from the
+Non-secure state, so a Raspberry Pi 4 spends no time waiting for an FIQ it is
+never given.
 
 **B3 — QEMU masked-section vertical — DONE.** `tests/integration/
 fiq_selfsample_qemu_aarch64` (enrolled in `cargo xtask test --qemu`) boots the

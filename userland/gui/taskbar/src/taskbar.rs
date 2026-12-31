@@ -1025,9 +1025,12 @@ impl Taskbar {
         self.elevation_available = available;
     }
 
-    /// Whether the session attested a broker that can elevate.
-    pub(crate) const fn elevation_available(&self) -> bool {
-        self.elevation_available
+    /// Whether the program-library entry `entry` can be run as an
+    /// administrator: the console can authorise an account, and the entry's
+    /// manifest has been read, which names what the account would be asked to
+    /// run.
+    pub(crate) fn elevates(&self, entry: &EntryId) -> bool {
+        self.elevation_available && self.library.facts_of(entry).is_some()
     }
 
     /// Adopt the session's attestation that it can step aside for another
@@ -1630,8 +1633,8 @@ impl Taskbar {
     /// rows changed the shelf is restated with.
     ///
     /// They are read from what the bar was told: the account's shelf, the
-    /// entry's manifest facts, and whether the console can authorise an
-    /// account. Every unknown reads as not offered.
+    /// entry's manifest facts, and whether it can be run as an administrator.
+    /// Every unknown reads as not offered.
     #[must_use]
     pub fn entry_model(&self, entry: &EntryId) -> Option<ChainModel> {
         let listed = self.library.catalog().entry(entry)?;
@@ -1643,7 +1646,7 @@ impl Taskbar {
                 later: at + 1 < favourites.len(),
             }),
             used: self.library.has_use(entry),
-            elevation: self.elevation_available,
+            elevation: self.elevates(entry),
         };
         Some(menu::entry_menu(
             listed.name().as_str(),

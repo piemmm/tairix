@@ -12,12 +12,12 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use tairix_drv_bus_sdio_sdhci::sdio::Stage;
-use tairix_log::{level_tag, Level};
 use tairix_mkimage::{boot_files, EntropySource, HostEntropy};
 use tairix_qemu::aarch64::{with_seed, RaspberryPi4, SMALLEST_BLOCK_CARD};
 use tairix_qemu::{Runner, Spec};
 
 use super::guest_run::GuestRun;
+use super::transcript::{records, Record};
 use crate::Context;
 
 /// The error the model's missing radio ends a sound boot with.
@@ -86,16 +86,10 @@ fn place_card(image: &Path, card: &Path) -> std::io::Result<()> {
 
 /// The first error `transcript` records before the missing radio's.
 fn unexpected_error(transcript: &str) -> Option<&str> {
-    transcript
-        .lines()
-        .take_while(|line| !line.contains(NO_RADIO))
-        .find(|line| {
-            line.split_once("] id=").is_some_and(|(tag, _)| {
-                [Level::Error, Level::Critical]
-                    .iter()
-                    .any(|&level| tag.contains(level_tag(level)))
-            })
-        })
+    records(transcript)
+        .take_while(|record| !record.line.contains(NO_RADIO))
+        .find(Record::is_error)
+        .map(|record| record.line)
 }
 
 #[cfg(test)]
@@ -103,21 +97,14 @@ mod tests {
     use super::{place_card, unexpected_error, NO_RADIO, SMALLEST_BLOCK_CARD};
     use tairix_fuzzseed::scratch::Scratch;
 
-    /// Only what a record says of itself counts, coloured or not, and only
-    /// before the radio's.
     #[test]
-    fn an_error_before_the_radios_is_found_and_nothing_else_is_one() {
+    fn an_error_counts_only_before_the_radios() {
         let radio = format!("[  7.751] [ERROR] id=24000 driver: x step={NO_RADIO} error=26\n");
-        let sound = format!(
-            "[  0.025] [INFO] id=4096 an ERROR in words\nno record of an ERROR\n{radio}\
-             [  7.800] [ERROR] id=1 after it\n"
-        );
-        assert_eq!(unexpected_error(&sound), None);
-        for tag in ["ERROR", "\x1b[31mERROR\x1b[0m", "\x1b[1;31mCRIT\x1b[0m"] {
-            let early = format!("[  1.812] [{tag}] id=24941 emmc2: bring-up failed");
-            let transcript = format!("{early}\n{radio}");
-            assert_eq!(unexpected_error(&transcript), Some(early.as_str()));
-        }
+        let late = format!("{radio}[  7.800] [ERROR] id=1 after it\n");
+        assert_eq!(unexpected_error(&late), None);
+        let early = "[  1.812] [ERROR] id=24941 emmc2: bring-up failed";
+        let transcript = format!("{early}\n{radio}");
+        assert_eq!(unexpected_error(&transcript), Some(early));
     }
 
     #[test]

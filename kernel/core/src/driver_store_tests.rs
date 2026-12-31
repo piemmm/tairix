@@ -1,5 +1,5 @@
 //! Behavioural tests for the boot-time driver-store enumeration
-//! ([`crate::driver_store::enumerate_driver_store`]): the nested-store
+//! ([`crate::driver_store::StoreWalk`]): the nested-store
 //! success path, the fail-closed refusals, the validation bounds, and the
 //! single audit record.
 
@@ -9,15 +9,15 @@ use alloc::vec::Vec;
 use tairix_abi::driver::filesystem::NodeSecurity;
 
 use crate::driver_store::{
-    enumerate_driver_store, DriverImageError, DriverImageReader, DRIVER_STORE_PATH,
-    MAX_DRIVER_IMAGE_LEN, MAX_STORE_DEPTH, MAX_STORE_DRIVERS,
+    DriverImageError, DriverImageReader, StoreWalk, DRIVER_STORE_PATH, MAX_DRIVER_IMAGE_LEN,
+    MAX_STORE_DEPTH, MAX_STORE_DRIVERS,
 };
 use crate::fs::VfsError;
 use crate::test_sink::TestSink;
 use crate::test_store::MockStore;
 use tairix_abi::Errno;
 
-/// Enumerate the store while the shared log-level guard is held.
+/// Walk the whole store while the shared log-level guard is held.
 ///
 /// The scan's one audit record is emitted at `Level::Info` through the
 /// `tairix_log` threshold, which is a single process-global atomic: a sibling
@@ -25,7 +25,13 @@ use tairix_abi::Errno;
 /// record and leave [`scanned_record`] looking at an empty sink.
 fn scan(fs: &mut MockStore, sink: &TestSink) -> Vec<String> {
     crate::test_sink::with_log_level(tairix_log::Level::Info, || {
-        enumerate_driver_store(fs, DRIVER_STORE_PATH, sink)
+        let mut walk = StoreWalk::begin(fs, DRIVER_STORE_PATH);
+        let mut found = Vec::new();
+        while let Some(folder) = walk.next_folder(fs) {
+            found.extend(folder);
+        }
+        walk.audit(sink);
+        found
     })
 }
 
@@ -65,6 +71,35 @@ fn a_nested_store_enumerates_every_bundle_in_order() {
         ]
     );
     assert_eq!(scanned_record(&sink), (3, 0));
+}
+
+/// The folders a boot goes on from are walked before the others, each kind in the
+/// order the volume has them, and the walk tells when the last of those is.
+#[test]
+fn the_folders_a_boot_goes_on_from_are_walked_first() {
+    let mut fs = MockStore::new();
+    for path in [
+        "audio/pwm",
+        "bus_pcie/host",
+        "clock/pll",
+        "input/hid",
+        "input/kbd",
+    ] {
+        fs.add_file(&alloc::format!("/System/Drivers/{path}/Run"));
+    }
+    let mut walk = StoreWalk::begin(&mut fs, DRIVER_STORE_PATH);
+    let mut walked = Vec::new();
+    while let Some(folder) = walk.next_folder(&mut fs) {
+        walked.push((folder.len(), folder[0].clone(), walk.first_left()));
+    }
+    let expected = [
+        (1, "bus_pcie/host", true),
+        (2, "input/hid", false),
+        (1, "audio/pwm", false),
+        (1, "clock/pll", false),
+    ]
+    .map(|(found, path, left)| (found, alloc::format!("/System/Drivers/{path}/Run"), left));
+    assert_eq!(walked, expected);
 }
 
 #[test]

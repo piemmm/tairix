@@ -139,6 +139,7 @@ use tairix_kernel_sec::{
 };
 use tairix_kernel_syscall::{CallerContext, Dispatcher, RawArgs, SyscallHandlers, SyscallResult};
 use tairix_log::{Event, EventId, Field, Level, Sink};
+use tairix_reclaim::{MemoryPressure, PressureBand};
 use tairix_seat::{Claimant, ConsoleIndex, Grantee, SeatInstance, SeatOwner};
 use tairix_sync::RwLock;
 use tairix_util::fallible::{collected, concatenated, copied, filled};
@@ -152,8 +153,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::aspace::{
-    fold_region_pages, pages_spanning, window_pages, AddressSpaceRegistry, FaultAccess,
-    FaultLocality, FileRegion, LoadedDriver, MappedFile, OpenBacking, SnapshotRetire,
+    pages_spanning, window_pages, AddressSpaceRegistry, FaultAccess, FaultLocality, FileRegion,
+    LoadedDriver, MappedFile, OpenBacking, SnapshotRetire,
 };
 use crate::audit::AuditEvent;
 use crate::backing::{Backing, Unbacked};
@@ -5116,11 +5117,9 @@ where
     pub(crate) fn publish_region_mapping(&self, process: ProcessId, base: u64, page_count: u64) {
         let cpu = SchedulerArch::current_cpu(self.arch);
         let absorbed = crate::kthread::with_current_live_space(cpu, |live| {
-            let mut aspaces = self.aspaces.write();
-            fold_region_pages(base, page_count, |page| {
-                let mapping = live.translate_page(page);
-                aspaces.note_faulted_page(process, page, mapping)
-            })
+            self.aspaces
+                .write()
+                .note_region_pages(process, base, page_count, |page| live.translate_page(page))
         });
         if absorbed != Some(true) {
             self.refreeze_task_aspace(process);
@@ -5790,7 +5789,9 @@ where
     /// The demand-paging heart of `mem_map`: anonymous memory is reserved
     /// by address space (`mem_map` maps no frames), so the first touch of
     /// any page faults. If `fault_va` lies inside a region the process
-    /// reserved, the single covering page is backed with a fresh **zeroed**
+    /// reserved, the covering page is backed, and while memory is not short a
+    /// few after it where the process is working up through the region
+    /// ([`MemMap::map_held`]), each with a fresh **zeroed**
     /// `RW|USER` frame — drawn through the reserve-gated user path, so a
     /// greedy process that would starve the kernel's own frame reserve is
     /// refused [`Unbacked::NoMemory`] here (deterministic OOM, never a
@@ -5806,7 +5807,7 @@ where
     /// death owed to `thread` meanwhile abandons the fault
     /// ([`Unbacked::Interrupted`]).
     ///
-    /// Per-fault kernel work is exactly one page, so a task touching a large
+    /// Per-fault kernel work is a few pages, so a task touching a large
     /// mapping is preemptible between faults — the lock-up a single
     /// eager-commit `mem_map` syscall caused is gone.
     ///
@@ -5820,6 +5821,9 @@ where
         fault_va: u64,
     ) -> Backing {
         let page_va = fault_va & !(PAGE_SIZE as u64 - 1);
+        let band = crate::memstats::MEM_STATS
+            .current_pressure()
+            .map(MemoryPressure::band);
         let (waits, key) = (
             &crate::aspace::ANON_RELEASE_WAITQ,
             crate::aspace::anon_release_key(process),
@@ -5833,24 +5837,27 @@ where
             // page between the answer and the mapping.
             let releasing = core::cell::Cell::new(None);
             let held = || match self.aspaces.read().anon_page(process, fault_va) {
-                crate::aspace::AnonPage::Held => true,
+                crate::aspace::AnonPage::Held { pages } => may_back(pages, band),
                 crate::aspace::AnonPage::Releasing => {
                     // Registered before the registry is let go, so the
                     // release's end, which takes it exclusively, wakes it.
                     let filed = waits.register_keyed(key, thread.0, crate::waitq::NO_DEADLINE);
                     releasing.set(Some(filed.is_ok()));
-                    false
+                    0
                 }
-                crate::aspace::AnonPage::Unheld => false,
+                crate::aspace::AnonPage::Unheld => 0,
             };
-            match self.mem_map.map_held(page_va, &held) {
-                // Freshly backed, or already resident because another
-                // resolution won the race — either way the page is there.
-                // Publishing just this one page keeps per-fault work
+            let backed = match self.mem_map.map_held(page_va, &held) {
+                // Another resolution won the race, and the page is there.
+                Err(Errno::AlreadyExists) => Ok(1),
+                answered => answered,
+            };
+            match backed {
+                // Publishing just these pages keeps per-fault work
                 // O(log n), where a re-freeze per fault would make touching
                 // a large mapping O(N²).
-                Ok(()) | Err(Errno::AlreadyExists) => {
-                    self.publish_region_mapping(process, page_va, 1);
+                Ok(backed) => {
+                    self.publish_region_mapping(process, page_va, backed);
                     return Backing::Backed;
                 }
                 Err(Errno::NotFound) => match releasing.get() {
@@ -8442,6 +8449,17 @@ impl CopyAttempts {
             backings: backing_budget(len),
             refrozen: false,
         }
+    }
+}
+
+/// How many of the `held` pages in a row from a first touch may be backed with it, the
+/// memory-pressure `band` being what it is: the touched one alone unless there is known to
+/// be plenty, for the rest may never be used.
+fn may_back(held: u64, band: Option<PressureBand>) -> u64 {
+    if band == Some(PressureBand::Normal) {
+        held
+    } else {
+        held.min(1)
     }
 }
 
@@ -17652,16 +17670,86 @@ impl ImageBuildCtx for ServicesBuildCtx {
 /// times its load phases without the loading body naming the concrete
 /// architecture.
 ///
-/// It stands still while a load nobody waits for stands aside, which is no part
-/// of what the load took.
+/// It stands still while a load waits for others at the disk, which is no part of
+/// what the load took.
 struct RuntimeClock<'a> {
     runtime: &'a dyn crate::spawn_services::SpawnRuntime,
-    aside_ns: &'a core::cell::Cell<u64>,
+    waited_ns: &'a core::cell::Cell<u64>,
 }
 
 impl tairix_appload::Clock for RuntimeClock<'_> {
     fn now_ns(&self) -> u64 {
-        self.runtime.now_ns().saturating_sub(self.aside_ns.get())
+        self.runtime.now_ns().saturating_sub(self.waited_ns.get())
+    }
+}
+
+/// How the load of a bundle everybody shares makes way for others at the disk: one
+/// somebody waits for reads in its place in line, one read ahead only while others
+/// leave the disk alone.
+struct LoadPace<'a> {
+    services: &'static crate::spawn_services::SpawnServices,
+    task: u64,
+    ahead: bool,
+    /// Nothing, for a bundle its loader alone may use, which is read as it comes.
+    loading: Option<crate::launch_load::Loading<'a>>,
+    waited_ns: core::cell::Cell<u64>,
+}
+
+impl<'a> LoadPace<'a> {
+    /// Do `wait`, and leave it out of what the load took.
+    fn waiting(&self, wait: impl FnOnce()) {
+        let runtime = self.services.runtime();
+        let from = runtime.now_ns();
+        wait();
+        let waited = runtime.now_ns().saturating_sub(from);
+        let before = self.waited_ns.get();
+        self.waited_ns.set(before.saturating_add(waited));
+    }
+
+    /// The load, where somebody waits for the program from the start.
+    fn wanted_from_the_start(&self) -> Option<&crate::launch_load::Loading<'a>> {
+        self.loading.as_ref().filter(|_| !self.ahead)
+    }
+
+    /// Take a place in line, behind those that asked before it.
+    fn take_place(&self) {
+        if let Some(own) = self.wanted_from_the_start() {
+            own.take_place();
+        }
+    }
+
+    /// Wait for its turn, before anything of the program is looked for.
+    fn begin(&self) {
+        if let Some(own) = self.wanted_from_the_start() {
+            self.waiting(|| own.stand_in_line(self.task));
+        }
+    }
+}
+
+impl crate::appspawn::Pace for LoadPace<'_> {
+    fn before_step(&self, file: &crate::fs::NodeHandle) -> Result<(), Errno> {
+        let Some(own) = &self.loading else {
+            return Ok(());
+        };
+        self.waiting(|| {
+            if self.ahead && !own.wanted() {
+                let park = |until| own.stand_aside(self.task, until);
+                self.services.filesystem().await_quiet(file, &park);
+            } else {
+                own.read_on(self.task);
+            }
+        });
+        if crate::procsignal::kill_pending(self.task) {
+            Err(Errno::Interrupted)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn all_read(&self) {
+        if let Some(own) = &self.loading {
+            own.leave_line();
+        }
     }
 }
 
@@ -17675,41 +17763,24 @@ struct ReadyToEnter {
     entry: crate::spawn::UserThreadEntry,
 }
 
-/// Park the loading child while the application store's readiness latch is
-/// still pending, then return.
+/// Park the loading child `task` until it is settled whether `store` can be read. One
+/// that cannot be parked goes on with it as it is.
 ///
-/// The child is a resumable kthread, so it suspends through its published
-/// per-CPU resume handle ([`reschedule_current`]) — no scheduler borrow is
-/// needed in the body — and is woken by [`crate::waitq::app_store_wake`] the
-/// instant the boot path resolves the latch (available or unavailable). A
-/// caller with no live dispatch loop (a host test) cannot park, so the loop
-/// breaks rather than busy-spinning; such a build never leaves the latch
-/// pending. A termination deferred against the child unwinds the wait.
-fn body_wait_app_store(
-    services: &'static crate::spawn_services::SpawnServices,
-    task: u64,
-) -> Result<(), Errno> {
-    let Some(store) = services.app_store() else {
-        return Ok(());
-    };
-    if !store.is_pending() {
-        return Ok(());
+/// # Errors
+///
+/// [`Errno::Interrupted`] once `task` is to end.
+fn body_wait_app_store(store: &crate::appspawn::AppStore, task: u64) -> Result<(), Errno> {
+    let over = || !store.is_pending() || crate::procsignal::kill_pending(task);
+    let _ = crate::sleep::park_on_until(
+        &crate::waitq::APP_STORE_WAITQ,
+        crate::waitq::WakeKey::NONE,
+        crate::waitq::NO_DEADLINE,
+        over,
+    );
+    if crate::procsignal::kill_pending(task) {
+        return Err(Errno::Interrupted);
     }
-    crate::waitq::APP_STORE_WAITQ.register(task, crate::waitq::NO_DEADLINE)?;
-    let result = loop {
-        if !store.is_pending() {
-            break Ok(());
-        }
-        let cpu = services.runtime().current_cpu();
-        if !reschedule_current(cpu, RescheduleAction::Park) {
-            break Ok(());
-        }
-        if crate::procsignal::kill_pending(task) {
-            break Err(Errno::Interrupted);
-        }
-    };
-    crate::waitq::APP_STORE_WAITQ.deregister(task);
-    result
+    Ok(())
 }
 
 /// Resolve, verify, and authorise the on-disk store bundle `bundle` through
@@ -17723,9 +17794,10 @@ fn body_wait_app_store(
 ///
 ///
 /// A bundle of the system's own stores is loaded once for everybody who wants
-/// it at the same time ([`crate::launch_load`]). With `ahead`, nobody does yet:
-/// `task` then reads only while others leave the disk alone, until somebody
-/// starts the program.
+/// it at the same time ([`crate::launch_load`]), and read in its turn among the
+/// others being loaded ([`LoadPace`]). Those that ask before there is a store read in
+/// the order they asked, once there is. With `ahead`, nobody wants it yet: `task` then
+/// reads only while others leave the disk alone, until somebody starts the program.
 fn body_load_bundle(
     services: &'static crate::spawn_services::SpawnServices,
     uid: u32,
@@ -17738,9 +17810,6 @@ fn body_load_bundle(
     let Some(store) = services.app_store() else {
         return Err(Errno::NotFound);
     };
-    if !store.is_available() {
-        return Err(Errno::NotFound);
-    }
     // Another's load is served re-authorised as a program read: the caller must
     // still be able to read the entry point, and its mount still run programs.
     let serve = |app: alloc::sync::Arc<tairix_appload::LoadedApp>| {
@@ -17773,33 +17842,25 @@ fn body_load_bundle(
             Turn::Load(own) => loading = Some(own),
         }
     }
-    let aside_ns = core::cell::Cell::new(0u64);
-    let stand_aside = |file: &crate::fs::NodeHandle| {
-        let Some(own) = loading.as_ref().filter(|own| !own.wanted()) else {
-            return Ok(());
-        };
-        let from = services.runtime().now_ns();
-        services
-            .filesystem()
-            .await_quiet(file, &|until| own.stand_aside(task, until));
-        let stood = services.runtime().now_ns().saturating_sub(from);
-        aside_ns.set(aside_ns.get().saturating_add(stood));
-        if crate::procsignal::kill_pending(task) {
-            Err(Errno::Interrupted)
-        } else {
-            Ok(())
-        }
+    let pace = LoadPace {
+        services,
+        task,
+        ahead,
+        loading,
+        waited_ns: core::cell::Cell::new(0),
     };
-    let fs_store = crate::appspawn::FsBundleStore::new(services.filesystem(), uid, effective);
-    let fs_store = if ahead {
-        fs_store.standing_aside(&stand_aside)
-    } else {
-        fs_store
-    };
+    pace.take_place();
+    body_wait_app_store(store, task)?;
+    if !store.is_available() {
+        return Err(Errno::NotFound);
+    }
+    pace.begin();
+    let fs_store =
+        crate::appspawn::FsBundleStore::new(services.filesystem(), uid, effective).paced_by(&pace);
     let verifier = crate::appspawn::AnchorVerifier::new(store.anchor());
     let clock = RuntimeClock {
         runtime: services.runtime(),
-        aside_ns: &aside_ns,
+        waited_ns: &pace.waited_ns,
     };
     let loader = tairix_appload::AppLoader::new(tairix_appload::AppLoaderConfig {
         accepted_abi_version: tairix_abi::ABI_VERSION_CURRENT,
@@ -17821,7 +17882,7 @@ fn body_load_bundle(
         .load(bundle, &full_grants, mode)
         .map(alloc::sync::Arc::new)
         .map_err(crate::appspawn::app_error_errno)?;
-    if let Some(own) = loading {
+    if let Some(own) = pace.loading {
         if ahead && !own.wanted() {
             store.cache_ahead(bundle, &app);
         } else {
@@ -17834,7 +17895,8 @@ fn body_load_bundle(
 
 /// Load the bundle whose entry point `path` names into the launch cache for
 /// `task`, under its `(uid, effective)` authority, so a later spawn of it waits
-/// for no disk; the disk is read only while others leave it alone.
+/// for no disk; the disk is read only while others leave it alone, and not
+/// before the boot lets anything be read for later.
 ///
 /// # Errors
 ///
@@ -17856,8 +17918,12 @@ fn prepare_bundle(
     if !crate::appspawn::AppStore::cacheable_bundle(bundle) {
         return Err(Errno::NotSupported);
     }
-    body_wait_app_store(services, task)?;
     let store = services.app_store().ok_or(Errno::NotFound)?;
+    body_wait_app_store(store, task)?;
+    store.await_ahead(|| crate::procsignal::kill_pending(task));
+    if crate::procsignal::kill_pending(task) {
+        return Err(Errno::Interrupted);
+    }
     if !store.cached_present(bundle) {
         let run = At {
             start: Start::Root,
@@ -17992,9 +18058,6 @@ fn build_child_image(
         collected(args.len(), args.iter().map(Vec::as_slice)).ok_or(Errno::OutOfMemory)?;
     let env_views =
         collected(env.len(), env.iter().map(Vec::as_slice)).ok_or(Errno::OutOfMemory)?;
-    if matches!(plan, LoadPlan::Bundle { .. }) {
-        body_wait_app_store(services, task)?;
-    }
     let _loading = crate::cpufreq::Loading::begin(|| services.runtime().now_ns());
     match plan {
         LoadPlan::Prebuilt { rxe, requested } => build_from_bytes(
@@ -26438,6 +26501,76 @@ mod tests {
         assert_eq!(app.run_image(), run.as_slice());
         assert_eq!(fs.read_bytes(), read, "from memory");
         assert!(store.keeps_ahead(run.len()), "as any started one's is");
+    }
+
+    /// Nothing is prepared while the boot wants the disk, not so much as looked for,
+    /// but a program that is started then is loaded.
+    #[test]
+    fn a_program_is_prepared_once_the_boot_lets_it_be() {
+        install_trace_filter();
+        let boot = crate::test_boot::HostBoot::claim();
+        let (memfs, anchor, _) = crate::test_bundle::composed_bundle(alloc::vec![]);
+        let fs: &'static InstrumentedFs = crate::forever(Box::new(InstrumentedFs::new(memfs)));
+        let store: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        install_launch_cache(store);
+        store.hold_ahead(crate::NO_DEADLINE);
+        store.note_available();
+        let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let services = services_over(fs, store, &TestSpawnRuntime, audit);
+        let prepare = move |path: &'static [u8]| {
+            let grants = full_grants();
+            boot.spawn(move || prepare_bundle(services, boot.task(), 0, &grants, path))
+        };
+
+        let absent = prepare(b"/System/Commands/none.app/Run");
+        let ready = prepare(PREPARED);
+        boot.until_blocked(absent.id());
+        boot.until_blocked(ready.id());
+        assert_eq!(fs.read_bytes(), 0);
+        let mode = tairix_appload::LoadMode::Ordinary;
+        let grants = full_grants();
+        assert!(
+            body_load_bundle(services, 0, &grants, BUNDLE_ROOT, mode, boot.task(), false).is_ok()
+        );
+        boot.until_blocked(ready.id());
+
+        store.let_ahead();
+        assert_eq!(absent.join(), Err(Errno::NotFound));
+        assert_eq!(ready.join(), Ok(()));
+        assert_eq!(fs.waits(), 0, "it was there already");
+    }
+
+    /// Of two starts asked for before there is a store, the first is read first once there
+    /// is one.
+    #[test]
+    fn a_start_keeps_its_turn_while_there_is_no_store() {
+        install_trace_filter();
+        let boot = crate::test_boot::HostBoot::claim();
+        let (memfs, anchor, _run) = crate::test_bundle::composed_bundle(alloc::vec![]);
+        let fs: &'static InstrumentedFs = crate::forever(Box::new(InstrumentedFs::new(memfs)));
+        let store: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let services = services_over(fs, store, &TestSpawnRuntime, audit);
+        let first = boot.spawn(move || {
+            let mode = tairix_appload::LoadMode::Ordinary;
+            let grants = full_grants();
+            body_load_bundle(services, 0, &grants, BUNDLE_ROOT, mode, boot.task(), false).is_ok()
+        });
+        boot.until_blocked(first.id());
+        let turn = store
+            .loads()
+            .turn("/System/Commands/ls.app", boot.task(), true, || None);
+        let Ok(crate::launch_load::Turn::Load(second)) = turn else {
+            panic!("nobody else loads it");
+        };
+        second.take_place();
+        assert_eq!(fs.read_bytes(), 0);
+        store.note_available();
+        second.stand_in_line(boot.task());
+        assert_ne!(fs.read_bytes(), 0, "it went before");
+        assert!(first.join());
     }
 
     /// A program started while it is being prepared is read once: what prepares
@@ -36570,6 +36703,8 @@ mod tests {
         before_held: tairix_sync::SpinLock<Option<Box<dyn FnOnce() + Send>>>,
         /// Every page a held fault backed, in order.
         held: tairix_sync::SpinLock<Vec<u64>>,
+        /// How many pages in a row it says each such fault backed.
+        run: tairix_sync::SpinLock<u64>,
         /// What a held fault the space still holds is refused with, if
         /// anything: the machine short of memory.
         held_refusal: tairix_sync::SpinLock<Option<Errno>>,
@@ -36582,6 +36717,7 @@ mod tests {
                 release: tairix_sync::SpinLock::new(None),
                 before_held: tairix_sync::SpinLock::new(None),
                 held: tairix_sync::SpinLock::new(Vec::new()),
+                run: tairix_sync::SpinLock::new(1),
                 held_refusal: tairix_sync::SpinLock::new(None),
             }
         }
@@ -36614,11 +36750,11 @@ mod tests {
             *self.mapping.lock() = Some((len, flags.bits(), addr_hint));
             Ok(0x5000_0000 | addr_hint)
         }
-        fn map_held(&self, page_va: u64, holds: &dyn Fn() -> bool) -> Result<(), Errno> {
+        fn map_held(&self, page_va: u64, held: &dyn Fn() -> u64) -> Result<u64, Errno> {
             if let Some(race) = self.before_held.lock().take() {
                 race();
             }
-            if !holds() {
+            if held() == 0 {
                 return Err(Errno::NotFound);
             }
             if let Some(refusal) = *self.held_refusal.lock() {
@@ -36626,7 +36762,7 @@ mod tests {
             }
             self.held.lock().push(page_va);
             self.map(PAGE_SIZE, tairix_abi::MapFlags::FIXED, page_va)
-                .map(drop)
+                .map(|_| *self.run.lock())
         }
         fn unmap(
             &self,
@@ -39200,6 +39336,22 @@ mod tests {
         );
     }
 
+    /// Pages nobody has touched are backed only where memory is known to be plentiful;
+    /// the touched one always is.
+    #[test]
+    fn a_run_is_backed_only_while_memory_is_plentiful() {
+        assert_eq!(may_back(5, Some(PressureBand::Normal)), 5);
+        for short in [
+            None,
+            Some(PressureBand::Mild),
+            Some(PressureBand::Moderate),
+            Some(PressureBand::Critical),
+        ] {
+            assert_eq!(may_back(5, short), 1, "{short:?}");
+            assert_eq!(may_back(0, short), 0);
+        }
+    }
+
     /// A sibling's release that takes a page's range before the fault holds the
     /// space's lock leaves the page unmapped: nothing is backed, so no page
     /// outlives the record that held it, and a fault with no scheduler to wait
@@ -39920,12 +40072,12 @@ mod tests {
             }
             mapped
         }
-        fn map_held(&self, page_va: u64, holds: &dyn Fn() -> bool) -> Result<(), Errno> {
-            if !holds() {
+        fn map_held(&self, page_va: u64, held: &dyn Fn() -> u64) -> Result<u64, Errno> {
+            if held() == 0 {
                 return Err(Errno::NotFound);
             }
             self.map(PAGE_SIZE, tairix_abi::MapFlags::FIXED, page_va)
-                .map(drop)
+                .map(|_| 1)
         }
         fn unmap(
             &self,
@@ -40602,6 +40754,9 @@ mod tests {
         fn map_anonymous(&mut self, _base: u64, _pages: u64) -> Result<u64, LiveSpaceError> {
             Err(LiveSpaceError::Anon(AnonError::OutOfMemory))
         }
+        fn back_anonymous(&mut self, _page_va: u64, _held: u64) -> Result<u64, LiveSpaceError> {
+            Err(LiveSpaceError::Anon(AnonError::OutOfMemory))
+        }
         fn map_anonymous_placed(&mut self, _pages: u64) -> Result<u64, LiveSpaceError> {
             Err(LiveSpaceError::Anon(AnonError::OutOfMemory))
         }
@@ -40799,8 +40954,9 @@ mod tests {
     /// path, one in-place delta per faulted page. This drives both halves —
     /// reserve, then fault the page in — and asserts the caller's snapshot
     /// reaches it afterwards.
+    /// A fault's page and those backed with it all reach the snapshot, and none past them.
     #[test]
-    fn a_faulted_page_of_a_mapped_region_becomes_reachable_through_the_snapshot() {
+    fn faulted_pages_of_a_mapped_region_become_reachable_through_the_snapshot() {
         install_trace_filter();
         let sink = make_sink();
         // `with_cpus(1)` reports current CPU 0 — the slot the live space is
@@ -40827,6 +40983,8 @@ mod tests {
         // fabricates the reservation base as `0x5000_0000 | addr_hint`, so a
         // `FIXED` request hinting `0x4000` reserves the region here.
         let heap = Page::from_addr(VirtAddr::new(0x5000_4000)).expect("aligned");
+        let next = Page::from_addr(VirtAddr::new(0x5000_5000)).expect("aligned");
+        let past = Page::from_addr(VirtAddr::new(0x5000_6000)).expect("aligned");
 
         // Register the spawn-time snapshot: an empty space (no heap page).
         {
@@ -40850,23 +41008,26 @@ mod tests {
             .translate(heap)
             .is_none());
 
-        // Publish a live space holding the page the fault path will back —
-        // the state after the producer committed that one page.
+        // Publish a live space holding the pages the fault path will back —
+        // the state after the producer committed them — and one it will not.
         let mut live_space = AddressSpace::new(HostPageTable::new());
-        live_space
-            .map(heap, Frame(9), MapFlags::READ | MapFlags::USER)
-            .expect("map heap page");
+        for (page, frame) in [(heap, 9), (next, 10), (past, 11)] {
+            live_space
+                .map(page, Frame(frame), MapFlags::READ | MapFlags::USER)
+                .expect("map heap page");
+        }
         let (live, _observer) = PublishedLive::published(live_space);
         let _guard = crate::kthread::publish_live_space_for_test(cpu, live);
 
         let producer: &'static RecordingMemMap = crate::forever(Box::new(RecordingMemMap::new()));
+        *producer.run.lock() = 2;
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
         .with_mem_map(producer);
 
         assert_eq!(
-            h.mem_map(&ctx, 0x1000, tairix_abi::MapFlags::FIXED, 0x4000),
+            h.mem_map(&ctx, 0x3000, tairix_abi::MapFlags::FIXED, 0x4000),
             Ok(0x5000_4000),
             "the region is reserved at the producer's base"
         );
@@ -40897,6 +41058,8 @@ mod tests {
         let (frame, flags) = space.translate(heap).expect("heap page now visible");
         assert_eq!(frame, Frame(9));
         assert!(flags.contains(MapFlags::USER));
+        let backed = |page| space.translate(page).map(|(frame, _)| frame);
+        assert_eq!((backed(next), backed(past)), (Some(Frame(10)), None));
     }
 
     /// Releasing a region drops exactly its pages from the caller's
@@ -59990,8 +60153,6 @@ mod tests {
     const WS_TOPIC_PRESSURE: u64 = tairix_abi::NoticeTopic::MemoryPressure as u64;
     const WS_TOPIC_LEASE: u64 = tairix_abi::NoticeTopic::DisplayLease as u64;
     const WS_KIND_PORT_ROOM: u32 = tairix_abi::WaitSourceKind::PortRoom as u32;
-
-    use tairix_reclaim::PressureBand;
 
     /// A [`ProcessWait`] test double over the real [`ProcessTable`]
     /// bookkeeping, so the wait-set `Child` tests exercise the same matcher

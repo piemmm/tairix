@@ -51,7 +51,7 @@
 
 use tairix_abi::{
     compatible_key, CapabilityId, DmaCoherence, DriverBindKey, DriverError, DriverHandle,
-    DriverHost, RegisterBlock,
+    DriverHost, RegisterBlock, EXACT_BIND_PRIORITY,
 };
 use tairix_partids::bcm2711::PCIE_COMPATIBLE;
 
@@ -75,10 +75,6 @@ pub const DEFAULT_LINK_POLLS: u32 = 20;
 /// Microseconds between link-up polls (5 ms).
 const LINK_POLL_INTERVAL_US: u32 = 5_000;
 
-/// The bind priority [`BIND_KEYS`] carries. An exact
-/// `compatible`-string match ranks above a generic class-wildcard driver.
-const BIND_PRIORITY: u16 = 10;
-
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the register window, the MSI vector the xHCI driver's completion interrupt
 /// rides, and publishing the USB host function it enumerates.
@@ -93,7 +89,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// matched by its `compatible`. The single source the signed-manifest bind
 /// table is authored from and `devmgr` resolves a node against.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(PCIE_COMPATIBLE),
 )];
 

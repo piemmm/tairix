@@ -116,6 +116,11 @@ impl PhysMap for ConfiguredPhysMap {
         false
     }
 
+    fn evict_lines(&self, first: NonNull<u8>, stride: usize, count: usize) -> bool {
+        paging::flush_lines(first.as_ptr().addr(), stride, count);
+        true
+    }
+
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {
         // Deliberate no-op: the x86_64 instruction cache is coherent with
         // kernel data writes, so freshly loaded code needs no maintenance.

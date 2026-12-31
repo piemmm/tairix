@@ -304,25 +304,19 @@ fn gicc_ctlr_group0_fiq_bits_match_the_gicv2_spec() {
     assert_eq!(GICC_CTLR_FIQEN, 0b1000);
 }
 
+/// The Secure world's groups read as zero and take no write; a kernel that may choose
+/// them finds them as they were once it has asked.
 #[test]
-fn set_group0_clears_only_the_target_group_bit() {
+fn a_group_is_this_kernels_only_where_a_write_to_it_takes() {
     let gic = Gicv2::new(MockGicMmio::new());
-    // Start with every bit in IGROUPR0 set to Group 1 (the reset for a
-    // Non-secure view), then move only the watchdog PPI (27) to Group 0
-    // and confirm no sibling bit changed.
-    gic.mmio.gicd_write(igroupr_offset(27), 0xFFFF_FFFF);
-    gic.set_group(27, true);
-    // Every bit stays set except PPI 27, now Group 0.
-    assert_eq!(gic.mmio.gicd_read(igroupr_offset(27)), !(1u32 << 27));
-}
-
-#[test]
-fn set_group1_restores_only_the_target_group_bit() {
+    for found in [0, 1 << 27, 0x0F00_00F0] {
+        gic.mmio.gicd_write(igroupr_offset(27), found);
+        assert!(gic.owns_group(27));
+        assert_eq!(gic.mmio.gicd_read(igroupr_offset(27)), found);
+    }
     let gic = Gicv2::new(MockGicMmio::new());
-    // From all-Group-0 (0), returning PPI 27 to Group 1 sets exactly
-    // its bit — the fail-closed revert of the probe.
-    gic.set_group(27, false);
-    assert_eq!(gic.mmio.gicd_read(igroupr_offset(27)), 1 << 27);
+    gic.mmio.secure.lock().unwrap().push(igroupr_offset(27));
+    assert!(!gic.owns_group(27));
 }
 
 #[test]
@@ -359,14 +353,43 @@ fn route_selfsample_fiq_isolates_one_line_to_group0_and_keeps_the_rest_irq() {
     );
 }
 
+/// A GIC whose groups all start in Group 0 forwards Group 0 alone. Regression: undoing
+/// the route left every interrupt in Group 1, which that never forwards.
 #[test]
-fn gicc_and_gicd_ctlr_round_trip() {
+fn an_undone_fiq_route_leaves_every_interrupt_in_the_group_it_was_found_in() {
     let gic = Gicv2::new(MockGicMmio::new());
-    let ctlr = GICC_CTLR_ENABLE_GRP0 | (1 << 1) | GICC_CTLR_FIQEN;
-    gic.write_gicc_ctlr(ctlr);
-    assert_eq!(gic.read_gicc_ctlr(), ctlr);
-    gic.write_gicd_ctlr(0b11);
-    assert_eq!(gic.read_gicd_ctlr(), 0b11);
+    gic.mmio.gicd_write(GICD_TYPER, 2);
+    gic.init_distributor();
+    gic.init_cpu_interface();
+    let found = [0, 0x0000_0F0F, 0];
+    for (word, held) in found.into_iter().enumerate() {
+        gic.mmio.gicd_write(GICD_IGROUPR + word * 4, held);
+    }
+
+    let saved = gic.fiq_route();
+    gic.route_selfsample_fiq(27);
+    assert_ne!(gic.fiq_route(), saved);
+    gic.restore_fiq(&saved);
+
+    assert_eq!(gic.fiq_route(), saved);
+    let groups = [0, 1, 2].map(|word| gic.mmio.gicd_read(GICD_IGROUPR + word * 4));
+    assert_eq!(groups, found);
+    assert_eq!(gic.mmio.gicd_read(GICD_CTLR), GICC_CTLR_ENABLE_GRP0);
+    assert_eq!(gic.mmio.gicc_read(GICC_CTLR), GICC_CTLR_ENABLE_GRP0);
+}
+
+/// `ITLinesNumber` counts no more words than a saved route holds.
+#[test]
+fn the_largest_gic_s_groups_are_all_put_back() {
+    let gic = Gicv2::new(MockGicMmio::new());
+    gic.mmio.gicd_write(GICD_TYPER, GICD_TYPER_ITLINES_MASK);
+    let last = GICD_IGROUPR + (IGROUPR_WORDS - 1) * 4;
+    gic.mmio.gicd_write(last, 0x55);
+    let saved = gic.fiq_route();
+    gic.route_selfsample_fiq(27);
+    assert_eq!(gic.mmio.gicd_read(last), GROUP1_ALL);
+    gic.restore_fiq(&saved);
+    assert_eq!(gic.mmio.gicd_read(last), 0x55);
 }
 
 #[test]

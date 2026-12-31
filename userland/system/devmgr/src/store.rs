@@ -86,6 +86,16 @@ impl CatalogueDriver {
     }
 }
 
+/// The installed drivers, as far as the store has been read.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Catalogue {
+    /// Those read so far, all of the
+    /// [folders read first](tairix_abi::driver_store::is_first_folder) among them.
+    pub drivers: Vec<CatalogueDriver>,
+    /// Whether that is every one installed.
+    pub whole: bool,
+}
+
 /// Fetch the installed driver catalogue by issuing one
 /// [`StoreRequest::Catalogue`] call through `call` and decoding the framed
 /// reply into owned [`CatalogueDriver`] records.
@@ -102,7 +112,7 @@ impl CatalogueDriver {
 pub fn fetch_catalogue<C: DriverStoreCall + ?Sized>(
     call: &mut C,
     reply_buf: &mut [u8],
-) -> Result<Vec<CatalogueDriver>, Errno> {
+) -> Result<Catalogue, Errno> {
     let mut request = [0u8; 1];
     let request_len = StoreRequest::Catalogue.encode(&mut request)?;
     let reply_len = call.call(&request[..request_len], reply_buf)?;
@@ -110,7 +120,9 @@ pub fn fetch_catalogue<C: DriverStoreCall + ?Sized>(
     let mut drivers = Vec::new();
     let mut keys = [DriverBindKey::new(0, tairix_abi::HwMatchKey::virtio(0));
         DRIVER_MANIFEST_MAX_BIND_KEYS as usize];
-    for entry in decode_catalogue_reply(&reply_buf[..reply_len])? {
+    let entries = decode_catalogue_reply(&reply_buf[..reply_len])?;
+    let whole = entries.is_whole();
+    for entry in entries {
         // A truncated entry fails the whole catalogue closed rather than
         // yielding a partial inventory.
         let entry = entry?;
@@ -120,7 +132,7 @@ pub fn fetch_catalogue<C: DriverStoreCall + ?Sized>(
             bind_keys: keys[..count].to_vec(),
         });
     }
-    Ok(drivers)
+    Ok(Catalogue { drivers, whole })
 }
 
 /// Ask the kernel to load the bundle `bundle_id` for the matched hardware-
@@ -174,15 +186,32 @@ pub fn unload_driver<C: DriverStoreCall + ?Sized>(
     decode_unload_reply(&reply[..reply_len])
 }
 
+/// Frame a catalogue of `drivers`, all of the store, none of a folder read first.
+#[cfg(test)]
+pub(crate) fn frame_catalogue(
+    reply: &mut [u8],
+    drivers: &[(u32, Vec<DriverBindKey>)],
+) -> Result<usize, Errno> {
+    use tairix_abi::driver_store::{encode_catalogue_reply, CatalogueItem};
+
+    let items: Vec<CatalogueItem<'_>> = drivers
+        .iter()
+        .map(|(bundle_id, keys)| CatalogueItem {
+            bundle_id: *bundle_id,
+            first: false,
+            bind_keys: keys,
+        })
+        .collect();
+    encode_catalogue_reply(reply, &items, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use alloc::vec;
 
-    use tairix_abi::driver_store::{
-        encode_catalogue_reply, encode_error_reply, encode_load_reply, encode_unload_reply,
-    };
+    use tairix_abi::driver_store::{encode_error_reply, encode_load_reply, encode_unload_reply};
     use tairix_abi::HwMatchKey;
 
     fn bind(priority: u16, virtio: u32) -> DriverBindKey {
@@ -201,14 +230,7 @@ mod tests {
     impl DriverStoreCall for ScriptedStore {
         fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
             match StoreRequest::decode(request)? {
-                StoreRequest::Catalogue => {
-                    let entries: Vec<(u32, &[DriverBindKey])> = self
-                        .catalogue
-                        .iter()
-                        .map(|(id, keys)| (*id, keys.as_slice()))
-                        .collect();
-                    encode_catalogue_reply(reply, &entries)
-                }
+                StoreRequest::Catalogue => frame_catalogue(reply, &self.catalogue),
                 StoreRequest::Load { bundle_id, node_id } => {
                     self.last_load = Some((bundle_id, node_id));
                     encode_load_reply(reply, 0xAB00 + u64::from(bundle_id))
@@ -257,7 +279,9 @@ mod tests {
             last_unload: None,
         };
         let mut buf = [0u8; 1024];
-        let drivers = fetch_catalogue(&mut store, &mut buf).expect("a readable store");
+        let Catalogue { drivers, whole } =
+            fetch_catalogue(&mut store, &mut buf).expect("a readable store");
+        assert!(whole);
         assert_eq!(drivers.len(), 2);
         assert_eq!(drivers[0].bundle_id, 10);
         assert_eq!(drivers[0].bind_keys, vec![bind(5, 0x1234)]);
@@ -277,6 +301,7 @@ mod tests {
         let mut buf = [0u8; 64];
         assert!(fetch_catalogue(&mut store, &mut buf)
             .expect("an empty store")
+            .drivers
             .is_empty());
     }
 

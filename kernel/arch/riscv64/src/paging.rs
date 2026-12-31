@@ -721,20 +721,13 @@ impl TlbShootdown for AddressSpace {
         }
     }
 
-    fn publish_mappings(&mut self, _start_vaddr: u64, page_count: usize) {
-        // Sv39 permits an implementation to cache invalid entries, so
-        // making a leaf valid genuinely needs the fence — this port cannot
-        // publish an installation with a bare barrier the way aarch64 can.
-        // One whole-hart fence covers the range, but it reaches only *this*
-        // hart: a space active on several (the kernel remap window, the
-        // boot root) owes the others one too, which the port declares
-        // through `CrossCpuTlbShootdown::publish_needs_remote` so the
-        // consumer follows this with an SBI RFENCE. An address space has no
-        // way to know which harts share it, so the reach cannot be decided
-        // here.
-        if page_count != 0 {
-            invalidate_all_local();
-        }
+    fn publish_mappings(&mut self, start_vaddr: u64, page_count: usize) {
+        // Sv39 permits an implementation to cache invalid entries, so making a
+        // leaf valid needs the fence, not a bare barrier. It reaches this hart
+        // alone: a space active on several owes the others one too, which the
+        // port declares through `CrossCpuTlbShootdown::publish_needs_remote`
+        // and the consumer, which knows the harts, issues.
+        invalidate_range_local(start_vaddr, page_count);
     }
 }
 

@@ -52,8 +52,9 @@ an unreadable, oversized, non-UTF-8, or malformed store contributes an empty
 catalog **plus a ready-to-print warning line** — the desktop degrades to a
 calm empty library and says why on `stderr`, never guessing at a half-parsed
 store (`AGENTS.md` §2.24, §5.4). The merged catalog is handed to the popup
-with `DesktopShell::set_library`; a `LibraryLaunch { entry }` response is
-resolved back through that catalog to the entry's bundle `Run` path.
+with `Taskbar::set_library_catalog`; a `LibraryLaunch { entry }` response is
+resolved back through that catalog to the entry's bundle `Run` path, once the
+walk of the installed bundles has landed (`Programs::open`).
 
 All three things a program can ask for — to run, to run as an administrator,
 and a shortcut — go through the one `catalogued` lookup, so a program can never
@@ -292,8 +293,9 @@ the display — the witness that the desktop is *visible*, not merely
 presenting, since every frame before it is black to a degree. It carries how
 many steps of the reveal and of the backdrop's dissolve reached the display
 (`frames`), the longest any was waited for (`longest_us`) and how far into the
-arrival that wait began (`longest_from_us`), and how long the screen was the
-session's and black before the reveal began (`dark_us`). A
+arrival that wait began (`longest_from_us`), how long the screen was the
+session's and black before the reveal began (`dark_us`), and how far into the
+arrival the wallpaper came (`papered_us`). A
 reduced-motion theme is settled on its first frame, so its witness lands
 there; nothing is ever said twice. A fade heading for black never announces
 at all: it reaches black, not visibility. The desktop QEMU verticals gate their
@@ -474,9 +476,8 @@ live device events" thread:
   without double-painting, and a motion that crosses no control — over the
   desktop, over a window, or over dead space on the bar — repaints nothing at
   all.
-- `set_library` hands the popup the merged catalog (refreshing an open popup
-  in place) and `raise_window` shows, raises, and focuses a tracked task's
-  window — the file manager's idempotent open.
+- `raise_window` shows, raises, and focuses a tracked task's window — the file
+  manager's idempotent open.
 - A faulting `InputSource` ends the `pump` with its `Errno`; the events drained
   before the fault stay applied and the embedder replaces or re-polls the
   source (`AGENTS.md` §2.9 / §19.5).

@@ -632,10 +632,6 @@ pub fn decode_zone_store_reply(bytes: &[u8]) -> Result<Option<NonZeroU64>, Errno
 
 // --- The authority -> session wake mailbox ---------------------------------
 
-/// High tag of a desktop session's wake-mailbox endpoint id (see
-/// [`session_wake_endpoint`]).
-const WAKE_ENDPOINT_TAG: u64 = 0x5345_0000_0000_0000;
-
 /// Magic word identifying a session wake message (`"SEW1"` little-endian).
 pub const SESSION_WAKE_MAGIC: u32 = u32::from_le_bytes(*b"SEW1");
 
@@ -643,12 +639,8 @@ pub const SESSION_WAKE_MAGIC: u32 = u32::from_le_bytes(*b"SEW1");
 pub const SESSION_WAKE_LEN: usize = 8;
 
 /// The wake-mailbox endpoint id a desktop session binds for the authority's
-/// messages: the session's own kernel task id under a fixed high tag, so
-/// every session binds a distinct, collision-free, unreserved id — the same
-/// naming rule the Switchboard command mailbox and the window channel's
-/// event mailboxes follow. A pid is bounded to [`crate::PID_MAX`] precisely
-/// so it fits beneath the tag, which is what makes the derivation lossless
-/// and the four tagged namespaces mutually disjoint.
+/// messages, named for the session's own process
+/// ([`crate::ipc::ProcessPorts`]).
 ///
 /// The session parks on this mailbox as a member of the wait-set it already
 /// drains, so a switched-away session is woken by an event and never polls.
@@ -660,7 +652,7 @@ pub const SESSION_WAKE_LEN: usize = 8;
 /// this message.
 #[must_use]
 pub const fn session_wake_endpoint(pid: u64) -> u64 {
-    WAKE_ENDPOINT_TAG | (pid & crate::PID_MAX)
+    crate::ipc::ProcessPorts::SessionWake.port(pid, 0)
 }
 
 /// The argument the authority starts a desktop with: read whatever needs no

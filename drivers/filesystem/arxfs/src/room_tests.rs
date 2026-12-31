@@ -565,7 +565,8 @@ fn crowded_map() -> (ARXFS<SparseBlock>, u64, u64) {
             continue;
         };
         let bs = fs.block_size;
-        for written in [geom.header_block(), victim] {
+        let with_it = fs.allocator().expect("writable").cache.dirty_run(victim);
+        for written in with_it.chain([geom.header_block()]) {
             fs.block_mut()
                 .blocks
                 .entry(written)

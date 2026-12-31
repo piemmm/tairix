@@ -742,36 +742,78 @@ unsafe fn route_watchdog_group0() {
     }
 }
 
-/// The bounded spin cap for [`probe_fiq_deliverability`]: a hard ceiling on
-/// loop iterations that backs up the counter deadline so the probe can
-/// never spin unbounded even with a broken counter (fail closed, §no-hacks).
-#[cfg(all(
-    target_arch = "aarch64",
-    target_os = "none",
-    feature = "watchdog-diagnostics"
+/// What bounds [`await_fiq`].
+#[cfg(any(
+    test,
+    all(
+        target_arch = "aarch64",
+        target_os = "none",
+        feature = "watchdog-diagnostics"
+    )
 ))]
-const MAX_PROBE_SPINS: u64 = 100_000_000;
+#[derive(Copy, Clone)]
+struct FiqWait {
+    /// Ticks an interrupt the GIC holds may stay untaken.
+    grace: u64,
+    /// Ticks in all, for a timer that never fires.
+    limit: u64,
+    /// Looks in all, for a counter that stands still.
+    looks: u64,
+}
+
+/// Wait for the probe's FIQ: whether one was `taken`.
+///
+/// An interrupt the GIC has held `pending` untaken for the bound's grace is one this
+/// CPU is never given. It is asked, not timed from the start, since an emulator raises
+/// the interrupt on a thread its host may run late.
+#[cfg(any(
+    test,
+    all(
+        target_arch = "aarch64",
+        target_os = "none",
+        feature = "watchdog-diagnostics"
+    )
+))]
+fn await_fiq(
+    taken: impl Fn() -> bool,
+    pending: impl Fn() -> bool,
+    now: impl Fn() -> u64,
+    bound: FiqWait,
+) -> bool {
+    let start = now();
+    let mut held_since = None;
+    for _ in 0..bound.looks {
+        if taken() {
+            return true;
+        }
+        let at = now();
+        if held_since.is_none() && pending() {
+            held_since = Some(at);
+        }
+        let refused = held_since.is_some_and(|since| at.wrapping_sub(since) >= bound.grace);
+        if refused || at.wrapping_sub(start) >= bound.limit {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    taken()
+}
 
 /// Probe, once on the boot CPU, whether the watchdog cadence can be
 /// delivered as a **non-maskable FIQ** to the non-secure kernel, caching
 /// and returning the capability.
 ///
-/// Group 0 / FIQ routing to non-secure EL1 is platform/firmware-owned and
-/// cannot be known a priori (it differs QEMU `virt` vs the Pi 4 GIC-400),
-/// so this *measures* it: it routes the cadence PPI to Group 0, enables
-/// Group 0 as FIQ, arms a short one-shot, deliberately masks `DAIF.I`
-/// (leaving `DAIF.F` clear) so only a non-maskable FIQ can fire in the
-/// window, and waits a bounded interval (a counter deadline with a spin
-/// ceiling) for an FIQ to actually be taken. This is a hardware-handshake
-/// spin with a bounded budget, not a steady-state busy-loop.
+/// A GIC that keeps Group 0 for the Secure world says so, and is not waited
+/// on. Whether any other delivers one here is the platform's and its firmware's
+/// to decide, so it is *measured*: the cadence PPI is routed to Group 0, a short
+/// one-shot armed, `DAIF.I` masked with `DAIF.F` clear so that only an FIQ can
+/// arrive, and an FIQ waited for: a millisecond past the GIC holding one, and a
+/// second at the most.
 ///
-/// **Fail closed:** if no FIQ arrives (the secure-world case) the perturbed
-/// group/enable state is restored *verbatim* from the values saved before
-/// the probe — so the ordinary-IRQ enable bit is preserved on any GIC
-/// security configuration — and the capability is
-/// [`FeatureSupport::Unsupported`], leaving the complete cross-CPU buddy
-/// detector in place with no broken channel. Idempotent: a second call
-/// returns the cached capability.
+/// **Fail closed:** where none arrives, the groups and enables it changed are
+/// put back *verbatim* and the capability is [`FeatureSupport::Unsupported`],
+/// leaving the complete cross-CPU buddy detector in place with no broken
+/// channel. Idempotent: a second call returns the cached capability.
 ///
 /// # Safety
 ///
@@ -796,7 +838,7 @@ pub unsafe fn probe_fiq_deliverability(counter_hz: u64) -> FeatureSupport {
         return fiq_deliverability();
     }
     // SAFETY: GIC up per this fn's contract.
-    if !unsafe { crate::gic::selfsample_fiq_reachable() } {
+    if !unsafe { crate::gic::selfsample_fiq_reachable(WATCHDOG_PPI) } {
         FIQ_DELIVERABLE.store(2, Ordering::Relaxed);
         return fiq_deliverability();
     }
@@ -804,10 +846,6 @@ pub unsafe fn probe_fiq_deliverability(counter_hz: u64) -> FeatureSupport {
     // re-arms the one-shot to ~1 s rather than a zero-tick storm.
     WATCHDOG_INTERVAL_TICKS.store(counter_hz, Ordering::Relaxed);
 
-    // Save the interrupt-group / enable state the probe perturbs, to restore
-    // verbatim on a fail-closed revert. The saved values already carry the
-    // ordinary-IRQ enable bit, so restoring them is safe regardless of the
-    // GIC's Security configuration.
     // SAFETY: GIC up per this fn's contract.
     let saved = unsafe { crate::gic::selfsample_route() };
 
@@ -823,29 +861,23 @@ pub unsafe fn probe_fiq_deliverability(counter_hz: u64) -> FeatureSupport {
     }
 
     FIQ_TAKEN.store(false, Ordering::Relaxed);
-    // Arm the cadence to fire very soon (~1 ms) so the probe window is short.
-    arm((counter_hz / 1000).max(1));
-
+    let millisecond = (counter_hz / 1000).max(1);
+    arm(millisecond);
     let delivered = in_fiq_window(&LocalPe, || {
-        // A counter deadline (~20 ms) backed by a hard iteration cap; a FIQ
-        // that can reach this CPU fires within the ~1 ms arm above.
-        let start = read_cntpct();
-        let deadline = counter_hz / 50;
-        let mut spins = 0u64;
-        while !FIQ_TAKEN.load(Ordering::Relaxed) {
-            if read_cntpct().wrapping_sub(start) >= deadline || spins >= MAX_PROBE_SPINS {
-                break;
-            }
-            spins += 1;
-            core::hint::spin_loop();
-        }
-        FIQ_TAKEN.load(Ordering::Relaxed)
+        await_fiq(
+            || FIQ_TAKEN.load(Ordering::Relaxed),
+            || crate::gic::GicOps::is_pending(&crate::gic::ActiveGic, WATCHDOG_PPI),
+            read_cntpct,
+            FiqWait {
+                grace: millisecond,
+                limit: counter_hz,
+                looks: 10_000_000,
+            },
+        )
     });
     if delivered {
         FIQ_DELIVERABLE.store(1, Ordering::Relaxed);
     } else {
-        // Fail closed: restore the perturbed group/enable state verbatim,
-        // back to the buddy detector with no broken channel.
         // SAFETY: GIC up; this puts back the state saved before the route.
         // A restore the GIC refused leaves the cadence in Group 0 with FIQ
         // masked again, which delivers nothing.
@@ -1293,6 +1325,56 @@ mod tests {
         assert_eq!(during & crate::exceptions::daif::REGISTER_F, 0);
         assert_ne!(during & crate::exceptions::daif::REGISTER_I, 0);
         assert_eq!(pe.daif(), before);
+    }
+
+    /// Runs [`await_fiq`] over a counter that moves one tick at each reading: the
+    /// answer, and the tick it came at.
+    fn awaited(taken_at: Option<u64>, pending_at: Option<u64>) -> (bool, u64) {
+        const BOUND: FiqWait = FiqWait {
+            grace: 10,
+            limit: 1_000,
+            looks: 2_000,
+        };
+        let clock = core::cell::Cell::new(0);
+        let reached = |at: Option<u64>| at.is_some_and(|at| clock.get() >= at);
+        let answer = await_fiq(
+            || reached(taken_at),
+            || reached(pending_at),
+            || {
+                clock.set(clock.get() + 1);
+                clock.get()
+            },
+            BOUND,
+        );
+        (answer, clock.get())
+    }
+
+    /// However late the interrupt is raised, it is told from one this CPU is never
+    /// given, and that one is not waited on.
+    #[test]
+    fn a_probe_gives_up_on_an_fiq_held_from_it_and_not_on_a_late_one() {
+        assert_eq!(awaited(Some(1), Some(1)), (true, 1));
+        assert_eq!(awaited(Some(900), Some(900)), (true, 900));
+        assert_eq!(awaited(None, Some(5)), (false, 15), "held from it");
+        assert_eq!(awaited(None, Some(700)), (false, 710));
+        assert_eq!(awaited(None, None), (false, 1_001), "no timer");
+    }
+
+    /// A counter that stands still bounds nothing, so the looks are counted.
+    #[test]
+    fn a_probe_over_a_stopped_counter_still_ends() {
+        let looks = core::cell::Cell::new(0u64);
+        let taken = || {
+            looks.set(looks.get() + 1);
+            false
+        };
+        let bound = FiqWait {
+            grace: 10,
+            limit: 1_000,
+            looks: 50,
+        };
+        assert!(!await_fiq(taken, || false, || 7, bound));
+        assert_eq!(looks.get(), bound.looks + 1);
     }
 
     #[test]

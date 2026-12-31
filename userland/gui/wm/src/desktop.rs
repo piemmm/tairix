@@ -40,10 +40,15 @@ pub(super) enum DesktopRow<'a> {
     },
 }
 
+/// Whether `surface` lies over `screen` exactly.
+fn covers(surface: &Surface, screen: Rect) -> bool {
+    (surface.width(), surface.height()) == (screen.width, screen.height)
+}
+
 impl DesktopLayer {
     /// Whether it lies over `screen` exactly.
     fn fits(&self, screen: Rect) -> bool {
-        (self.surface.width(), self.surface.height()) == (screen.width, screen.height)
+        covers(&self.surface, screen)
     }
 
     pub(super) fn row(&self, y: u32) -> DesktopRow<'_> {
@@ -119,30 +124,23 @@ impl Compositor {
         })
     }
 
-    /// Begin dissolving the desktop layer into one that `paint` draws, whole and
-    /// leaving every pixel of it opaque, as those of the layer being left are.
+    /// Begin dissolving the desktop layer into `arriving`, every pixel of which is
+    /// opaque, as those of the layer being left are.
     ///
     /// The layer on screen stays there, and [`arrive_desktop`](Self::arrive_desktop)
     /// brings the new one in over it; until it does nothing of it shows, so nothing is
     /// marked. A dissolve still running is cut to the layer it was bringing in.
     ///
-    /// Answers whether one began: not where there is no layer of the screen's size to
-    /// leave, nor where the heap gives no second one. `paint` was then not called and
-    /// nothing has changed.
-    pub fn dissolve_desktop(&mut self, paint: impl FnOnce(&mut Surface, &[Rect])) -> bool {
+    /// Answers whether one began. The two are mixed row by row, so where either is not
+    /// the screen's size `arriving` is [installed](Self::set_desktop) at once instead.
+    pub fn dissolve_desktop(&mut self, arriving: Surface) -> bool {
         let screen = self.screen_rect();
-        if !self
+        let Some(layer) = self
             .desktop
-            .as_ref()
-            .is_some_and(|layer| layer.fits(screen))
-        {
-            return false;
-        }
-        let Some(mut arriving) = Surface::new(screen.width, screen.height) else {
-            return false;
-        };
-        paint(&mut arriving, &[screen]);
-        let Some(layer) = self.desktop.as_mut() else {
+            .as_mut()
+            .filter(|layer| layer.fits(screen) && covers(&arriving, screen))
+        else {
+            self.set_desktop(arriving);
             return false;
         };
         let surface = core::mem::replace(&mut layer.surface, arriving);

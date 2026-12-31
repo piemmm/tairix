@@ -1,6 +1,6 @@
 //! The on-screen announcements a freestanding QEMU integration kernel's PASS
-//! witnesses gate on: the desktop session's, the login screen's, and the audio
-//! service's of whose room the seat is.
+//! witnesses gate on: the desktop session's, the login service's and its
+//! screen's, and the audio service's of whose room the seat is.
 //!
 //! Only the session knows that a served window's first frame, or a menu
 //! chain's plates, reached the display, and it states each in a record of its
@@ -50,6 +50,13 @@ pub fn notices_left(event: &Event<'_>) -> bool {
 #[must_use]
 pub fn login_screen_up(event: &Event<'_>) -> bool {
     event.id.0 == ids::LOGIN_SCREEN_UP
+}
+
+/// Whether `event` is the login service's record that a text prompt it had put up
+/// gave way to the login screen.
+#[must_use]
+pub fn text_prompt_left(event: &Event<'_>) -> bool {
+    event.id.0 == ids::TEXT_PROMPT_LEFT
 }
 
 /// Whether `event` is the audio service's record that the seat's room is
@@ -141,7 +148,8 @@ impl<const N: usize> Default for ShownWindows<N> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ids, login_screen_up, menu_shown, notices_left, text_on_screen, window_shown, ShownWindows,
+        ids, login_screen_up, menu_shown, notices_left, text_on_screen, text_prompt_left,
+        window_shown, ShownWindows,
     };
     use tairix_log::{Event, EventId, Field, FieldValue, Level};
 
@@ -211,6 +219,10 @@ mod tests {
         });
         record(ids::LOGIN_SCREEN_UP, None, |event| {
             assert!(login_screen_up(event) && !notices_left(event));
+            assert!(!text_prompt_left(event));
+        });
+        record(ids::TEXT_PROMPT_LEFT, None, |event| {
+            assert!(text_prompt_left(event) && !login_screen_up(event));
         });
         record(ids::WINDOW_SHOWN, None, |event| {
             assert_eq!(window_shown(event), None);

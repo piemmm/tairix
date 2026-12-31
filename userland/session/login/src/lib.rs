@@ -130,7 +130,7 @@ pub use session::{
     Authenticator, ConfigStore, Credentials, Gid, LoginView, SessionKind, SessionLauncher,
     SessionOutcome, Uid, SESSION_FALLBACK_DIRECTORY,
 };
-pub use supervise::{supervise, DbLoad};
+pub use supervise::{await_display, supervise, DbLoad};
 pub use table::{
     end_live_sessions, end_session, forget_ended_sessions, LiveSession, LiveSessions, SessionEnd,
     SessionWaker,

@@ -359,10 +359,12 @@ sandboxes a parse imports it:
   placement (`tairix_wallpaper::place`), holding the decoded source and its
   placement in the worker; `OP_WALLPAPER_BAND` draws and returns exactly
   the destination rows asked for; `OP_WALLPAPER_RELEASE` drops the held
-  source. Bands exist purely to respect `MAX_FRAME`, never to raise it: a
-  screenful of straight-alpha RGBA8 already exceeds it above 1080p, and
-  `OP_WALLPAPER_PREPARE`'s reply names the row count a single
-  `OP_WALLPAPER_BAND` reply can carry. The destination is bounded by
+  source. A band is a quarter-mebibyte run of whole rows (`TRANSFER_RUN`), as a
+  document's pieces are on their way in, far inside `MAX_FRAME`: every buffer a
+  screenful of pixels passes through on either side is then one run long and used
+  again for the next, where a frame of it cost each side whole-screen buffers to map,
+  clear, copy and let go. `OP_WALLPAPER_PREPARE`'s reply names the row count a
+  single `OP_WALLPAPER_BAND` reply carries. The destination is bounded by
   `MAX_DESTINATION_WIDTH`×`MAX_DESTINATION_HEIGHT` (4K) on both sides of
   the seam — one bound for every destination this service draws, since a
   wallpaper models a screen and a viewer's picture area sits inside a
@@ -379,7 +381,8 @@ sandboxes a parse imports it:
   parent-side `plan_wallpaper` costs an uploaded source before it is
   decoded, and its render drives the prepare/band/release sequence,
   validating every band's echoed geometry and exact pixel length
-  fail-closed into the caller's own buffer. The held source is released
+  fail-closed before its rows are written into the caller's own buffer or handed
+  to it as they come. The held source is released
   once the render is drawn or dropped, or when the plan is refused, so a
   worker never holds a decoded wallpaper past one call. A later prepare on
   the same (reused) worker replaces whatever an earlier one left held;
@@ -559,9 +562,9 @@ under plain `cargo test`.
   every refusal shape, and a hostile reply's wrong tag/echoed side/pixel
   length/trailing bytes each refuse fail-closed); the `imagerender`
   wallpaper service (a round trip for each of the five fits with exact
-  corner/centre pixels, a tiled repeat verified across a whole grid, a
-  4K destination that must band across several replies assembling
-  byte-identical to a uniform-colour reference, a band before a prepare,
+  corner/centre pixels, a tiled repeat verified across a whole grid, the
+  bands of every fit equal to the rows of the whole drawn at once, a band
+  answered in no memory past its run, a band before a prepare,
   a band out of range, a zero-row band, an oversize destination, an
   oversize source, a malformed image, an unrecognised format, release
   fail-closing a subsequent band, and `OP_RASTERISE` still round-tripping

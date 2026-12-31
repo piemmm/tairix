@@ -53,7 +53,10 @@ use tairix_abi::blkio::{BlkDeviceName, BlkMedium, BlkTransport, CommandKind};
 use tairix_abi::driver::block::BlockClass;
 use tairix_abi::driver::block::{Block, BlockGeometry, DiscardCapability};
 use tairix_abi::driver::BufferClass;
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey,
+    EXACT_BIND_PRIORITY,
+};
 use tairix_virtio::{
     scrub, BounceBuffer, ChainSegment, Direction, DmaSlab, Negotiated, RequestQueue, SplitQueue,
     Status, Transport, UsedToken, VirtioError, VirtioHost, TRANSPORT_FEATURES,
@@ -77,15 +80,6 @@ const MEDIUM: BlkMedium = BlkMedium::of_transport(BlkTransport::Virtual);
 /// driver and nothing else.
 pub const VIRTIO_BLK_DEVICE_ID: u32 = 2;
 
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// A virtio device-id match is *exact* (the discovered node's probed
-/// device id either is `virtio-blk` or it is not — there is no wildcard,
-/// see [`HwMatchKey::matches`]), so it ranks at the exact-match tier
-/// alongside the other concrete-identity floor drivers (higher matched priority binds; an unbroken tie is a packaging
-/// defect).
-const BIND_PRIORITY: u16 = 10;
-
 /// This driver's hardware bind table: a virtio block
 /// device, matched by its virtio device id ([`VIRTIO_BLK_DEVICE_ID`]).
 ///
@@ -95,7 +89,7 @@ const BIND_PRIORITY: u16 = 10;
 /// same driver binds a virtio-blk device however it is attached, because
 /// the bus-agnostic [`tairix_virtio::Transport`] abstracts the transport.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     HwMatchKey::virtio(VIRTIO_BLK_DEVICE_ID),
 )];
 

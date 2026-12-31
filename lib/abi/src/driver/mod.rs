@@ -848,6 +848,13 @@ impl DriverManifest {
     }
 }
 
+/// The bind priority of a key that names its part itself.
+pub const EXACT_BIND_PRIORITY: u16 = 10;
+
+/// The bind priority of a key that names a class of devices, which a driver naming
+/// the part itself outranks.
+pub const CLASS_BIND_PRIORITY: u16 = 5;
+
 /// One entry of a driver manifest's bind table.
 ///
 /// The bind table is how a driver declares the hardware-tree nodes it

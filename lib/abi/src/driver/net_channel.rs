@@ -54,6 +54,7 @@ use super::net::{
 use super::net_ring::{RingGeometry, ServiceReport};
 use super::BufferClass;
 use crate::hwtree::NodeEndpointBlock;
+use crate::ipc::ProcessPorts;
 use crate::le::{put_u16, put_u32, put_u64, read_u16, read_u32, read_u64};
 use crate::Errno;
 
@@ -91,47 +92,33 @@ pub const NET_CHANNEL_ENDPOINTS: NodeEndpointBlock = NodeEndpointBlock::tagged(*
 /// looked for can never drift.
 pub const NETCHAN_NODE_COMPATIBLE: &[u8] = b"tairix,netchan";
 
-/// High tag of a stack-owned device-channel notify-port id (see
-/// [`notify_endpoint_for`]).
-const NET_NOTIFY_ENDPOINT_TAG: u64 = 0x4E4E_0000_0000_0000;
-
 /// The device-channel notify ports one stack process can name: the slot field
 /// of [`notify_endpoint_for`]'s id is a byte, so this is the most channels one
 /// stack serves at once.
-pub const NET_NOTIFY_SLOTS: u64 = crate::ipc::TAGGED_PORT_SLOTS;
+pub const NET_NOTIFY_SLOTS: u64 = ProcessPorts::SLOTS;
 
 /// The notify-mailbox endpoint id the network stack binds for one managed
 /// channel-backed interface and passes to the driver in
 /// [`AttachParams::notify_endpoint`].
 ///
-/// It packs the stack's own kernel task id `pid` and the per-interface slot
-/// `index` under a fixed high tag,
-/// mirroring [`crate::window_ipc::event_endpoint_for`]: a distinct,
-/// collision-free, **non-reserved** id, so the stack `port_bind`s it
-/// without [`CapabilityId::IPC_BIND_PRIVILEGED`](crate::CapabilityId::IPC_BIND_PRIVILEGED)
-/// and two interfaces (or two stacks) can never disagree about the id
-/// space. The mailbox is owner-only to receive, so the driver only needs
-/// the number — it cannot receive the wakes it sends, and a bystander
-/// cannot steal them; a spurious notify at worst costs one extra
-/// [`NetChannelRequest::Service`] doorbell.
-///
-/// `index` occupies the low byte; `pid` occupies the next 40 bits, which is
-/// the whole of [`crate::PID_MAX`], so the three fields tile the word exactly
-/// and no pid can reach the tag. [`None`] for an `index` of
-/// [`NET_NOTIFY_SLOTS`] or more, which would alias a lower slot's port.
+/// It is named for the stack's own process ([`ProcessPorts`]), so the stack
+/// `port_bind`s it without
+/// [`CapabilityId::IPC_BIND_PRIVILEGED`](crate::CapabilityId::IPC_BIND_PRIVILEGED).
+/// The mailbox is owner-only to receive, so the driver only needs the number —
+/// it cannot receive the wakes it sends, and a bystander cannot steal them; a
+/// spurious notify at worst costs one extra [`NetChannelRequest::Service`]
+/// doorbell. [`None`] for an `index` of [`NET_NOTIFY_SLOTS`] or more, which
+/// would alias a lower slot's port.
 #[must_use]
 pub const fn notify_endpoint_for(pid: u64, index: u64) -> Option<u64> {
-    if index >= NET_NOTIFY_SLOTS {
-        return None;
-    }
-    Some(crate::ipc::tagged_port(NET_NOTIFY_ENDPOINT_TAG, pid, index))
+    ProcessPorts::NetChannel.checked_port(pid, index)
 }
 
 /// Whether `id` is one of the notify ports [`notify_endpoint_for`] derives
 /// for `pid`: the only ports a NIC's driver is told to ring.
 #[must_use]
 pub const fn is_notify_endpoint_of(pid: u64, id: u64) -> bool {
-    crate::ipc::is_tagged_port_of(NET_NOTIFY_ENDPOINT_TAG, pid, id)
+    ProcessPorts::NetChannel.is_port_of(pid, id)
 }
 
 /// Operation discriminants (the request's fifth byte).
@@ -1135,26 +1122,6 @@ pub fn decode_service_reply(bytes: &[u8]) -> Result<ServiceReport, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The three fields tile the word exactly, so no pid or slot can reach
-    /// another's bits or fold two notify ports onto one id.
-    #[test]
-    fn a_notify_endpoint_packs_pid_and_slot_without_reaching_the_tag() {
-        for pid in [0u64, 1, 4096, crate::PID_MAX] {
-            for index in [0u64, 1, NET_NOTIFY_SLOTS - 1] {
-                let endpoint = notify_endpoint_for(pid, index).expect("a slot");
-                assert_eq!(endpoint & 0xFF, index);
-                assert_eq!((endpoint >> 8) & crate::PID_MAX, pid);
-                assert_eq!(endpoint >> 48, NET_NOTIFY_ENDPOINT_TAG >> 48);
-                assert!(!crate::ipc::is_reserved_endpoint(endpoint));
-            }
-        }
-        assert_ne!(
-            notify_endpoint_for(crate::PID_MAX, 0),
-            notify_endpoint_for(crate::PID_MAX - 1, 0)
-        );
-        assert_eq!(notify_endpoint_for(1, NET_NOTIFY_SLOTS), None);
-    }
 
     fn geometry() -> RingGeometry {
         // A GSO-class transmit capacity distinct from the receive MTU,

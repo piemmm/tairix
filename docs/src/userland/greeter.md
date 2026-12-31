@@ -75,7 +75,9 @@ Compromising it therefore yields a screen, not an account.
    no screen to own.
 3. **Query the display's output** and size the scan-out from it. With no
    output connected the greeter parks on the display's output announcement
-   until one arrives.
+   until one arrives. The zone store is read and the pointer drawn meanwhile,
+   each on a thread of its own (`tairix_window::app::ReadAhead`), for neither
+   needs the screen.
 4. **Take the frames the display allocates** for it
    (`tairix_display::establish_display`), mapping each one the driver
    grants, so a frame is presented by naming a buffer rather than copying
@@ -134,8 +136,8 @@ pixel is drawn or moved for it; only what really changed meanwhile is — the
 ribbon behind a screen still arriving, a marker's dots. Any other display is
 drawn the whole screen dimmed at every step, and so is one that states an
 opacity and then refuses the stack. Either way the pointer dims with the screen
-it lies on. The black a sleeping display is left on is the same thing at no
-strength at all.
+it lies on. The black such a screen arrives out of, leaves into and sleeps on is
+the same thing at no strength at all, laid down without reading what it hides.
 
 ## The fade in from black
 

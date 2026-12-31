@@ -144,13 +144,13 @@ const BOOT_SD_BUS: &str = "/generic-sdhci/sd-bus";
 ///
 /// Why the tree could not be read or written.
 pub fn with_seed(tree: &[u8], seed: &[u8]) -> Result<Vec<u8>, String> {
-    Fdt::new(tree)
-        .map_err(|e| format!("the device tree: {e:?}"))?
+    let tree = Fdt::new(tree).map_err(|e| format!("the device tree: {e:?}"))?;
+    let chosen = tree
         .nodes()
         .filter_map(Result::ok)
         .find(|node| node.depth() == 1 && node.name() == b"chosen")
-        .ok_or("the device tree has no /chosen")?
-        .with_property("rng-seed", seed)
+        .ok_or("the device tree has no /chosen")?;
+    tree.with_property(&chosen, "rng-seed", seed)
         .map_err(|e| format!("the device tree's seed: {e:?}"))
 }
 

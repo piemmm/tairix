@@ -242,19 +242,3 @@ fn the_gpu_s_blocks_are_reserved_device_channels() {
         );
     }
 }
-
-#[test]
-fn a_desk_port_is_its_process_own_and_reserved_by_nothing() {
-    let ours = desk_endpoint_for(7);
-    assert_ne!(ours, desk_endpoint_for(8));
-    assert_eq!(ours >> 48, u64::from(u16::from_be_bytes(*b"GD")));
-    assert_eq!(
-        desk_endpoint_for(crate::PID_MAX + 1),
-        desk_endpoint_for(0),
-        "no pid reaches the tag"
-    );
-    assert!(!crate::ipc::is_reserved_endpoint(ours));
-    assert!(NodeEndpointBlock::ALL
-        .iter()
-        .all(|block| !block.contains(ours)));
-}

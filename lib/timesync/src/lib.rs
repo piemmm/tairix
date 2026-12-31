@@ -84,8 +84,9 @@ pub const DEFAULT_REFRESH: Duration64 = Duration64::from_secs(86_400);
 /// on together would otherwise all query at the same instant.
 pub const INITIAL_DELAY_SPAN: Duration64 = Duration64::from_secs(8);
 
-/// How long after the network moves a request that could not leave is made
-/// again, give or take a quarter.
+/// How long after the network moves a request that was waiting for it is made,
+/// give or take a quarter: one that could not leave, or a boot's first where the
+/// clock is not to be believed.
 ///
 /// Long enough for what moved with it, a lease's name servers say, to be in
 /// place, and randomised for the machines one outage held back together.
@@ -503,13 +504,14 @@ impl TimeSync {
         self.ntp.unsent(at);
     }
 
-    /// The network moved at `now`, which is what a request that could not
-    /// leave waits for: make it again shortly. Answers whether one was waiting.
+    /// The network moved at `now`: make shortly a request that waits for that, one
+    /// that could not leave or an urgent first. Answers whether one was waiting.
     ///
     /// `entropy` must be a CSPRNG word.
     pub fn network_moved(&mut self, now: Duration64, entropy: u64) -> bool {
-        self.ntp
-            .retry_unsent(after(now, jitter(RETRY_DELAY, entropy)))
+        let shortly = after(now, jitter(RETRY_DELAY, entropy));
+        self.ntp.retry_unsent(shortly)
+            || (self.urgency.is_some() && self.ntp.expedite_first(shortly))
     }
 
     /// The standing of the server at `server`

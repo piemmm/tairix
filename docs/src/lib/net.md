@@ -380,8 +380,10 @@ retransmissions and the T1/T2/expiry transitions; `on_reply(now, reply)`
 folds a server message; both return the `Action`s the interface layer
 performs (send a framed message to a broadcast or unicast destination,
 apply a `Lease`, or withdraw one on `Deconfigured`). Retransmission uses
-RFC 2131 §4.1 randomised exponential backoff (4 s doubling to 64 s, ±1 s
-jitter); the renewal timers default to T1 = lease/2 and T2 = lease·7⁄8
+RFC 2131 §4.1 randomised exponential backoff (1 s doubling to 64 s, each give or
+take a quarter and at most a second: the RFC's 4 s is its example for a 10 Mb/s
+network, and the message a link's coming up prompts is often lost before the far end
+forwards); the renewal timers default to T1 = lease/2 and T2 = lease·7⁄8
 (RFC 2131 §4.4.5), honouring server-supplied option 58/59 values only when
 they are internally consistent, and an infinite lease (`0xFFFF_FFFF`) arms
 no renewal. The transaction id and the backoff jitter are caller-supplied

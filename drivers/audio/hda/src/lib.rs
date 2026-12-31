@@ -35,14 +35,11 @@ pub use regs::Registers;
 mod model;
 
 use tairix_abi::driver::pci::CLASS_HD_AUDIO;
-use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey};
-
-/// A class match, so a driver naming an exact controller outranks it.
-const BIND_PRIORITY: u16 = 5;
+use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey, CLASS_BIND_PRIORITY};
 
 /// Every HD Audio controller, any vendor and product.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    CLASS_BIND_PRIORITY,
     HwMatchKey::pci(0, 0, CLASS_HD_AUDIO),
 )];
 

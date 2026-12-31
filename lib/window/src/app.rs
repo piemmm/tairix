@@ -252,6 +252,40 @@ impl LazyPool {
     }
 }
 
+/// Something a program needs later being made on a thread of its own while the
+/// program goes on.
+pub struct ReadAhead<T, F> {
+    reading: Option<tairix_rt::thread::JoinHandle<T>>,
+    read: F,
+}
+
+impl<T: Send + 'static, F: Fn() -> T + Clone + Send + 'static> ReadAhead<T, F> {
+    /// Begin `read`, which makes `what` for the program `name`. One no thread
+    /// can be had for, stated as such, is left for [`finish`](Self::finish).
+    #[must_use]
+    pub fn begin(name: &str, what: &str, read: F) -> Self {
+        let reading = match tairix_rt::thread::Thread::spawn(read.clone()) {
+            Ok(reading) => Some(reading),
+            Err(reason) => {
+                report(
+                    name,
+                    format_args!("no thread to prepare {what} ({reason:?}), so it is waited for"),
+                );
+                None
+            }
+        };
+        Self { reading, read }
+    }
+
+    /// What was read, waiting for what is not in yet; read here where no
+    /// thread was to be had, or it ended early.
+    pub fn finish(self) -> T {
+        self.reading
+            .and_then(|reading| reading.join().ok())
+            .unwrap_or_else(self.read)
+    }
+}
+
 /// State the abnormal-exit `reason` under `name` and hand `code` back.
 pub fn fail(name: &str, code: i32, reason: impl fmt::Display) -> i32 {
     report(name, reason);

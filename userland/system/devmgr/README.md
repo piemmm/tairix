@@ -24,9 +24,16 @@ fail-closed (`AGENTS.md` §5.4):
    that node's resource grants, so two identical devices (a virtio
    keyboard and a virtio mouse, say) each get a live instance rather
    than the second being bound in name only.
-4. A load refusal fails only that node; the walk continues so one bad
+4. Drivers load one after another, so the soonest wanted go first: a bus,
+   which leads to more devices, then an input device, then the rest, displays
+   last, a supplier as soon as the most urgent node it holds back. A pass breaks off
+   for a tree that moved as it loaded, before anything less urgent than a bus,
+   and goes again over what the tree now holds.
+   The kernel answers with what it has read of the store so far, and until that is
+   all of it only a match no driver still to be read could better is acted on.
+5. A load refusal fails only that node; the walk continues so one bad
    image cannot block boot.
-5. Emit a `lib/log` audit record for every outcome.
+6. Emit a `lib/log` audit record for every outcome.
 
 ## Seams
 
@@ -81,6 +88,7 @@ numeric-key matching, multi-match priority resolution and order
 independence, unbroken-tie rejection (and a tie broken by a higher
 priority), no-match → unbound, root-node skip, capability-denied load
 failing closed with the walk continuing, one-load-per-driver dedup,
+the order drivers load in and a pass broken off for a tree that moved,
 and the `EventId` range/uniqueness invariants.
 
 `cargo test -p tairix-drvhost --test devmgr_autoload` closes the loop

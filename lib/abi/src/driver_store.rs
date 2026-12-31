@@ -18,7 +18,9 @@
 //!   decoded fail-closed from that bundle's signed manifest. No bytes and no `/System` path ever cross to user space — the
 //!   device manager matches the decoded bind keys against the hardware tree
 //!   with `lib/devmatch` and never re-parses an
-//!   image, keeping the layering intact.
+//!   image, keeping the layering intact. The store is read once, the folders the
+//!   boot goes on from [first](is_first_folder), and a catalogue asked for
+//!   meanwhile holds all of theirs and says that it is not the whole.
 //! * [`StoreRequest::Load`] — naming a `bundle_id` it matched and the
 //!   hardware-tree `node_id` that matched it, the device manager asks the
 //!   kernel to load that bundle. The kernel re-reads the bundle, re-runs the
@@ -33,7 +35,7 @@
 //! fail-closed refusal is delivered in-band rather than as a truncated
 //! payload.
 
-use crate::driver::DriverBindKey;
+use crate::driver::{DriverBindKey, EXACT_BIND_PRIORITY};
 use crate::le::{put_i32, put_u16, put_u32, put_u64, read_i32, read_u16, read_u32, read_u64};
 use crate::{Errno, DRIVER_MANIFEST_MAX_BIND_KEYS};
 
@@ -45,6 +47,24 @@ pub const DRIVER_STORE_PATH: &str = "/System/Drivers";
 /// volume, whose own root *is* `/System`: where a scan of that volume finds
 /// the store, and so where the drivers it loads are named from.
 pub const SYSTEM_VOLUME_STORE_PATH: &str = DRIVER_STORE_PATH.split_at(SYSTEM_VIEW.len()).1;
+
+/// The classes of driver a boot goes on from: a bus, for the devices behind it,
+/// and an input device, for the keyboard it waits for.
+const FIRST_CLASSES: [&str; 2] = ["bus", "input"];
+
+/// Whether the store's folder `name`, a class with or without a subtype, is among
+/// those read first.
+#[must_use]
+pub fn is_first_folder(name: &str) -> bool {
+    let class = name.split_once('_').map_or(name, |(class, _)| class);
+    FIRST_CLASSES.contains(&class)
+}
+
+/// The rank a driver of a [first folder](is_first_folder) has over all others where
+/// it names a part [exactly](EXACT_BIND_PRIORITY), added in a catalogue to that key's
+/// priority: such a match is the same however much of the store has been read. No
+/// manifest may declare a priority so high.
+pub const FIRST_FOLDER_RANK: u16 = 1 << 15;
 
 /// Well-known kernel-owned call-endpoint id of the read-only `/System`
 /// driver-store service (Design D D2b).
@@ -429,17 +449,45 @@ pub fn reply_status(reply: &[u8]) -> Result<(), Errno> {
 /// Reply prefix once the status word is `0`: the status word plus a `u32`
 /// entry count.
 const REPLY_OK_HEADER_LEN: usize = REPLY_STATUS_LEN + 4;
+/// Prefix of a catalogue once the status word is `0`: that of any reply plus a
+/// `u32` that is `1` where the catalogue is the whole store and `0` where it is
+/// not yet.
+const CATALOGUE_HEADER_LEN: usize = REPLY_OK_HEADER_LEN + 4;
 /// Fixed prefix of one catalogue entry: `bundle_id` (u32) + `key_count`
 /// (u16), before the entry's [`DriverBindKey`] records.
 const CATALOGUE_ENTRY_HEADER_LEN: usize = 4 + 2;
 
+/// One installed bundle, as a catalogue is made from.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CatalogueItem<'a> {
+    /// The opaque kernel bundle id.
+    pub bundle_id: u32,
+    /// Whether it lies in a [folder read first](is_first_folder).
+    pub first: bool,
+    /// The bind table the kernel decoded from the bundle's signed manifest.
+    pub bind_keys: &'a [DriverBindKey],
+}
+
+impl CatalogueItem<'_> {
+    /// `key` as the catalogue states it, with the [rank](FIRST_FOLDER_RANK) the
+    /// item's folder gives it.
+    fn ranked(&self, key: &DriverBindKey) -> DriverBindKey {
+        let rank = if self.first && key.priority >= EXACT_BIND_PRIORITY {
+            FIRST_FOLDER_RANK
+        } else {
+            0
+        };
+        DriverBindKey {
+            priority: key.priority | rank,
+            ..*key
+        }
+    }
+}
+
 /// Encode the body of a [`StoreRequest::Catalogue`] reply into `buf`,
-/// returning the number of bytes written.
-///
-/// Each `entries` item is `(bundle_id, bind_keys)`: the opaque kernel bundle
-/// id and the bind table the kernel decoded from that bundle's signed
-/// manifest. The frame is
-/// `status(0) || count || (bundle_id || key_count || DriverBindKey*)*`.
+/// returning the number of bytes written: `items`, which are the `whole` store
+/// or all of it that has been read. The frame is
+/// `status(0) || count || whole || (bundle_id || key_count || DriverBindKey*)*`.
 ///
 /// # Errors
 ///
@@ -450,19 +498,22 @@ const CATALOGUE_ENTRY_HEADER_LEN: usize = 4 + 2;
 ///   [`DRIVER_MANIFEST_MAX_BIND_KEYS`] keys or the entry count exceeds `u32`.
 pub fn encode_catalogue_reply(
     buf: &mut [u8],
-    entries: &[(u32, &[DriverBindKey])],
+    items: &[CatalogueItem<'_>],
+    whole: bool,
 ) -> Result<usize, Errno> {
-    if buf.len() < REPLY_OK_HEADER_LEN {
+    if buf.len() < CATALOGUE_HEADER_LEN {
         return Err(Errno::BufferTooSmall);
     }
     put_i32(buf, 0, 0);
     put_u32(
         buf,
         REPLY_STATUS_LEN,
-        u32::try_from(entries.len()).map_err(|_| Errno::LengthOutOfRange)?,
+        u32::try_from(items.len()).map_err(|_| Errno::LengthOutOfRange)?,
     );
-    let mut pos = REPLY_OK_HEADER_LEN;
-    for (bundle_id, keys) in entries {
+    put_u32(buf, REPLY_OK_HEADER_LEN, u32::from(whole));
+    let mut pos = CATALOGUE_HEADER_LEN;
+    for item in items {
+        let keys = item.bind_keys;
         if keys.len() > DRIVER_MANIFEST_MAX_BIND_KEYS as usize {
             return Err(Errno::LengthOutOfRange);
         }
@@ -470,14 +521,15 @@ pub fn encode_catalogue_reply(
         if buf.len() < pos + entry_len {
             return Err(Errno::BufferTooSmall);
         }
-        put_u32(buf, pos, *bundle_id);
+        put_u32(buf, pos, item.bundle_id);
         put_u16(
             buf,
             pos + 4,
             u16::try_from(keys.len()).expect("bounded above"),
         );
         let mut kp = pos + CATALOGUE_ENTRY_HEADER_LEN;
-        for key in *keys {
+        for key in keys {
+            let key = item.ranked(key);
             buf[kp..kp + DriverBindKey::WIRE_LEN].copy_from_slice(&key.to_le_bytes());
             kp += DriverBindKey::WIRE_LEN;
         }
@@ -536,8 +588,18 @@ impl CatalogueEntry<'_> {
 /// Construct with [`decode_catalogue_reply`]; each [`Iterator::next`] yields
 /// one `Result<CatalogueEntry, Errno>`, failing closed on a truncated entry.
 pub struct CatalogueReplyIter<'a> {
+    whole: bool,
     body: &'a [u8],
     remaining: u32,
+}
+
+impl CatalogueReplyIter<'_> {
+    /// Whether every installed bundle is among the entries, rather than those of
+    /// the folders read so far, all of the [first](is_first_folder) among them.
+    #[must_use]
+    pub const fn is_whole(&self) -> bool {
+        self.whole
+    }
 }
 
 impl<'a> Iterator for CatalogueReplyIter<'a> {
@@ -574,16 +636,21 @@ impl<'a> Iterator for CatalogueReplyIter<'a> {
 /// # Errors
 ///
 /// The carried [`Errno`] for an error frame, or [`Errno::BadMagic`] if the
-/// frame header is truncated (fail closed).
+/// frame header is truncated or malformed (fail closed).
 pub fn decode_catalogue_reply(reply: &[u8]) -> Result<CatalogueReplyIter<'_>, Errno> {
     reply_status(reply)?;
-    if reply.len() < REPLY_OK_HEADER_LEN {
+    if reply.len() < CATALOGUE_HEADER_LEN {
         return Err(Errno::BadMagic);
     }
-    let count = read_u32(reply, REPLY_STATUS_LEN);
+    let whole = match read_u32(reply, REPLY_OK_HEADER_LEN) {
+        0 => false,
+        1 => true,
+        _ => return Err(Errno::BadMagic),
+    };
     Ok(CatalogueReplyIter {
-        body: &reply[REPLY_OK_HEADER_LEN..],
-        remaining: count,
+        whole,
+        body: &reply[CATALOGUE_HEADER_LEN..],
+        remaining: read_u32(reply, REPLY_STATUS_LEN),
     })
 }
 
@@ -770,15 +837,25 @@ mod tests {
         );
     }
 
+    /// A bundle of no folder read first.
+    fn item(bundle_id: u32, bind_keys: &[DriverBindKey]) -> CatalogueItem<'_> {
+        CatalogueItem {
+            bundle_id,
+            first: false,
+            bind_keys,
+        }
+    }
+
     #[test]
     fn catalogue_reply_round_trips_entries_and_their_bind_keys() {
         let a = [key(5, 2)];
         let b = [key(4, 16), key(7, 1)];
-        let entries: [(u32, &[DriverBindKey]); 2] = [(10, &a), (20, &b)];
         let mut buf = [0u8; 1024];
-        let n = encode_catalogue_reply(&mut buf, &entries).expect("encodes");
+        let items = [item(10, &a), item(20, &b)];
+        let n = encode_catalogue_reply(&mut buf, &items, true).expect("encodes");
 
         let mut it = decode_catalogue_reply(&buf[..n]).expect("ok frame");
+        assert!(it.is_whole());
         let first = it.next().expect("first").expect("entry");
         assert_eq!(first.bundle_id, 10);
         assert_eq!(first.key_count(), 1);
@@ -796,19 +873,63 @@ mod tests {
     #[test]
     fn empty_catalogue_reply_round_trips() {
         let mut buf = [0u8; 16];
-        let entries: [(u32, &[DriverBindKey]); 0] = [];
-        let n = encode_catalogue_reply(&mut buf, &entries).expect("encodes");
+        let n = encode_catalogue_reply(&mut buf, &[], false).expect("encodes");
         let mut it = decode_catalogue_reply(&buf[..n]).expect("ok frame");
+        assert!(
+            !it.is_whole(),
+            "what is not yet read is not said to be absent"
+        );
         assert!(it.next().is_none());
+    }
+
+    /// A driver of a folder read first that names its part exactly outranks whatever
+    /// any other may declare; one that names a class of devices, or lies elsewhere, has
+    /// the priority its manifest gives it.
+    #[test]
+    fn a_catalogue_ranks_the_exact_keys_of_the_folders_read_first() {
+        let keys = [
+            key(EXACT_BIND_PRIORITY, 2),
+            key(EXACT_BIND_PRIORITY - 1, 3),
+            key(20, 4),
+        ];
+        for (first, expected) in [
+            (false, [10, 9, 20]),
+            (true, [FIRST_FOLDER_RANK + 10, 9, FIRST_FOLDER_RANK + 20]),
+        ] {
+            let mut buf = [0u8; 1024];
+            let listed = CatalogueItem {
+                first,
+                ..item(1, &keys)
+            };
+            let n = encode_catalogue_reply(&mut buf, &[listed], true).expect("encodes");
+            let entry = decode_catalogue_reply(&buf[..n])
+                .expect("ok frame")
+                .next()
+                .expect("one")
+                .expect("entry");
+            let mut out = [key(0, 0); DRIVER_MANIFEST_MAX_BIND_KEYS as usize];
+            assert_eq!(entry.decode_keys(&mut out), Ok(3));
+            assert_eq!([0, 1, 2].map(|at| out[at].priority), expected);
+            assert_eq!([0, 1, 2].map(|at| out[at].key), keys.map(|key| key.key));
+        }
+        for (name, first) in [
+            ("bus", true),
+            ("bus_usb", true),
+            ("input", true),
+            ("busy", false),
+            ("display", false),
+            ("storage_bus", false),
+        ] {
+            assert_eq!(is_first_folder(name), first, "{name}");
+        }
     }
 
     #[test]
     fn catalogue_reply_fails_closed_on_small_buffer_never_truncates() {
         let a = [key(5, 2), key(6, 3)];
-        let entries: [(u32, &[DriverBindKey]); 1] = [(1, &a)];
-        let mut buf = [0u8; REPLY_OK_HEADER_LEN + 4];
+        let mut buf = [0u8; CATALOGUE_HEADER_LEN + 4];
         assert_eq!(
-            encode_catalogue_reply(&mut buf, &entries),
+            encode_catalogue_reply(&mut buf, &[item(1, &a)], true),
             Err(Errno::BufferTooSmall)
         );
     }
@@ -816,10 +937,9 @@ mod tests {
     #[test]
     fn catalogue_reply_rejects_over_max_bind_keys() {
         let many = [key(1, 1); DRIVER_MANIFEST_MAX_BIND_KEYS as usize + 1];
-        let entries: [(u32, &[DriverBindKey]); 1] = [(1, &many)];
         let mut buf = [0u8; 4096];
         assert_eq!(
-            encode_catalogue_reply(&mut buf, &entries),
+            encode_catalogue_reply(&mut buf, &[item(1, &many)], true),
             Err(Errno::LengthOutOfRange)
         );
     }
@@ -827,11 +947,20 @@ mod tests {
     #[test]
     fn truncated_catalogue_entry_fails_closed() {
         // Status ok + declared count 1, but no entry body.
-        let mut buf = [0u8; REPLY_OK_HEADER_LEN];
+        let mut buf = [0u8; CATALOGUE_HEADER_LEN];
         put_i32(&mut buf, 0, 0);
         put_u32(&mut buf, REPLY_STATUS_LEN, 1);
         let mut it = decode_catalogue_reply(&buf).expect("ok frame");
         assert_eq!(it.next(), Some(Err(Errno::BadMagic)));
+
+        // Neither the whole store nor a part of it, or not said.
+        put_u32(&mut buf, REPLY_OK_HEADER_LEN, 2);
+        for frame in [&buf[..], &buf[..REPLY_OK_HEADER_LEN]] {
+            assert_eq!(
+                decode_catalogue_reply(frame).map(|it| it.is_whole()),
+                Err(Errno::BadMagic)
+            );
+        }
     }
 
     #[test]

@@ -55,6 +55,9 @@ enum DmaStop {
     Wedged(usize),
 }
 
+/// The PHY status register of a negotiated link.
+const PHY_LINKED: u16 = 1 << 5 | 1 << 2;
+
 /// A model of the controller's register file.
 ///
 /// Registers read back what was written, except for the handful with real
@@ -67,6 +70,9 @@ struct MockRegs {
     writes: Vec<(usize, u32)>,
     /// The clause-22 PHY register file the MDIO master reaches.
     phy: BTreeMap<u8, u16>,
+    /// The PHY's link dropped since its status was last read, which that read
+    /// tells once.
+    phy_link_dropped: bool,
     /// When set, an MDIO transaction never clears `START_BUSY` — a dead bus.
     mdio_hangs: bool,
     /// When set, an MDIO read reports that no PHY answered.
@@ -81,16 +87,22 @@ struct MockRegs {
 
 impl MockRegs {
     fn new() -> Self {
-        let mut phy = BTreeMap::new();
-        // A PHY that has finished negotiating a gigabit full-duplex link.
-        phy.insert(0x01, (1 << 5) | (1 << 2));
-        phy.insert(0x0A, 1 << 11);
+        // A PHY left to itself since it was powered: it offers every mode it
+        // has, and has negotiated a gigabit full-duplex link.
+        let phy = BTreeMap::from([
+            (0x00, 1 << 12),
+            (0x01, PHY_LINKED),
+            (0x04, 0x01E1),
+            (0x09, 0x0300),
+            (0x0A, 1 << 11),
+        ]);
         let mut words = BTreeMap::new();
         words.insert(regs::SYS_REV_CTRL, REV_V5);
         Self {
             words,
             writes: Vec::new(),
             phy,
+            phy_link_dropped: false,
             mdio_hangs: false,
             mdio_read_fails: false,
             dma_stop: DmaStop::Honoured,
@@ -127,6 +139,11 @@ impl MockRegs {
     /// Set the PHY's advertised link-partner state to "link down".
     fn phy_link_down(&mut self) {
         self.phy.insert(0x01, 0);
+    }
+
+    /// The PHY has negotiated a link.
+    fn phy_link_up(&mut self) {
+        self.phy.insert(0x01, PHY_LINKED);
     }
 
     /// The value a register currently holds.
@@ -192,14 +209,23 @@ impl MockRegs {
             if self.mdio_read_fails {
                 done |= regs::MDIO_READ_FAIL;
             } else {
-                done = (done & !regs::MDIO_DATA_MASK)
-                    | u32::from(self.phy.get(&reg).copied().unwrap_or(0));
+                let mut value = self.phy.get(&reg).copied().unwrap_or(0);
+                if reg == 0x01 && core::mem::take(&mut self.phy_link_dropped) {
+                    value &= !(1 << 2);
+                }
+                done = (done & !regs::MDIO_DATA_MASK) | u32::from(value);
             }
         } else {
-            // A write lands in the PHY's register file. A self-clearing
-            // reset bit is already clear by the time the driver reads back.
-            let value = u16::try_from(command & regs::MDIO_DATA_MASK).expect("16-bit data");
-            self.phy.insert(reg, value & !(1 << 15));
+            // A write lands in the PHY's register file. The control register's
+            // reset and restart bits are already clear by the time the driver
+            // reads back, and the link gone: a negotiation starts afresh.
+            let mut value = u16::try_from(command & regs::MDIO_DATA_MASK).expect("16-bit data");
+            let afresh = 1 << 15 | 1 << 9;
+            if reg == 0x00 && value & afresh != 0 {
+                self.phy_link_down();
+                value &= !afresh;
+            }
+            self.phy.insert(reg, value);
         }
         self.words.insert(regs::MDIO_CMD, done);
     }
@@ -1197,14 +1223,11 @@ fn each_negotiated_rate_selects_its_own_mac_speed() {
     }
 }
 
-#[test]
-fn no_link_partner_comes_up_down_with_the_mac_disabled() {
-    // Autonegotiation that never completes is "no cable", not a failure: the
-    // interface comes up link-down and the PHY's link-up interrupt resolves
-    // it later.
+/// The driver brought up over a PHY as `prepare` leaves it.
+fn opened_over(prepare: impl FnOnce(&mut MockRegs)) -> Genet<MockRegs, MockDelay> {
     let mut mock = MockRegs::new();
-    mock.phy_link_down();
-    let device = Genet::open(
+    prepare(&mut mock);
+    Genet::open(
         mock,
         MockDelay::new(),
         frames(),
@@ -1212,11 +1235,109 @@ fn no_link_partner_comes_up_down_with_the_mac_disabled() {
         layout(),
         &QuiesceProbe::default(),
     )
-    .expect("bring-up");
+    .expect("bring-up")
+}
+
+/// A link the PHY negotiated before there was a driver is the one the interface
+/// comes up on: a new negotiation would take it off the wire for seconds.
+#[test]
+fn a_link_the_phy_already_has_is_kept() {
+    for dropped in [false, true] {
+        let device = opened_over(|mock| mock.phy_link_dropped = dropped);
+        assert_eq!(
+            device.link.map(|link| link.speed),
+            Some(mdio::LinkSpeed::Thousand)
+        );
+        assert_eq!(device.regs.phy.get(&0x01), Some(&PHY_LINKED));
+    }
+}
+
+/// A link that is not the best the MAC can carry, or that carries nothing, is made
+/// again; and what a partner could have done with a mode the PHY never offered is
+/// not what they agreed on.
+#[test]
+fn a_link_made_on_lesser_terms_is_made_again() {
+    let lesser: [(u8, u16); 7] = [
+        (0x00, 0),
+        (0x00, 1 << 12 | 1 << 10),
+        (0x00, 1 << 12 | 1 << 11),
+        (0x00, 1 << 12 | 1 << 14),
+        (0x04, 0x01E1 & !(1 << 8)),
+        (0x04, 0x01E1 & !(1 << 5)),
+        (0x09, 0x0100),
+    ];
+    for (register, value) in lesser {
+        let device = opened_over(|mock| {
+            mock.phy.insert(register, value);
+        });
+        assert_eq!(device.link, None, "{register:#x} {value:#x}");
+        let phy = |register: u8| device.regs.phy[&register];
+        assert_eq!((phy(0x04) & 0x01E0, phy(0x09) & 0x0300), (0x01E0, 0x0300));
+        assert_eq!(phy(0x00) & (0b1_1111 << 10), 1 << 12);
+    }
+
+    let device = opened_over(|mock| {
+        mock.phy.insert(0x09, 0x0200);
+        mock.phy.insert(0x0A, 1 << 10);
+        mock.phy.insert(0x05, 1 << 8);
+    });
+    assert_eq!(
+        device.link,
+        Some(mdio::Link {
+            speed: mdio::LinkSpeed::Hundred,
+            full_duplex: true
+        })
+    );
+}
+
+/// Bring-up waits for no link, there being perhaps no cable: the interface comes up
+/// link-down, its MAC disabled, and the PHY is looked at often while it negotiates
+/// one and seldom after.
+#[test]
+fn a_link_still_to_be_made_is_not_waited_for() {
+    let device = opened_over(MockRegs::phy_link_down);
     assert_eq!(device.link, None);
     assert_eq!(device.device_facts().expect("facts").link, LinkState::Down);
     let cmd = device.regs.peek(regs::UMAC_CMD);
     assert_eq!(cmd & (regs::CMD_TX_EN | regs::CMD_RX_EN), 0);
+    assert!(
+        device.delay.now.get() < 100_000,
+        "{} us",
+        device.delay.now.get()
+    );
+    assert_eq!(device.link_look_ns(), Some(NEGOTIATING_LOOK_NS));
+    device.delay.now.set(device.negotiated_by_us);
+    assert_eq!(device.link_look_ns(), Some(LINK_LOOK_NS));
+}
+
+/// A cable plugged in, pulled, or out and in between two looks is found by looking,
+/// with no interrupt to tell of it.
+#[test]
+fn a_look_at_the_link_finds_what_no_interrupt_told_of() {
+    let mut device = opened_over(MockRegs::phy_link_down);
+    let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
+    let mut after_a_look = |device: &mut Genet<MockRegs, MockDelay>| {
+        device.look_at_link().expect("a look");
+        let facts = device.device_facts().expect("facts");
+        let mut rings =
+            FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
+        let report = device.service(&mut rings).expect("service");
+        let mac = device.regs.peek(regs::UMAC_CMD) & (regs::CMD_TX_EN | regs::CMD_RX_EN);
+        (facts.link, report.link, report.attachment, mac != 0)
+    };
+    let (up, down) = (LinkState::Up, LinkState::Down);
+    assert_eq!(after_a_look(&mut device), (down, down, 0, false));
+    device.regs.phy_link_up();
+    assert_eq!(after_a_look(&mut device), (up, up, ATTACHED, true));
+    assert_eq!(after_a_look(&mut device), (up, up, ATTACHED, true));
+    assert_eq!(device.link_look_ns(), Some(LINK_LOOK_NS));
+    device.regs.phy_link_down();
+    assert_eq!(after_a_look(&mut device), (down, down, ATTACHED, false));
+    device.regs.phy_link_up();
+    assert_eq!(after_a_look(&mut device), (up, up, ATTACHED + 1, true));
+    device.regs.phy_link_dropped = true;
+    assert_eq!(after_a_look(&mut device), (down, up, ATTACHED + 2, true));
 }
 
 #[test]
@@ -1288,7 +1409,9 @@ fn mdio_frames_a_read_and_a_write_per_clause_22() {
 
 #[test]
 fn autonegotiation_advertises_every_rate_the_mac_can_carry() {
-    let device = open();
+    let device = opened_over(|mock| {
+        mock.phy.clear();
+    });
     // 10/100 half and full in the advertisement register, both gigabit modes
     // in the 1000BASE-T control register, and negotiation enabled.
     let anar = device.regs.phy.get(&0x04).copied().expect("advertisement");
@@ -1996,7 +2119,7 @@ fn register_requires_the_driver_load_capability() {
 #[test]
 fn the_bind_table_matches_only_a_genet_v5_node() {
     assert_eq!(BIND_KEYS.len(), 1);
-    assert_eq!(BIND_KEYS[0].priority, BIND_PRIORITY);
+    assert_eq!(BIND_KEYS[0].priority, EXACT_BIND_PRIORITY);
     let genet = HwMatchKey::compatible(GENET_COMPATIBLE).expect("fits");
     assert!(BIND_KEYS[0].key.matches(&genet));
     // A different Broadcom Ethernet revision, and an unrelated node, both

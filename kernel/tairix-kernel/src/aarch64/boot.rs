@@ -615,7 +615,7 @@ fn select_secondary_start(
 /// An absent or malformed discovery fails closed to a status string rather
 /// than a panic. The tree must be reserved because firmware may land it
 /// above the kernel image the map already reserves: left usable, the frame
-/// allocator or the early-boot RAM self-test (which writes a word of every
+/// allocator or the RAM self-test (which writes a word of every
 /// usable page) would clobber the tree the later root-storage bind and
 /// device discovery re-parse. A tree inside the image (a QEMU vertical's
 /// embedded one) is reserved with it; no tree reserves nothing.

@@ -95,9 +95,10 @@ use tairix_abi::driver::net_ring::{
     FrameOffload, FrameRings, RingBudget, RingGeometry, RxDelivery, ServiceReport,
 };
 use tairix_abi::driver::timing::Delay;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::{
     compatible_key, BootFacts, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
-    Errno, RegisterWindow,
+    Errno, RegisterWindow, EXACT_BIND_PRIORITY,
 };
 
 pub mod mdio;
@@ -119,11 +120,13 @@ use mdio::{Link, PHY_ADDRESS};
 /// drivers' marker convention.
 const REGISTER_HANDLE_MARKER: u64 = 0x474E_5400_0000_0001;
 
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// An exact `compatible`-string match: it ranks at the exact-match tier
-/// (higher matched priority binds; an unbroken tie is a packaging defect).
-const BIND_PRIORITY: u16 = 10;
+/// How often the PHY is looked at while it negotiates a link.
+const NEGOTIATING_LOOK_NS: u64 = 100_000_000;
+
+/// How often it is otherwise. The MAC takes its link from what this driver
+/// programs into it, so its own link interrupt may never come for what the
+/// external PHY sees.
+const LINK_LOOK_NS: u64 = NANOS_PER_SEC_U64;
 
 /// CPU-physical base of the BCM2711's GENET register aperture.
 ///
@@ -155,7 +158,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// The single source of truth the signed-manifest bind table is authored
 /// from and a discovered node is resolved against.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(GENET_COMPATIBLE),
 )];
 
@@ -360,6 +363,9 @@ pub struct Genet<R: GenetRegs, D: Delay> {
     mac: MacAddress,
     /// The link last resolved from the PHY, or [`None`] while down.
     link: Option<Link>,
+    /// When a partner on the wire has negotiated a link by, on the clock of
+    /// [`Delay::now_us`].
+    negotiated_by_us: u64,
     /// The link's attachments, a new one each time it comes up.
     attachment: WiredAttachment,
     /// An `INTRL2_0` link event arrived and the link must be re-resolved on
@@ -440,6 +446,7 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
             layout,
             mac,
             link: None,
+            negotiated_by_us: 0,
             attachment: WiredAttachment::default(),
             link_event: false,
             rx_consumer: 0,
@@ -475,15 +482,18 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
         Ok(device)
     }
 
-    /// Start both DMA engines, bring the link up, and unmask the device's
-    /// interrupts: the bring-up steps the running engines take part in.
+    /// Start both DMA engines, bring up the link the PHY has or begin one, and
+    /// unmask the device's interrupts: the bring-up steps the running engines
+    /// take part in.
     ///
-    /// The link it comes up on is the first attachment, so what the device
-    /// hears before the first doorbell belongs to it.
+    /// A link it comes up on is the first attachment, so what the device
+    /// hears before the first doorbell belongs to it. One still to be negotiated
+    /// is not waited for: the machine has other devices to go on to, and there
+    /// may be no cable.
     fn go_live(&mut self) -> Result<(), DriverError> {
         self.enable_dma()?;
-        mdio::start_autoneg(&mut self.regs, &self.delay, PHY_ADDRESS)?;
-        self.link = mdio::await_link(&mut self.regs, &self.delay, PHY_ADDRESS)?;
+        self.link = mdio::start(&mut self.regs, &self.delay, PHY_ADDRESS)?;
+        self.negotiated_by_us = self.delay.now_us().saturating_add(mdio::AUTONEG_US);
         self.attachment.observe(self.link_state());
         self.apply_link()?;
         self.regs
@@ -1347,11 +1357,8 @@ impl<R: GenetRegs, D: Delay> Drop for Genet<R, D> {
 
 impl<R: GenetRegs, D: Delay> Net for Genet<R, D> {
     fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
-        // The link the driver last resolved. It is not read live here
-        // because the register seam needs exclusive access and this report
-        // does not: the PHY's link-change interrupt wakes the driver, which
-        // re-resolves on its next service doorbell, so the reported state
-        // tracks the wire.
+        // The link last resolved, not one read live: the register seam needs
+        // exclusive access and this report does not.
         let link = self.link_state();
         Ok(DeviceFacts {
             medium: LinkMedium::Ethernet,
@@ -1392,6 +1399,28 @@ impl<R: GenetRegs, D: Delay> Net for Genet<R, D> {
         report.link = link;
         report.attachment = attachment;
         Ok(report)
+    }
+
+    fn link_look_ns(&self) -> Option<u64> {
+        let negotiating = self.link.is_none() && self.delay.now_us() < self.negotiated_by_us;
+        Some(if negotiating {
+            NEGOTIATING_LOOK_NS
+        } else {
+            LINK_LOOK_NS
+        })
+    }
+
+    fn look_at_link(&mut self) -> Result<(), DriverError> {
+        let found = mdio::resolve(&mut self.regs, &self.delay, PHY_ADDRESS)?;
+        if found != self.link {
+            if self.link.is_some() {
+                self.attachment.lose();
+            }
+            self.link = found;
+            // The next service brings the MAC to it.
+            self.link_event = true;
+        }
+        Ok(())
     }
 
     fn ack_interrupt(&mut self) {

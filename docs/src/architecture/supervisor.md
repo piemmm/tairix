@@ -377,8 +377,10 @@ would be *wrong* on real silicon — an MMU-off EL1 makes every access Device-nG
 access faults, so an MMU-off sweep wedges the board (the defect that locked a
 real Raspberry Pi 4 while QEMU/TCG, ignoring Device-memory alignment, passed).
 The arch-neutral engine still tests DRAM under a cacheable mapping because it
-flushes each tested word to the point of coherency (`PhysMap::clean_invalidate`,
-real `dc civac`) around the read-back. **x86_64** cannot drop paging (long mode
+takes what it wrote out of the caches before it reads it back, a page of words at
+a time (`PhysMap::evict_strided`: `dc civac` here, `clflush` on x86_64; riscv64 has
+no instruction for it that the port uses, so there it reads back what the caches
+hold). **x86_64** cannot drop paging (long mode
 requires it), so it installs the kernel root (`park_kernel_root`) as riscv64
 does, first, so a refusal (`PrepareFailed`, no root published) leaves the
 machine as it was: its tables are the kernel's own and in use, so the free-run

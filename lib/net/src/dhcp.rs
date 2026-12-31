@@ -710,9 +710,12 @@ use tairix_abi::time::Duration64;
 
 use crate::timeutil::{from_nanos, nanos, NEVER, ONE_SEC_NANOS};
 
-/// Initial retransmission delay (RFC 2131 §4.1): four seconds, doubled on
-/// each retransmission up to [`MAX_BACKOFF_SECS`].
-const INITIAL_BACKOFF_SECS: u64 = 4;
+/// The delay before the first retransmission, doubled on each up to
+/// [`MAX_BACKOFF_SECS`]. RFC 2131 §4.1 has it chosen for the network, and gives
+/// four seconds for a 10 Mb/s one. A message sent as a link comes up is often
+/// lost, the far end not yet forwarding, so a client waits this long for its
+/// address at most machines' starts.
+const INITIAL_BACKOFF_SECS: u64 = 1;
 
 /// Ceiling for the doubled retransmission delay (RFC 2131 §4.1).
 const MAX_BACKOFF_SECS: u64 = 64;
@@ -930,16 +933,12 @@ impl DhcpClient {
         u16::try_from(elapsed).unwrap_or(u16::MAX)
     }
 
-    /// A retransmission delay in nanoseconds: `backoff_secs` jittered by a
-    /// random value in [-1s, +1s] (RFC 2131 §4.1), floored at one second.
+    /// A retransmission delay in nanoseconds: `backoff_secs` give or take a
+    /// random quarter of it, and no more than a second (RFC 2131 §4.1).
     fn backoff_nanos(&self, rng: &mut dyn FnMut() -> u32) -> u128 {
         let base = u128::from(self.backoff_secs) * ONE_SEC_NANOS;
-        // A jitter in the closed range [-1s, +1s], in nanoseconds: a draw in
-        // [0, 2s] less a second, both well within i64, so no cast is lossy.
-        let second = tairix_abi::time::NANOS_PER_SEC;
-        let jitter = i64::from(rng() % (2 * second + 1)) - i64::from(second);
-        let delayed = base.saturating_add_signed(i128::from(jitter));
-        delayed.max(ONE_SEC_NANOS)
+        let most = (base / 4).min(ONE_SEC_NANOS);
+        base - most + u128::from(rng()) % (2 * most + 1)
     }
 
     /// Advance the backoff for the next retransmission (double, capped).

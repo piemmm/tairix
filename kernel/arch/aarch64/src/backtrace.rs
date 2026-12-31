@@ -8,7 +8,7 @@
 //! # Frame layout
 //!
 //! With frame pointers forced (`.cargo/config.toml` carries
-//! `-C force-frame-pointers=yes` for `aarch64-unknown-none`), a function's
+//! `-C force-frame-pointers=yes` for `aarch64-tairix-none`), a function's
 //! prologue stores the pair `{x29, x30}` at the base of its frame and sets
 //! `x29` (the frame pointer) to point at that saved pair. Relative to the
 //! current `x29`:

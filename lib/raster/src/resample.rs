@@ -930,6 +930,10 @@ where
     <R::Space as Space>::Sample: 'o,
 {
     let window = band.window;
+    if (region.width, region.height) == (band.dest_width, band.dest_height) {
+        copy_rows(src, region, window, out);
+        return Ok(());
+    }
     let ResampleScratch {
         columns,
         rows: rows_plan,
@@ -954,10 +958,6 @@ where
     );
     if !planned {
         return Err(ResampleError::OutOfMemory);
-    }
-    if columns.is_identity() && rows_plan.is_identity() {
-        copy_rows(src, columns, rows_plan, window, out);
-        return Ok(());
     }
     // Sized, not cleared: the first tap of every row writes all of it.
     let samples = samples_per_row(window.width);
@@ -996,38 +996,25 @@ where
     Ok(())
 }
 
-/// Copy the source samples an identity plan pairs `window`'s pixels with
-/// straight into `out`.
+/// Copy `window` of `region`, drawn at its own size, straight into `out`: each
+/// destination sample is one source sample at full weight, which a filter would only
+/// premultiply and divide back. An image decoded at the size it is drawn at, as a
+/// desktop asks for them, is this case.
 ///
-/// A resample whose two axis plans are both the identity *is* a copy:
-/// every destination sample draws one source sample at full weight, so the
-/// filter would premultiply each channel by its alpha and then divide it
-/// back out to reproduce the byte it started from. That case is not
-/// exotic on a desktop — an image decoded at exactly the size it will be
-/// drawn hits it, and a decode is asked for the size the composition
-/// wants — and paying a full separable filter to change nothing is work
-/// worth not doing.
-///
-/// Where the copy reads is taken from the plans rather than recomputed, so
-/// a window cannot disagree with the filtered path about which source
-/// sample a destination pixel is.
-///
-/// A source row the plan names but the image does not hold is unreachable
-/// for a validated region; it leaves the destination row transparent
-/// rather than reporting samples it did not read.
+/// A source row the image does not hold, which a validated region never asks for,
+/// leaves its destination row transparent.
 fn copy_rows<'o, R: Rows>(
     src: &R,
-    columns: &Axis,
-    rows_plan: &Axis,
+    region: Region,
     window: Region,
     out: impl Iterator<Item = &'o mut [<R::Space as Space>::Sample]>,
 ) where
     <R::Space as Space>::Sample: 'o,
 {
-    let left = columns.first_source() as usize;
+    let left = region.x.saturating_add(window.x) as usize;
     let right = left.saturating_add(window.width as usize);
     let blank = <R::Space as Space>::encode([0; CHANNELS]);
-    let top = rows_plan.first_source();
+    let top = region.y.saturating_add(window.y);
     for (row, chunk) in (0..window.height).zip(out) {
         let source_y = top.saturating_add(row);
         let copied = src.with_row(source_y, |row| {
@@ -1180,14 +1167,6 @@ impl Axis {
         self.taps
             .get(start..start.saturating_add(self.stride))
             .unwrap_or(&[])
-    }
-
-    /// The source sample the plan's first destination sample reads.
-    ///
-    /// Meaningful for an identity plan, which is the only caller: there the
-    /// one tap per destination sample *is* the sample it copies.
-    fn first_source(&self) -> u32 {
-        self.taps.first().map_or(0, |tap| tap.source)
     }
 
     /// Every destination sample's taps, in destination order.

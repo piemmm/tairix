@@ -61,7 +61,9 @@
 #![deny(missing_docs)]
 
 use tairix_abi::driver::mailbox::MailboxChannel;
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, EXACT_BIND_PRIORITY,
+};
 
 use tairix_vcmailbox::{decode_xhci_reset_response, encode_xhci_reset, MailboxError, VL805_KEY};
 
@@ -75,14 +77,6 @@ mod tests;
 /// The bytes spell `"VL805"` (ASCII `V L 8 0 5`) with a version nibble,
 /// matching the other drivers' marker convention.
 const REGISTER_HANDLE_MARKER: u64 = 0x564C_3830_3500_0001;
-
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// An exact vendor:device match ranks **above** the generic xHCI
-/// class-wildcard driver (priority 5) so the VL805 is matched specifically
-/// when both could bind a discovered node (bind
-/// specificity decides).
-const BIND_PRIORITY: u16 = 20;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the firmware mailbox the controller's firmware is reloaded through, and
@@ -98,7 +92,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// OHCI function on the same device id could not bind this driver. The single
 /// source of truth the signed-manifest bind table is authored from and
 /// `devmgr` resolves a discovered node against.
-pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(BIND_PRIORITY, VL805_KEY)];
+pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(EXACT_BIND_PRIORITY, VL805_KEY)];
 
 /// Stable reason reported when the VL805 firmware reload is refused.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

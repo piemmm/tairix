@@ -22,11 +22,12 @@ use tairix_abi::Errno;
 use tairix_fontface::{AxisSetting, Face};
 use tairix_log::DiscardSink;
 use tairix_reclaim::{PressureBand, ReportedPressure};
+use tairix_theme::{FontSpec, TextRole, ThemeRegistry};
 use tairix_visible::is_hidden;
 
 use crate::discovery::discover;
 use crate::discovery::fixtures::{MemoryFamily, MemoryStore, TalliedStore, Tally};
-use crate::service::{FaceCache, FontService, Form, GlyphCache, Maps};
+use crate::service::{interface_text, FaceCache, FontService, Form, GlyphCache, Maps};
 
 /// A machine with plenty of RAM, so a test that is not about the bound gets
 /// a cache that comfortably holds what it asks for.
@@ -1559,6 +1560,194 @@ fn a_face_that_could_not_be_opened_is_set_aside_for_good() {
     )));
     assert_eq!(face.covers(Form::Own(u32::from('A'))), Maps::No);
     assert!(face.unusable());
+}
+
+/// The family the interface is set in beside the fixed-width one.
+fn interface_store<'a>(inter: &'a [u8], mono: &'a [u8]) -> TalliedStore<'a> {
+    TalliedStore {
+        store: MemoryStore {
+            dirs: vec![
+                (
+                    "inter",
+                    MemoryFamily {
+                        manifest: "label = Inter
+kind = proportional
+face = Inter-Variable.ttf
+",
+                        faces: vec![(INTER, inter)],
+                    },
+                ),
+                (
+                    "mono",
+                    MemoryFamily {
+                        manifest: "label = Mono
+kind = monospace
+face = Inconsolata-EX.ttf
+",
+                        faces: vec![("Inconsolata-EX.ttf", mono)],
+                    },
+                ),
+            ],
+        },
+        tallies: Vec::new(),
+    }
+}
+
+/// The styles a program in the built-in theme sets interface text in, once each.
+fn interface_styles() -> Vec<FontSpec> {
+    let themes = ThemeRegistry::with_builtins();
+    let fonts = themes.active().fonts();
+    let mut styles = Vec::new();
+    for role in TextRole::ALL {
+        let style = *fonts.spec(role);
+        if role != TextRole::Monospace && !styles.contains(&style) {
+            styles.push(style);
+        }
+    }
+    styles
+}
+
+/// Printable ASCII in `style`, asked for as a client does.
+fn ascii_in(svc: &mut FontService<'_>, style: FontSpec) -> Vec<Rendered> {
+    let ascii: Vec<char> = (' '..='~').collect();
+    let mut drawn = Vec::new();
+    for run in ascii.chunks(FONT_MAX_GLYPH_RUN) {
+        let glyphs = request_glyphs(
+            svc,
+            style.family,
+            run,
+            u32::from(style.size_px),
+            style.weight,
+        )
+        .expect("answered");
+        assert_eq!(glyphs.len(), run.len());
+        drawn.extend(glyphs);
+    }
+    drawn
+}
+
+/// Once the service has drawn ahead, a program's first text in any of the
+/// theme's styles is all in the cache, and is what the same request would have
+/// drawn. The fixed-width face is left for the application that wants it.
+#[test]
+fn the_interface_s_first_text_is_drawn_before_it_is_asked_for() {
+    let (inter, mono) = (
+        asset("inter/Inter-Variable.ttf"),
+        asset("mono/Inconsolata-EX.ttf"),
+    );
+    let mut store = interface_store(&inter, &mono);
+    let mut svc = discover_roomy_from(&mut store);
+    let mut text = interface_text();
+    assert!(svc.draw_ahead(&mut text));
+    assert_eq!(svc.cache.len(), FONT_MAX_GLYPH_RUN, "a request's worth");
+    while svc.draw_ahead(&mut text) {}
+    assert_eq!(text.next(), None);
+
+    let styles = interface_styles();
+    let held = svc.cache.len();
+    assert_eq!(held, styles.len() * (' '..='~').count());
+    assert_eq!(interface_text().count(), held, "each once");
+    let mut plain = discover_roomy(&mut interface_store(&inter, &mono).store);
+    for style in styles {
+        assert_eq!(
+            ascii_in(&mut svc, style),
+            ascii_in(&mut plain, style),
+            "{style:?}"
+        );
+    }
+    assert_eq!(svc.cache.len(), held, "nothing was left to draw");
+    assert_eq!(svc.cache.accounting().misses(), 0);
+    assert_eq!(store.tally(INTER).loads, 1);
+    assert_eq!(store.tally("Inconsolata-EX.ttf"), Tally::default());
+}
+
+/// A cache with no room for all of it takes what fits and evicts nothing for
+/// the rest: a glyph somebody asked for is worth more than one nobody has.
+#[test]
+fn drawing_ahead_takes_no_other_glyph_s_place() {
+    let (inter, mono) = (
+        asset("inter/Inter-Variable.ttf"),
+        asset("mono/Inconsolata-EX.ttf"),
+    );
+    let mut store = interface_store(&inter, &mono);
+    let (cache, _gauge) = cache_for(256 << 20, PressureBand::Normal);
+    let mut svc = discover(&mut store, cache, &DiscardSink).expect("discovers");
+    let key = FamilyKey::new("inter").expect("a key");
+    let asked = |svc: &mut FontService<'_>| {
+        request_glyph(svc, key, 'é', 28, FontWeight::REGULAR).expect("drawn")
+    };
+    asked(&mut svc);
+
+    let mut text = interface_text();
+    while svc.draw_ahead(&mut text) {}
+    assert!(text.next().is_some(), "there was no room for all of it");
+    let held = svc.cache.len();
+    assert!(held > FONT_MAX_GLYPH_RUN, "{held}");
+    assert_eq!(svc.cache.accounting().evictions(), 0);
+    asked(&mut svc);
+    assert_eq!(svc.cache.len(), held, "still held");
+}
+
+/// A glyph a request drew first is kept as it is, not drawn again.
+#[test]
+fn drawing_ahead_leaves_a_glyph_already_held() {
+    let (inter, mono) = (
+        asset("inter/Inter-Variable.ttf"),
+        asset("mono/Inconsolata-EX.ttf"),
+    );
+    let mut svc = discover_roomy(&mut interface_store(&inter, &mono).store);
+    let (style, _) = interface_text().next().expect("some text");
+    let height = u32::from(style.size_px);
+    request_glyph(&mut svc, style.family, 'g', height, style.weight).expect("drawn");
+    let family = svc.resolve_family(style.family).expect("installed");
+    let geometry = svc.primary_geometry(family, height).expect("measured");
+    let (_, key) = svc
+        .source_of(style.family, family, &geometry, ('g', None), style.weight)
+        .expect("resolved");
+    let raster = |svc: &FontService<'_>| {
+        let held = svc.cache.peek(&(), &key).expect("held");
+        held.data.as_ptr()
+    };
+    let drawn = raster(&svc);
+    assert!(svc.draw_ahead(&mut core::iter::repeat((style, 'g'))));
+    assert_eq!(raster(&svc), drawn);
+    assert_eq!(svc.cache.len(), 1);
+}
+
+/// Nothing is read for text that would not be kept: a machine that gave no
+/// memory reading holds no glyph, and a store may lack the interface's family.
+#[test]
+fn nothing_is_read_to_draw_ahead_what_would_not_be_kept() {
+    let (inter, mono) = (
+        asset("inter/Inter-Variable.ttf"),
+        asset("mono/Inconsolata-EX.ttf"),
+    );
+    let mut store = interface_store(&inter, &mono);
+    let (cache, _gauge) = cache_for(0, PressureBand::Normal);
+    let mut svc = discover(&mut store, cache, &DiscardSink).expect("discovers");
+    assert!(!svc.draw_ahead(&mut interface_text()));
+    assert_eq!(store.tally(INTER), Tally::default());
+
+    let mut svc = discover_roomy(&mut mono_only_store(&mono));
+    assert!(!svc.draw_ahead(&mut interface_text()));
+    assert!(svc.cache.is_empty());
+}
+
+/// A face that cannot be read is tried once ahead of the requests, never at
+/// each letter: every try may cost the disk's own time-out, and the tries it
+/// is owed are theirs.
+#[test]
+fn drawing_ahead_tries_a_failing_face_once() {
+    let (inter, mono) = (
+        asset("inter/Inter-Variable.ttf"),
+        asset("mono/Inconsolata-EX.ttf"),
+    );
+    let mut store = interface_store(&inter, &mono);
+    let mut svc = discover_roomy_from(&mut store);
+    let refusals = 8;
+    store.refuse(INTER, refusals);
+    assert!(!svc.draw_ahead(&mut interface_text()));
+    assert_eq!(store.tally(INTER).refusing, refusals - 1);
 }
 
 /// A roomy-cache service discovered from a tallied `store`.

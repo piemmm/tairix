@@ -230,7 +230,7 @@ impl core::fmt::Debug for CpuName {
 pub enum Arch {
     /// 64-bit x86 (`x86_64-tairix-none`).
     X86_64 = 1,
-    /// 64-bit Arm (`aarch64-unknown-none`).
+    /// 64-bit Arm (`aarch64-tairix-none`).
     Aarch64 = 2,
     /// 64-bit RISC-V (`riscv64gc-unknown-none-elf`).
     Riscv64 = 3,

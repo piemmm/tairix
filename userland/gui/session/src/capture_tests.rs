@@ -662,6 +662,40 @@ fn a_capture_cut_short_is_named_at_the_next_start_and_an_empty_one_removed() {
     );
     assert!(!files.files.contains_key(&empty), "nothing to name");
     assert_eq!(files.files.len(), 3, "no scratch file left behind");
+    assert_eq!(
+        [&swept[1], &swept[2]].map(|path| files.files[path][0]),
+        [4, 5],
+        "in the order they are numbered"
+    );
+}
+
+/// Every desktop starts with the sweep, so it lists each capture folder once
+/// and looks for nothing it did not see there, whatever else the folder holds.
+#[test]
+fn a_sweep_with_nothing_left_costs_one_listing_a_folder() {
+    let mut files = Table::default();
+    let desktop = "/Users/ada/Desktop";
+    for name in [
+        "Screenshot.png",
+        "keeping.png",
+        ".keeping.txt",
+        ".keeping 1.png",
+        ".keeping 02.png",
+        ".keeping 65.png",
+        ".keeping2.png",
+        ".keeping 2.png.webm",
+    ] {
+        files
+            .files
+            .insert(alloc::format!("{desktop}/{name}"), alloc::vec![1]);
+    }
+    let before = files.files.clone();
+
+    let swept = sweep_captures(&mut files, Some("/Users/ada"), &CivilClock::UTC);
+
+    assert!(swept.is_empty(), "none is a scratch file's name");
+    assert_eq!(files.files, before);
+    assert_eq!((files.listings, files.lookups), (KeptFolder::ALL.len(), 0));
 }
 
 /// A recording's file is claimed afresh, and one an earlier recording left —

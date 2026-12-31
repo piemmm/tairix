@@ -689,7 +689,8 @@ own favourites and most-used programs first.
   pointer and keyboard grab at both routing layers; click-away dismisses
   without acting on what it hit.
 - **The entry menu** (`menu::EntryRow`): *Open*; *Run as Administrator…*
-  where the console has an elevation broker; *Add to Favourites* or *Remove
+  where the console has an elevation broker and the program's manifest has been
+  read; *Add to Favourites* or *Remove
   from Favourites*, with *Move Earlier*/*Move Later* on a favourite that has a
   neighbour that way; *Remove from Frequently Used* and *Clear Frequently Used*
   on a program with history; and *Create Desktop Shortcut*; then the menu's
@@ -703,9 +704,10 @@ own favourites and most-used programs first.
   popup matches against its own catalog. The session hands that set only when
   the strip or its children change. It holds no authority: every choice is a
   typed `TaskbarResponse`.
-- **The session** re-reads the stores on every open (the catalogue scan also
-  yields the facts), resolves `LibraryLaunch` through the catalog to the
-  entry's `Run` path, records the launch (T22), and turns
+- **The session** re-reads the library and the installed bundles on every open
+  (the walk of the bundles yields the facts), resolves `LibraryLaunch` through the
+  catalog to the entry's `Run` path once a walk has landed, records the launch
+  (T22), and turns
   `LibraryLaunchElevated` into the console's authorisation prompt.
 
 Tested in the taskbar suite (layout on every edge and density, the narrow
@@ -783,7 +785,8 @@ application is one kernel-attested process. What now stands:
   may never open a window, has become clickable. `APP_BAR_SETTLED` is the
   stronger one-shot a reader comparing the bar's *pixels* needs: a frame that
   was both fully revealed and carried every slot drawn as the picture it
-  keeps. The two differ because a slot appears before its bundle's artwork
+  keeps. The two differ because a slot appears before the walk of the installed
+  bundles has named it and before its bundle's artwork
   finishes decoding, and because the screen's reveal is unordered against the
   bring-up of the separate process that holds the leading slot
   (`plans/OPEN-DEFECTS.md` D138).
@@ -2032,11 +2035,11 @@ What it guarantees now:
   labels, reaping, warming a launch's artwork before a window exists, and the
   monitor's restart check, which genuinely asks about the desktop's own
   children).
-- **The walk is I/O, so it never runs on the serve loop.** It happens where the
-  catalogue scan already does — once synchronously at bring-up, before any
-  window is on screen, and on the `Catalogs` worker desk thereafter. A slot
+- **The walk is I/O, so it never runs on the serve loop.** It is a job of the
+  session's one program reader (`ProgramWorker`), asked for before anything else at
+  bring-up and again at each opening of the launcher. A slot
   whose identity is not yet resolved draws the neutral label and built-in glyph
-  and adopts its identity when the scan lands.
+  and adopts its identity when the walk lands.
 - **The same walk produces the file-type associations**, replacing a manifest
   read per *catalogued* bundle — which silently gave an installed but
   uncatalogued bundle no associations at all. Which bundles open documents is

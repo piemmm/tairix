@@ -112,6 +112,10 @@ pub trait KeptFiles {
     /// Remove the file `path`.
     fn discard(&mut self, path: &str);
 
+    /// Hand `each` the name of everything the folder `path` holds, the hidden
+    /// among them; none where it cannot be read.
+    fn names(&mut self, path: &str, each: &mut dyn FnMut(&str));
+
     /// What the regular file at `path` is, or `None` where there is none.
     fn found(&mut self, path: &str) -> Option<Found>;
 }
@@ -310,7 +314,7 @@ pub fn keep_picture(
         what: &picture.folder,
         ..keeping
     };
-    settle_leftovers(files, &folder, &leftover, civil, drop);
+    settle_leftovers(files, &folder, &[leftover], civil, drop);
     write_png(files, &folder, &keeping, (&picture.surface, None), when)
 }
 
@@ -390,11 +394,24 @@ pub fn kept_name(keeping: &Keeping<'_>, when: Option<CivilTime>, number: u32) ->
 /// name is.
 #[must_use]
 pub fn scratch_path(folder: &str, ending: &str, number: u32) -> String {
+    format!("{folder}/{}", scratch_name(ending, number))
+}
+
+/// The name [`scratch_path`] gives in its folder.
+fn scratch_name(ending: &str, number: u32) -> String {
     if number > 1 {
-        format!("{folder}/{SCRATCH} {number}.{ending}")
+        format!("{SCRATCH} {number}.{ending}")
     } else {
-        format!("{folder}/{SCRATCH}.{ending}")
+        format!("{SCRATCH}.{ending}")
     }
+}
+
+/// Which of the scratch names of a file ending in `ending` `name` is, if any.
+fn scratch_number(name: &str, ending: &str) -> Option<u32> {
+    if !name.starts_with(SCRATCH) {
+        return None;
+    }
+    (1..=MOST_NAMES).find(|&number| scratch_name(ending, number) == name)
 }
 
 /// Claim a scratch file of its own for a file ending in `ending` in `folder`:
@@ -446,20 +463,38 @@ pub fn settle_scratch(
     place_kept(files, folder, scratch, keeping, when(found)).map(Some)
 }
 
-/// Settle every scratch file of `keeping` an earlier keep left in `folder`,
-/// each named for the moment it last changed in `civil`'s zone, or removed
-/// where it holds nothing: each path one took is handed to `settled`.
+/// Settle every scratch file an earlier keep left in `folder`, each as the one
+/// of `keepings` with its ending says and named for the moment it last changed
+/// in `civil`'s zone, or removed where it holds nothing: each path one took is
+/// handed to `settled`.
+///
+/// The folder is listed once rather than tried for every name a scratch file
+/// may have: there is almost never one to find.
 pub fn settle_leftovers(
     files: &mut dyn KeptFiles,
     folder: &str,
-    keeping: &Keeping<'_>,
+    keepings: &[Keeping<'_>],
     civil: &CivilClock<'_>,
     mut settled: impl FnMut(String),
 ) {
+    let mut left: Vec<(usize, u32)> = Vec::new();
+    files.names(folder, &mut |name| {
+        let found = keepings
+            .iter()
+            .enumerate()
+            .find_map(|(of, keeping)| Some((of, scratch_number(name, keeping.ending)?)));
+        if found.is_some() && left.try_reserve(1).is_ok() {
+            left.extend(found);
+        }
+    });
+    left.sort_unstable();
     let when = |found: Found| {
         (found.changed != Time64::UNIX_EPOCH).then(|| civil.local(found.changed).civil)
     };
-    for number in 1..=MOST_NAMES {
+    for (of, number) in left {
+        let Some(keeping) = keepings.get(of) else {
+            continue;
+        };
         let scratch = scratch_path(folder, keeping.ending, number);
         if let Ok(Some(kept)) = settle_scratch(files, (folder, &scratch), keeping, when) {
             settled(kept);

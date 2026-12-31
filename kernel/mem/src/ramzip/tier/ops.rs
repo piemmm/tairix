@@ -122,9 +122,7 @@ impl Ramzip {
     /// sibling thread can change one after it is sealed; only then is each
     /// sealed and charged, and its frame scrubbed (zero-on-free) and
     /// returned. A seal the tier refuses puts its page back exactly as it
-    /// was, in the page table and in `retire`; the room to record it again is
-    /// made before any page leaves, and pages it cannot be made for are
-    /// refused untouched as [`CompressRefusal::OutOfMemory`].
+    /// was, in the page table and in `retire`.
     ///
     /// `reclaimable_residue` is the clean + transform cache bytes still
     /// resident, from the caller's reclaim accounting: compression
@@ -145,14 +143,6 @@ impl Ramzip {
             let Some(&filler) = pages.first() else {
                 continue;
             };
-            // A page the tier refuses goes back where it was, so the room to
-            // record it again is made before any page leaves.
-            if ctx.space.reserve_records(pages.len()).is_err() {
-                for &page in pages {
-                    outcome(page, Err(CompressRefusal::OutOfMemory));
-                }
-                continue;
-            }
             let mut held = [(filler, crate::frame::Frame(0), MapFlags::empty()); COMPRESS_BATCH];
             let mut count = 0;
             for &page in pages {
@@ -207,9 +197,10 @@ impl Ramzip {
         retire: &mut dyn Retire,
     ) -> Result<(), CompressRefusal> {
         if let Err(refusal) = self.seal_entry(ctx, page, frame, flags, task) {
-            // Unmapping freed no table, so the page's walk needs nothing
-            // allocated. Were it refused all the same, the frame is kept
-            // rather than reused with the task's bytes in it.
+            // Unmapping freed no table and no node of the space's record, so
+            // putting the page back needs nothing allocated. Were it refused
+            // all the same, the frame is kept rather than reused with the
+            // task's bytes in it.
             ctx.space
                 .map(page, frame, flags)
                 .map_err(CompressRefusal::PageTable)?;
@@ -521,6 +512,15 @@ impl Ramzip {
             }
         }
         WarmOutcome::Restored(restored)
+    }
+
+    /// The first of `space`'s pages numbered `from` to `last` with an entry here, whether
+    /// it can still be restored or not.
+    pub(crate) fn first_held(&self, space: u64, from: u64, last: u64) -> Option<u64> {
+        self.entries
+            .range((space, from)..=(space, last))
+            .next()
+            .map(|(&(_, number), _)| number)
     }
 
     /// Restorable entries of `space` within `radius` pages of

@@ -18,21 +18,14 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey,
+    EXACT_BIND_PRIORITY,
+};
 use tairix_virtio_input::VIRTIO_INPUT_DEVICE_ID;
 
 /// Per-driver `DriverHandle` marker returned by [`register`].
 const REGISTER_HANDLE_MARKER: u64 = 0x564E_5054_0000_0001; // "VNPT" (Virtio iNPuT)
-
-/// The bind priority [`BIND_KEYS`] carries.
-///
-/// A virtio device-id match is *exact* (the discovered node's probed
-/// device id either is `virtio-input` or it is not — there is no
-/// wildcard, see [`HwMatchKey::matches`]), so it ranks at the
-/// exact-match tier alongside the other concrete-identity drivers
-/// (higher matched priority binds; an unbroken tie
-/// is a packaging defect).
-const BIND_PRIORITY: u16 = 10;
 
 /// This driver's hardware bind table: a virtio input
 /// device, matched by its virtio device id ([`VIRTIO_INPUT_DEVICE_ID`]).
@@ -44,7 +37,7 @@ const BIND_PRIORITY: u16 = 10;
 /// binds a virtio-input device however it is attached, because the
 /// bus-agnostic transport abstracts the bus.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     HwMatchKey::virtio(VIRTIO_INPUT_DEVICE_ID),
 )];
 

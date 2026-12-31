@@ -96,8 +96,8 @@ pub use dma::{
 pub use error::AllocError;
 pub use filemap::{map_file_page, unmap_file_region, FILE_FLAGS};
 pub use frame::{
-    Chunks, Frame, FrameAllocator, FrameBlock, FrameCount, FrameSnapshot, MemoryClass, PhysAddr,
-    MAX_ORDER, MEMORY_CLASS_COUNT, PAGE_SHIFT, PAGE_SIZE,
+    Chunks, FaultyRam, Frame, FrameAllocator, FrameBlock, FrameCount, FrameSnapshot, MemoryClass,
+    PhysAddr, Proving, RamProof, MAX_ORDER, MEMORY_CLASS_COUNT, PAGE_SHIFT, PAGE_SIZE,
 };
 pub use framepages::FramePages;
 pub use kvmap::{back_run, release_run, wipe_run, KernelRemap, KernelVirtMap, RemapError};
@@ -111,10 +111,9 @@ pub use pressure::{
     escalation, ramzip_handoff, ramzip_reclaim_batch, EscalationStep, RamzipHandoff,
 };
 pub use ramtest::{
-    run as ram_selftest, snapshot_free_regions as ram_snapshot_free_regions,
-    sweep_pattern as ram_sweep_pattern, takeover_test_bytes as ram_takeover_test_bytes,
-    test_owned_window as ram_test_owned_window, RamFault, RamTestPattern, RamTestTotals,
-    SweepObserver, Word as RamTestWord, MAX_SWEEP_EXCLUDES, PROGRESS_STEP_BYTES,
+    prove_apart as ram_prove_apart, snapshot_free_regions as ram_snapshot_free_regions,
+    sweep_pattern as ram_sweep_pattern, takeover_test_bytes as ram_takeover_test_bytes, RamFault,
+    RamTestPattern, SweepObserver, Word as RamTestWord, MAX_SWEEP_EXCLUDES, PROGRESS_STEP_BYTES,
 };
 pub use ramzip::{
     eligibility, escalate_refusal, CompressRefusal, FaultError, Ineligible, PageCandidate,

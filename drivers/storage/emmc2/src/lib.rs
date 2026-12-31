@@ -60,7 +60,7 @@ use tairix_abi::driver::timing::CompletionWait;
 use tairix_abi::driver::BufferClass;
 use tairix_abi::{
     CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, RegisterBlock,
-    RegisterWindow,
+    RegisterWindow, EXACT_BIND_PRIORITY,
 };
 use tairix_sdhci::caps::Quirks;
 use tairix_sdhci::command::Command;
@@ -91,16 +91,13 @@ use trace::Trace;
 /// Per-driver `DriverHandle` marker returned by [`register`].
 const REGISTER_HANDLE_MARKER: u64 = 0x5344_5000_0000_0001;
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// This driver's hardware bind table: the BCM2711 EMMC2 SD host, matched by
 /// its device-tree `compatible` string through
 /// [`tairix_vcmailbox::SD_HOST_KEY`], the one key the platform's discovery
 /// and the firmware's admission name it by too. Its `Floor.toml` restates it
 /// for the kernel's build to sign.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     tairix_vcmailbox::SD_HOST_KEY,
 )];
 

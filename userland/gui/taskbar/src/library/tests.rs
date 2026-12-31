@@ -10,7 +10,7 @@ use tairix_abi::driver::display::RefreshRate;
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
 use tairix_abi::window_ipc::AppMenuItemId;
 use tairix_controls::damage::Repaint;
-use tairix_controls::ChainChild;
+use tairix_controls::{ChainChild, INFO_ROW_LABEL};
 use tairix_geometry::{Point, Rect, Scale};
 use tairix_input::{InputEvent, Key, Modifiers, NamedKey, PointerButton};
 use tairix_proglib::{
@@ -845,6 +845,7 @@ fn typing_in_the_content_carries_on_in_the_search() {
 fn ctrl_shift_enter_runs_the_selection_as_an_administrator() {
     let mut bar = bottom_bar();
     bar.set_elevation_available(true);
+    bar.set_library_facts(BTreeMap::from([(id("chess"), identity("Chess"))]));
     let mut input = TaskbarInput::new();
     open_library(&mut input, &mut bar);
     type_text(&mut input, &mut bar, "ch");
@@ -1582,6 +1583,15 @@ fn an_entry_menu_offers_what_the_account_can_do_with_the_program() {
     );
 
     bar.set_elevation_available(true);
+    assert_eq!(
+        menu_labels(&mut bar, at(0, 0)),
+        ["Open", "Add to Favourites", "Create Desktop Shortcut"],
+        "nobody can be asked to run what no manifest has named yet"
+    );
+
+    bar.set_library_facts(BTreeMap::from(
+        [("calc", "Calc"), ("chess", "Chess")].map(|(entry, name)| (id(entry), identity(name))),
+    ));
     // Calc has been used; a favourite is never also among the frequent.
     let mut kept = shelf(&["calc", "chess", "write"], &[]);
     kept.weights.insert(id("calc"), 1_000);
@@ -1596,6 +1606,7 @@ fn an_entry_menu_offers_what_the_account_can_do_with_the_program() {
             "Move Earlier",
             "Move Later",
             "Create Desktop Shortcut",
+            INFO_ROW_LABEL,
         ]
     );
     assert_eq!(
@@ -1608,6 +1619,7 @@ fn an_entry_menu_offers_what_the_account_can_do_with_the_program() {
             "Remove from Frequently Used",
             "Clear Frequently Used",
             "Create Desktop Shortcut",
+            INFO_ROW_LABEL,
         ],
         "the first favourite has nowhere earlier to go"
     );
@@ -2074,8 +2086,10 @@ fn a_program_gone_from_its_section_takes_the_cursor_with_it() {
 }
 
 #[test]
-fn ctrl_shift_enter_asks_for_nothing_where_no_broker_could_answer() {
+fn ctrl_shift_enter_asks_for_nothing_the_session_could_not_answer() {
     let mut bar = bottom_bar();
+    let read = BTreeMap::from([(id("write"), identity("Write"))]);
+    bar.set_library_facts(read.clone());
     let mut input = TaskbarInput::new();
     open_library(&mut input, &mut bar);
     type_text(&mut input, &mut bar, "wr");
@@ -2086,10 +2100,19 @@ fn ctrl_shift_enter_asks_for_nothing_where_no_broker_could_answer() {
     };
     assert_eq!(
         key_with(&mut input, &mut bar, Key::Named(NamedKey::Enter), elevated),
-        TaskbarResponse::Ignored
+        TaskbarResponse::Ignored,
+        "the console has no broker to authorise anybody"
     );
     assert!(bar.library().is_open(), "the launcher stays as it was");
     bar.set_elevation_available(true);
+    bar.set_library_facts(BTreeMap::new());
+    assert_eq!(
+        key_with(&mut input, &mut bar, Key::Named(NamedKey::Enter), elevated),
+        TaskbarResponse::Ignored,
+        "its manifest has not been read, so it names nothing to authorise"
+    );
+    assert!(bar.library().is_open());
+    bar.set_library_facts(read);
     assert_eq!(
         key_with(&mut input, &mut bar, Key::Named(NamedKey::Enter), elevated),
         TaskbarResponse::LibraryLaunchElevated { entry: id("write") }

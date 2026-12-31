@@ -142,7 +142,7 @@ under `qemu-system-aarch64 -M virt`.
 
 | Concern | Today (`virt`) | Pi 4 (BCM2711) |
 | --- | --- | --- |
-| Production kernel binary | none — aarch64 boots only via per-test bins; `tairix-kernel/build.rs` wires **only** `x86_64` | a real `aarch64-unknown-none` `tairix-kernel` image is required |
+| Production kernel binary | none — aarch64 boots only via per-test bins; `tairix-kernel/build.rs` wires **only** `x86_64` | a real `aarch64-tairix-none` `tairix-kernel` image is required |
 | Boot protocol | QEMU `-kernel <elf>`, aarch64 hand-off `x0 = DTB` at EL2/EL1 | Pi firmware (`start4.elf`) places `kernel8.img` at `0x20_0000` by its arm64 `Image` header, enters EL2, `x0 = DTB` (Pi firmware-supplied) |
 | Load address / linker | `0x4020_0000` (`aarch64-virt.ld`) | `0x20_0000` (`aarch64-rpi4.ld`); both link at `0xFFFF_FFFF_C020_0000` |
 | Console UART | PL011 @ `0x0900_0000` (fixed const) | PL011 @ `0xFE20_1000` *or* mini-UART (AUX) @ `0xFE21_5040`, base discovered |
@@ -229,7 +229,7 @@ docs-check`), and is referenced by P1+. No source code changes.
   (the single §17.1/§17.2 selection point), mirroring the x86_64 `boot`
   module.
 
-**Done when:** `cargo build -p tairix-kernel --target aarch64-unknown-none`
+**Done when:** `cargo build -p tairix-kernel` for `aarch64-tairix-none`
 produces a freestanding ELF that links against `aarch64-rpi4.ld`; a host
 unit test covers the new `build.rs` arch/linker selection; no `cfg-check`
 / `deps-check` regressions.
@@ -284,7 +284,7 @@ the crate body (cfg-check clean). The crate's x86_64 boot pipeline is
 gated `kernel_isa="x86_64"`; the new freestanding `aarch64::boot` module +
 the aarch64 `kernel_main(dtb)` in `main.rs` construct `Aarch64Arch` (the
 §17 selection point), bring up the console, log a boot line, and park
-fail-closed. `cargo build -p tairix-kernel --target aarch64-unknown-none`
+fail-closed. `cargo build -p tairix-kernel` for `aarch64-tairix-none`
 links a freestanding ELF entered at `0x20_0000`. The discovery-fed
 `kernel_core::kernel_main` hand-off (a real memory map / IRQ routing) is
 deliberately staged to P2/P3 — fabricating a hardware map would violate
@@ -2670,8 +2670,8 @@ log: `devmgr` autoloads the bundle against the GENET node, `devmgr` logs
 `DHCP_LEASE_ACQUIRED`, the board answers a ping at its leased address from
 another host on the LAN, and the address matches the MAC printed on the board
 (so the firmware-published address was used, not an invented one). Then
-unplug and re-plug the cable and confirm the link event re-resolves without a
-driver restart.
+unplug and re-plug the cable and confirm the link is followed without a driver
+restart.
 
 **Done when:** the checklist above is recorded against a real Pi 4B.
 

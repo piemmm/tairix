@@ -1,6 +1,6 @@
 # aarch64
 
-TAIRiX targets `aarch64-unknown-none` as a Tier-1 platform. Stage 3b
+TAIRiX targets `aarch64-tairix-none` as a Tier-1 platform. Stage 3b
 delivers the QEMU `virt`-board boot and Arch-HAL primitives for the
 64-bit Arm port: an EL1 boot trampoline, a PL011 UART console, the
 `Aarch64Arch` implementation of the Arch HAL, the EL1 exception vector
@@ -178,7 +178,7 @@ riscv64 boot pipeline's `tairix_kernel::riscv64::boot::build_boot_memory_map`).
 ### Production kernel image (P1)
 
 The production aarch64 kernel is the `tairix-kernel` binary built for
-`aarch64-unknown-none`. Its boot artefacts are the one legitimate per-board
+`aarch64-tairix-none`. Its boot artefacts are the one legitimate per-board
 fork (`AGENTS.md` §1 boot-stub carve-out; `plans/PI.md` §0.2):
 
 - **Linker script** `kernel/arch/aarch64/link/aarch64-rpi4.ld` loads the
@@ -188,7 +188,7 @@ fork (`AGENTS.md` §1 boot-stub carve-out; `plans/PI.md` §0.2):
   same link address) state only the load address and the boot stack's size,
   and include the layout every board shares, `aarch64-image.ld`, through the
   `-L` their builds pass beside them. `kernel/tairix-kernel/build.rs`
-  selects it for the `aarch64-unknown-none` target; the pure target→linker/`kernel_isa`
+  selects it for the `aarch64-tairix-none` target; the pure target→linker/`kernel_isa`
   selection logic lives in the host-unit-tested `src/build_support.rs`, so
   the crate body never names `target_arch` (cfg-check clean).
 - **Boot stub** `boot.s` is board-independent and runs at the load address,
@@ -1309,16 +1309,36 @@ through the semihosting finisher. They are enrolled in
   ticks + IPI run over the *discovered* base and rate, not the
   pre-discovery defaults. Single CPU.
 
+## The target spec
+
+The kernel and every program build against the first-party
+`.cargo/aarch64-tairix-none.json`: rustc's own `aarch64-unknown-none` with one
+feature dropped, `strict-align`
+(`the_aarch64_spec_is_rustcs_own_without_its_alignment_rule`). Under it no access may
+be wider than its address is aligned to, whatever memory it reaches, so a pixel of four
+bytes is stored in four parts, a vector of them in sixteen, by way of the stack, and a
+number in a packet or a file's map is put together from its bytes.
+
+What the rule protects is code that runs with translation off, when every access is one to
+Device memory and an unaligned one faults. No Rust here does: the trampolines turn
+translation on in assembly ([Boot model](#boot-model)), and the machine takeover keeps it
+on. RAM is Normal memory, cacheable or not, a driver's DMA buffers and a framebuffer among
+it, where `SCTLR_EL1.A` clear lets any address through. Device memory is registers alone,
+reached by volatile accesses of a register's own width at its own address.
+
+rustc brings no sysroot for the spec, so a build compiles `core` and `alloc` with
+`-Z build-std`, as an x86_64 one does ([x86_64](x86_64.md#the-target-spec)).
+
 ## Building and running
 
 ```text
 # Build a vertical for the freestanding target:
 cargo build --locked -p tairix-test-timer-preempt-qemu-aarch64 \
-    --target aarch64-unknown-none
+    --target .cargo/aarch64-tairix-none.json -Z build-std=core,compiler_builtins,alloc
 
 # Run it under QEMU (runner exit 0 == PASS):
 cargo run -p tairix-qemu --bin tairix-qemu-run -- \
-    --kernel target/aarch64-unknown-none/debug/tairix-test-timer-preempt-qemu-aarch64 \
+    --kernel target/aarch64-tairix-none/debug/tairix-test-timer-preempt-qemu-aarch64 \
     --arch aarch64 --cpus 1 --timeout-secs 60
 
 # Host unit tests for the arch crate (paging / context / preempt /
@@ -1568,7 +1588,7 @@ carve request) is what the service binds.
 - **Install (P10 D4).** The signed bundle ships in the flashable image's
   read-only `/System/Drivers/` store at `Drivers/bus_mailbox/vcmailbox/Run`.
   `cargo xtask image` cross-compiles the driver position-independent for
-  `aarch64-unknown-none` (the one shared `lib/rt/Run.ld` every `Run` program
+  `aarch64-tairix-none` (the one shared `lib/rt/Run.ld` every `Run` program
   links), converts the linked PIE ELF to an
   `rxe` relocated for the production user-image bias and stamped with the
   kernel's `SYSCALL_TABLE_HASH`, and wraps it as a `kind = UserSpace`

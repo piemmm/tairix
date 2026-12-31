@@ -26,6 +26,7 @@ mod controller_tests;
 use controller::Layout;
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 
 /// The capabilities the driver runs with, which its signed manifest requests:
@@ -38,18 +39,27 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
 ];
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from — each key
 /// with the register layout its controller keeps, in [`LAYOUTS`] order.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(b"brcm,bcm2711-l2-intc")),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(b"brcm,l2-intc")),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(b"brcm,hif-spi-l2-intc")),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(b"brcm,upg-aux-aon-l2-intc")),
-    DriverBindKey::new(BIND_PRIORITY, compatible_key!(b"brcm,bcm7271-l2-intc")),
+    DriverBindKey::new(
+        EXACT_BIND_PRIORITY,
+        compatible_key!(b"brcm,bcm2711-l2-intc"),
+    ),
+    DriverBindKey::new(EXACT_BIND_PRIORITY, compatible_key!(b"brcm,l2-intc")),
+    DriverBindKey::new(
+        EXACT_BIND_PRIORITY,
+        compatible_key!(b"brcm,hif-spi-l2-intc"),
+    ),
+    DriverBindKey::new(
+        EXACT_BIND_PRIORITY,
+        compatible_key!(b"brcm,upg-aux-aon-l2-intc"),
+    ),
+    DriverBindKey::new(
+        EXACT_BIND_PRIORITY,
+        compatible_key!(b"brcm,bcm7271-l2-intc"),
+    ),
 ];
 
 /// The layout each entry of [`BIND_KEYS`] names.

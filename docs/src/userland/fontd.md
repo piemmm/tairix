@@ -10,8 +10,8 @@ coverage over the reserved `FONT_ENDPOINT`, through the thin
 `/System/Services/fontd.app/Run`.
 
 The crate is `no_std` and depends only on the audited `lib/*` crates
-`tairix-abi`, `tairix-fontface`, `tairix-log`, `tairix-reclaim`, and
-`tairix-font`'s shared cached-glyph declaration, so a userland service never
+`tairix-abi`, `tairix-fontface`, `tairix-log`, `tairix-reclaim`, `tairix-theme`,
+and `tairix-font`'s shared cached-glyph declaration, so a userland service never
 links a kernel or driver crate (`AGENTS.md` §17.4).
 
 ## Why a service
@@ -74,9 +74,9 @@ takes the store down. A store with not one usable family *is* fatal: the
 service records `SERVICE_UNAVAILABLE` and exits rather than serving fabricated
 coverage.
 
-**A face's bytes are read on first use, never at startup.** Discovery opens
-each declared face read-only and keeps the handle; the bytes are read once, the
-first time a request actually resolves to that face, and are retained for the
+**A face's bytes are read on first use, never as the store is scanned.** Discovery
+opens each declared face read-only and keeps the handle; the bytes are read once, the
+first time a glyph is drawn from that face, and are retained for the
 service's life. A session that never draws Chinese never pays for the Chinese
 face — which matters on a small machine, where the shipped CJK companions are
 tens of megabytes. What is retained is bounded by the store's own size, not by
@@ -95,6 +95,18 @@ the next try; only a face that does not parse, or could not be opened, is set
 aside for good. While a face that might draw a scalar cannot be read, the
 scalar is refused rather than answered with U+FFFD, which a client would keep
 as its glyph.
+
+**The interface's first text is drawn before anybody asks for it.** Once the endpoint
+answers, and only while no request waits, the service draws printable ASCII in every
+style the built-in themes set interface text in (`interface_text`) into its coverage
+cache, a request's worth at a time (`FontService::draw_ahead`): under seven hundred
+glyphs, some two hundred kilobytes with what the cache keeps of each. `login` starts the
+service while the machine still waits for its root, so the login screen's first words,
+and then the desktop's, cost their requests alone, and no reading, parsing or drawing.
+The work is given up for good, what is left of it drawn as it is asked for, where memory
+is anything but plentiful, where the cache has no room beside what it holds — it evicts
+nothing for a glyph nobody has asked for — and at a face that cannot be read. The
+fixed-width face is an application's, and is read for one that draws in it.
 
 ## The dispatcher
 

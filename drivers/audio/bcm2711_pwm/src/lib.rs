@@ -27,6 +27,7 @@ pub mod shaper;
 use tairix_abi::driver::audio::Rate;
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 
 /// The capabilities the driver runs with, which its signed manifest requests:
@@ -46,13 +47,10 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// block.
 pub const PWM_AUDIO_COMPATIBLE: &[u8] = b"tairix,bcm2711-pwm-audio";
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(PWM_AUDIO_COMPATIBLE),
 )];
 

@@ -47,7 +47,7 @@
 //!
 //! `no_std` is mandatory: every consumer of this library is a
 //! freestanding bare-metal binary (`x86_64-tairix-none` or
-//! `aarch64-unknown-none`). `extern crate alloc` is pulled in because
+//! `aarch64-tairix-none`). `extern crate alloc` is pulled in because
 //! the architecture-neutral [`tairix_kernel_core::BootInfo`] hand-off
 //! type holds an `Arc<KernelArch>`.
 
@@ -425,7 +425,7 @@ pub mod volume_policy;
 // user-space `devmgr` owns matching *policy*; this server keeps the load
 // *mechanism* in the kernel TCB. It names both
 // `tairix_devmgr` (`DriverLoader`) and `tairix_drvhost`
-// (`scan_store`/`ImageSource`), so it is gated, like `system_files`, on the
+// (`DriverStore`/`ImageSource`), so it is gated, like `system_files`, on the
 // two instruction sets where those crates are dependencies of this crate —
 // `x86_64` (the CI host, where its unit tests run) and `aarch64` (the boot
 // path that drives it).

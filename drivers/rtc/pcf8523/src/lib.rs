@@ -51,6 +51,7 @@ use tairix_abi::driver::rtc::{
 use tairix_abi::time::{CivilTime, Duration64, Time64};
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 use tairix_i2c::Device;
 
@@ -67,10 +68,6 @@ pub const PCF8523_BUS_ADDRESS: u8 = 0x68;
 /// Device-tree `compatible` string this driver binds to.
 pub const PCF8523_COMPATIBLE: &[u8] = b"nxp,pcf8523";
 
-/// The bind priority [`BIND_KEYS`] carries. An exact `compatible`-string
-/// match ranks above a generic class-wildcard driver.
-const BIND_PRIORITY: u16 = 10;
-
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the I²C controller its node's link names, the buffer of the channel opened
 /// over it, and the restricted-sender RTC endpoint. It owns no registers.
@@ -84,7 +81,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(PCF8523_COMPATIBLE),
 )];
 

@@ -1,7 +1,7 @@
 # tairix-kernel
 
 The freestanding kernel binary for the three bare-metal Tier-1 ports
-(`x86_64-tairix-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`).
+(`x86_64-tairix-none`, `aarch64-tairix-none`, `riscv64gc-unknown-none-elf`).
 It wires each architecture port (`kernel/arch/<target>`) to the
 architecture-neutral [`kernel_core::kernel_main`](../core/src/init.rs), and
 carries the boot-floor work that runs before the driver store is reachable:

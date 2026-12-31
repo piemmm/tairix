@@ -583,6 +583,23 @@ pub trait Net {
         Err(DriverError::Unsupported)
     }
 
+    /// How long from now the driver's loop is to [look](Self::look_at_link) at
+    /// the device's link itself, in nanoseconds: `None`, the default, for a
+    /// device whose interrupt tells of every change.
+    fn link_look_ns(&self) -> Option<u64> {
+        None
+    }
+
+    /// Read the link off the device, so that
+    /// [`device_facts`](Self::device_facts) states it as it is now.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::DeviceFault`] if the hardware could not be queried.
+    fn look_at_link(&mut self) -> Result<(), DriverError> {
+        Ok(())
+    }
+
     /// Acknowledge the device's pending interrupt, clearing its latched
     /// interrupt status.
     ///

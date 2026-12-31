@@ -246,23 +246,28 @@ fn within_reach(blob: Vec<u8>) -> Result<Vec<u8>, FdtWriteError> {
     Ok(blob)
 }
 
-impl Node<'_> {
-    /// The tree this node is of with one more property on it, the first of its
-    /// own, and everything else byte for byte what it was: what firmware does
-    /// to the tree it hands a kernel.
+impl Fdt<'_> {
+    /// This tree with one more property on `node`, the first of its own, and
+    /// everything else byte for byte what it was: what firmware does to the tree
+    /// it hands a kernel.
     ///
     /// # Errors
     ///
     /// [`FdtWriteError::BadName`], [`FdtWriteError::TooLarge`], or
-    /// [`FdtWriteError::Malformed`] for a tree whose memory reservations have
-    /// no end.
-    pub fn with_property(&self, name: &str, value: &[u8]) -> Result<Vec<u8>, FdtWriteError> {
-        let tree = Fdt::new(self.blob).map_err(|_| FdtWriteError::Malformed)?;
-        let block =
-            |from: usize, to: usize| self.blob.get(from..to).ok_or(FdtWriteError::Malformed);
+    /// [`FdtWriteError::Malformed`] for a node of another tree or a tree whose
+    /// memory reservations have no end.
+    pub fn with_property(
+        &self,
+        node: &Node<'_>,
+        name: &str,
+        value: &[u8],
+    ) -> Result<Vec<u8>, FdtWriteError> {
+        if !core::ptr::eq(self.tokens, node.tokens) {
+            return Err(FdtWriteError::Malformed);
+        }
         let mut writer = FdtWriter {
-            strings: block(self.strings_off, self.strings_off + self.strings_size)?.to_vec(),
-            structure: block(tree.struct_off, self.props_pos)?.to_vec(),
+            strings: self.strings.to_vec(),
+            structure: self.tokens[self.struct_off..node.props_pos].to_vec(),
             depth: 1,
             roots: 1,
             fault: None,
@@ -270,7 +275,7 @@ impl Node<'_> {
         writer.prop(name, value);
         writer
             .structure
-            .extend_from_slice(block(self.props_pos, self.struct_end)?);
+            .extend_from_slice(&self.tokens[node.props_pos..]);
         if let Some(fault) = writer.fault {
             return Err(fault);
         }

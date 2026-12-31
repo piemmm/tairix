@@ -32,6 +32,14 @@
 //! is thickened afterwards by the synthetic `embolden` transform, which
 //! leaves its advance untouched.
 //!
+//! # Text drawn before it is asked for
+//!
+//! The first text a login screen or a desktop shows waits for the interface's
+//! face to be read and parsed and for each of its letters to be drawn, and a
+//! service with no request to answer can have done all of it:
+//! [`FontService::draw_ahead`] draws the next of [`interface_text`] into the
+//! cache. It takes room nothing else holds and evicts nothing for it.
+//!
 //! # The cache a hostile caller cannot grow
 //!
 //! The pixel height is caller-supplied, so the size of what a request makes
@@ -53,8 +61,8 @@ use tairix_abi::font_ipc::{
     encode_batch_error_reply, encode_families_reply, encode_metrics_reply, ContourSource,
     FamilyEntry, FamilyKey, FamilyKind, FontMetrics, FontRequest, FontStretch, FontStyle,
     FontUnits, FontWeight, GlyphBatchWriter, GlyphCoverage, GlyphRun, GlyphSegment,
-    OutlineBatchWriter, OutlineSource, Synthesis, FONT_FAMILY_KEY_LEN, FONT_MAX_SYNTH_BOLD,
-    FONT_METRICS_REPLY_LEN, FONT_STRETCH_SCALE, FONT_SYNTH_BOLD_SCALE,
+    OutlineBatchWriter, OutlineSource, Synthesis, FONT_FAMILY_KEY_LEN, FONT_MAX_GLYPH_RUN,
+    FONT_MAX_SYNTH_BOLD, FONT_METRICS_REPLY_LEN, FONT_STRETCH_SCALE, FONT_SYNTH_BOLD_SCALE,
 };
 use tairix_abi::Errno;
 use tairix_font::{glyph_cache_budget, glyph_cache_candidate, CachedGlyph};
@@ -65,6 +73,7 @@ use tairix_fontface::{
 use tairix_hash::{BuildSipHash13, HashSeed};
 use tairix_log::Sink;
 use tairix_reclaim::{PressureGauge, ReclaimCache, ReclaimOwner};
+use tairix_theme::{FontSpec, TextRole};
 use tairix_visible::is_hidden;
 use tairix_vt::char_width;
 
@@ -785,6 +794,26 @@ fn round_pixel_measurement(value: f64) -> u32 {
     }
 }
 
+/// The text a login screen and a desktop draw first: printable ASCII in each
+/// style the built-in themes set interface text in.
+///
+/// The smallest style comes first, so a cache with no room for them all holds
+/// the most of them. Fixed-width text is an application's, and its face is read
+/// for one that draws some.
+pub fn interface_text() -> impl Iterator<Item = (FontSpec, char)> {
+    let fonts = tairix_theme::builtin_fonts();
+    let mut styles: Vec<FontSpec> = TextRole::ALL
+        .into_iter()
+        .map(|role| *fonts.spec(role))
+        .filter(|style| style.family == fonts.ui_family())
+        .collect();
+    styles.sort_unstable_by_key(|style| (style.size_px, style.weight.axis_value()));
+    styles.dedup();
+    styles
+        .into_iter()
+        .flat_map(|style| (' '..='~').map(move |scalar| (style, scalar)))
+}
+
 /// The sandboxed font service's rasterising core.
 ///
 /// Built by [`crate::discovery::discover`], which discovers the families and
@@ -1169,16 +1198,8 @@ impl<'a> FontService<'a> {
                 });
             }
         }
-        let source = self.resolve(family_index, scalar, cell)?;
-        let key = GlyphKey {
-            requested: family.to_wire(),
-            resolved: source.resolved_family_key.to_wire(),
-            face: u32::try_from(source.face_index).unwrap_or(u32::MAX),
-            drawing: source.drawing,
-            pixel_height: geometry.height,
-            cells: cell.map_or(0, |cell| cell.cells),
-            weight: weight.to_wire(),
-        };
+        let (source, key) =
+            self.source_of(family, family_index, geometry, (scalar, cell), weight)?;
         let Self {
             families, cache, ..
         } = self;
@@ -1194,6 +1215,69 @@ impl<'a> FontService<'a> {
             left: served.left,
             coverage: &served.data,
         })
+    }
+
+    /// What draws `scalar` for a run of `family`, and the key its raster is held
+    /// under.
+    fn source_of(
+        &mut self,
+        family: FamilyKey,
+        family_index: usize,
+        geometry: &FamilyGeometry,
+        (scalar, cell): (char, Option<Cell>),
+        weight: FontWeight,
+    ) -> Result<(GlyphSource, GlyphKey), Errno> {
+        let source = self.resolve(family_index, scalar, cell)?;
+        let key = GlyphKey {
+            requested: family.to_wire(),
+            resolved: source.resolved_family_key.to_wire(),
+            face: u32::try_from(source.face_index).unwrap_or(u32::MAX),
+            drawing: source.drawing,
+            pixel_height: geometry.height,
+            cells: cell.map_or(0, |cell| cell.cells),
+            weight: weight.to_wire(),
+        };
+        Ok((source, key))
+    }
+
+    /// Draw the next of `text` into the cache before anybody asks for it, as
+    /// many as one request may ask for, and answer whether to go on.
+    ///
+    /// Not once there is no more of it, or the cache has room for none beside
+    /// what it holds. Nor past a glyph that cannot be drawn: its face is tried at
+    /// doubling intervals of asks, which are left to the requests.
+    pub fn draw_ahead(&mut self, text: &mut impl Iterator<Item = (FontSpec, char)>) -> bool {
+        (0..FONT_MAX_GLYPH_RUN).all(|_| {
+            text.next()
+                .is_some_and(|(style, scalar)| self.hold(style, scalar).unwrap_or(false))
+        })
+    }
+
+    /// Have the cache hold `scalar` in `style`, answering whether it does:
+    /// drawing it only where there is room for a glyph as wide as it is tall,
+    /// which no letter exceeds.
+    fn hold(&mut self, style: FontSpec, scalar: char) -> Result<bool, Errno> {
+        let side = usize::from(style.size_px);
+        let with_it = self.cache.charged_bytes().saturating_add(side * side);
+        if !self.cache.holds(1, with_it) {
+            return Ok(false);
+        }
+        let family_index = self.resolve_family(style.family)?;
+        let geometry = self.primary_geometry(family_index, u32::from(style.size_px))?;
+        let cell = geometry.cell(scalar);
+        let (source, key) = self.source_of(
+            style.family,
+            family_index,
+            &geometry,
+            (scalar, cell),
+            style.weight,
+        )?;
+        if self.cache.peek(&(), &key).is_none() {
+            let glyph = build_glyph(&mut self.families, &source, &geometry, cell, style.weight)
+                .ok_or(Errno::NotFound)?;
+            self.cache.retain(&(), key, glyph);
+        }
+        Ok(true)
     }
 
     /// The requested family's primary-face geometry in that face's own font

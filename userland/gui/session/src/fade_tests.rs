@@ -166,6 +166,7 @@ fn only_a_frame_the_arrival_was_waiting_for_is_a_step_of_it() {
             ("longest_us", longest),
             ("longest_from_us", from),
             ("dark_us", 61_000),
+            ("papered_us", 0),
         ]
     };
     assert_eq!(told(&[]), of(0, 0, 0));

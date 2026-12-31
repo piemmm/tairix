@@ -30,19 +30,19 @@ pub fn filled<T: Clone>(count: usize, value: T) -> Option<Vec<T>> {
     Some(buffer)
 }
 
-/// A type every all-zero bit pattern of which is a value: the integers,
-/// which a zeroed allocation may therefore be read as without being written.
-pub trait Zeroable: Copy + sealed::Sealed {}
-
-mod sealed {
-    pub trait Sealed {}
-}
+/// A type all-zero bytes are a value of, which a zeroed allocation may
+/// therefore be read as without being written.
+///
+/// # Safety
+///
+/// All-zero bytes are a value of the type.
+pub unsafe trait Zeroable: Copy {}
 
 macro_rules! zeroable {
     ($($integer:ty),*) => {
         $(
-            impl sealed::Sealed for $integer {}
-            impl Zeroable for $integer {}
+            // SAFETY: nought is a value of every integer.
+            unsafe impl Zeroable for $integer {}
         )*
     };
 }
@@ -56,12 +56,13 @@ zeroable!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 /// on to fill only in part costs the pages written, not its length.
 #[must_use]
 pub fn zeroed<T: Zeroable>(count: usize) -> Option<Vec<T>> {
+    const { assert!(size_of::<T>() > 0, "a type with bytes to be zero") };
     if count == 0 {
         return Some(Vec::new());
     }
     let layout = Layout::array::<T>(count).ok()?;
-    // SAFETY: `layout` is not zero-sized: `count` is not nought and no
-    // integer is zero-sized.
+    // SAFETY: `layout` is not zero-sized: neither `count` nor the type's size
+    // is nought.
     let block = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<T>();
     if block.is_null() {
         return None;

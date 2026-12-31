@@ -212,6 +212,12 @@ impl NetIfConfigState {
             .map_or(nic.alias, |msg| msg.alias)
     }
 
+    /// Whether the stack holds any configuration of an interface or a bond.
+    #[must_use]
+    pub fn has_delivered(&self) -> bool {
+        !self.delivered.is_empty() || !self.delivered_bonds.is_empty()
+    }
+
     /// Forget every delivery and refusal, so each configuration is delivered
     /// again: a stack that restarted holds none and has refused nothing, and
     /// one that did not applies a repeat as before.

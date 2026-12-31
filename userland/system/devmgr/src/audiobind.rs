@@ -178,6 +178,12 @@ impl AudioBindState {
         self.bound.get(endpoint_id).is_some()
     }
 
+    /// Whether the service has been handed any channel, or the baseline.
+    #[must_use]
+    pub fn has_delivered(&self) -> bool {
+        self.delivered.is_some() || self.bound.records().next().is_some()
+    }
+
     /// Whether the last pass left a discovered channel unbound or retired
     /// unreported, or a readable baseline undelivered.
     ///

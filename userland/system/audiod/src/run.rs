@@ -41,7 +41,7 @@ mod program {
     use tairix_abi::audio::{
         AudioRequest, AUDIO_ENDPOINT, AUDIO_MAX_REPLY, AUDIO_MAX_REQUEST, AUDIO_NOTIFY_LEN,
     };
-    use tairix_abi::driver::audio_channel::AUDIO_CHANNEL_NOTIFY_LEN;
+    use tairix_abi::driver::audio_channel::{notify_endpoint_for, AUDIO_CHANNEL_NOTIFY_LEN};
     use tairix_abi::ipc::MemoryPause;
     use tairix_abi::notice::{Notice, NoticeTopic};
     use tairix_abi::reply::encode_status_reply;
@@ -202,14 +202,63 @@ mod program {
         }
     }
 
-    /// One driver's device-channel call endpoint.
+    /// The port one device's driver wakes this service on, in the serve loop's
+    /// wait set until dropped.
+    struct NotifyPort {
+        set: u64,
+        id: u64,
+        token: u64,
+    }
+
+    impl NotifyPort {
+        /// Bind the port of device slot `slot` and watch it, `driver`'s endpoint
+        /// alone admitted.
+        ///
+        /// Anybody can work the id out from this service's pid, so nobody but the
+        /// driver may fill it or forge a period, a drain or a fault into it.
+        fn open(set: u64, pid: u64, slot: usize, driver: u64) -> Result<Self, Errno> {
+            let id = notify_endpoint_for(pid, slot as u64).ok_or(Errno::LimitExceeded)?;
+            Errno::syscall_result(tairix_rt::port_bind(
+                id,
+                AUDIO_CHANNEL_NOTIFY_LEN,
+                CHANNEL_NOTIFY_DEPTH,
+            ))?;
+            let port = Self {
+                set,
+                id,
+                token: device_token(slot),
+            };
+            tairix_rt::port_admit(port.id, driver)?;
+            Errno::syscall_result(port.watch(WaitSetOp::Add))?;
+            Ok(port)
+        }
+
+        fn watch(&self, op: WaitSetOp) -> i64 {
+            tairix_rt::waitset_ctl(self.set, op, WaitSourceKind::Port, self.id, self.token)
+        }
+    }
+
+    impl Drop for NotifyPort {
+        fn drop(&mut self) {
+            let _ = self.watch(WaitSetOp::Del);
+            let _ = tairix_rt::port_unbind(self.id);
+        }
+    }
+
+    /// One driver's device channel: the endpoint it serves, and the port it
+    /// notifies.
     struct RtChannel {
         endpoint: u64,
+        notify: NotifyPort,
     }
 
     impl AudioChannelTransport for RtChannel {
         fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
             tairix_rt::ipc_call(self.endpoint, request, reply).map_err(Errno::from_syscall)
+        }
+
+        fn notify_endpoint(&self) -> u64 {
+            self.notify.id
         }
     }
 
@@ -530,41 +579,15 @@ mod program {
         if !origin.capabilities().holds_cap(CapabilityId::DRV_LOAD) {
             return Err(Errno::PermissionDenied);
         }
-        let index = service.bind_slot();
-        // Every slot past the notify id's own field is refused, never aliased.
-        let port = tairix_abi::driver::audio_channel::notify_endpoint_for(pid, index as u64)
-            .ok_or(Errno::LimitExceeded)?;
-        // A slot a reaped device left keeps its port and its wake: both are
-        // this service's own and are reused. Anything else is a refusal.
-        let exists = -i64::from(Errno::AlreadyExists.as_i32().unsigned_abs());
-        let bound = tairix_rt::port_bind(port, AUDIO_CHANNEL_NOTIFY_LEN, CHANNEL_NOTIFY_DEPTH);
-        if bound != 0 && bound != exists {
-            return Err(Errno::from_syscall(bound));
-        }
-        // The port's id is derived from this service's pid, so only the
-        // driver serving the channel is admitted: no one else may fill it or
-        // forge a period, a drain or a fault into it, and the admission
-        // discards whatever another sent before it.
-        tairix_rt::port_admit(port, endpoint_id)?;
-        // A message port, not a call endpoint: the driver *notifies* this
-        // side, it never calls it.
-        let added = tairix_rt::waitset_ctl(
-            set,
-            WaitSetOp::Add,
-            WaitSourceKind::Port,
-            port,
-            device_token(index),
-        );
-        if added != 0 && added != exists {
-            return Err(Errno::from_syscall(added));
-        }
         service.bind_device(
             endpoint_id,
             location,
-            port,
-            Box::new(RtChannel {
-                endpoint: endpoint_id,
-            }),
+            |slot| {
+                Ok(Box::new(RtChannel {
+                    endpoint: endpoint_id,
+                    notify: NotifyPort::open(set, pid, slot, endpoint_id)?,
+                }))
+            },
             &LogSink,
         )
     }

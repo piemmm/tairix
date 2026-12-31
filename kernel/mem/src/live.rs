@@ -66,6 +66,11 @@ use crate::vmm::{
 };
 use crate::zeroed::{Pooled, Zeroed};
 
+/// The most pages one fault backs. Shared by this many, what a fault costs beside the
+/// pages themselves no longer matters, and the CPU, which takes no interrupt meanwhile,
+/// is soon free again.
+const FAULT_RUN_PAGES: u64 = 8;
+
 /// What an installed code page is mapped with: read and execute, never write.
 pub const CODE_FLAGS: MapFlags = MapFlags::READ.union(MapFlags::EXEC).union(MapFlags::USER);
 
@@ -150,6 +155,21 @@ pub trait LiveUserSpace: Send {
     /// [`AnonError`] (zero length, misalignment,
     /// overflow, OOM, …).
     fn map_anonymous(&mut self, base_va: u64, page_count: u64) -> Result<u64, LiveSpaceError>;
+
+    /// Back the reserved page at `page_va` as [`Self::map_anonymous`] does, and with it
+    /// those a program working up through memory it has not used yet looks to want next:
+    /// in all, as many as are resident of a fixed few just below it, up to the `held`
+    /// pages from it the caller holds, and none past the first already resident or kept by
+    /// the compressed tier. Answers how many were backed.
+    ///
+    /// Each page costs what it does alone, but the fault is taken once for the run. A
+    /// program that stops short leaves the rest of its last run backed for nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::map_anonymous`] for the page at `page_va`; where the others cannot be
+    /// backed it is backed alone.
+    fn back_anonymous(&mut self, page_va: u64, held: u64) -> Result<u64, LiveSpaceError>;
 
     /// Map `page_count` fresh, zeroed `RW|USER` pages at a **kernel-chosen**
     /// base — the non-`FIXED` `mem_map` placement (`plans/PI.md` 5d-0-ii (c))
@@ -1209,6 +1229,48 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
     }
 }
 
+impl<P, M> LiveSpace<P, M>
+where
+    P: PageTable + Send,
+    M: PhysMap + Send,
+{
+    /// [`LiveUserSpace::back_anonymous`] against `tier`.
+    fn back_run(
+        &mut self,
+        page_va: u64,
+        held: u64,
+        tier: Option<&SpinLock<Ramzip>>,
+    ) -> Result<u64, LiveSpaceError> {
+        self.map_anonymous(page_va, 1)?;
+        let more = self.wanted_after(page_va, held, tier);
+        let backed = more > 0 && self.map_anonymous(page_va + PAGE_SIZE as u64, more).is_ok();
+        Ok(if backed { 1 + more } else { 1 })
+    }
+
+    /// How many of the pages after the one at `page_va` are to be backed with it.
+    fn wanted_after(&self, page_va: u64, held: u64, tier: Option<&SpinLock<Ramzip>>) -> u64 {
+        let Ok(page) = page_at(page_va, 0) else {
+            return 0;
+        };
+        // Counted, gaps and all: a walk down the columns of a picture passes over
+        // pages, and is as much a walk as one along its rows.
+        let run = self.space.mapped_below(page, FAULT_RUN_PAGES).min(held);
+        if run < 2 {
+            return 0;
+        }
+        let (Ok(first), Ok(last)) = (page_at(page_va, 1), page_at(page_va, run - 1)) else {
+            return 0;
+        };
+        let resident = self.space.next_live(first, last).map(Page::number);
+        let kept = tier.and_then(|tier| {
+            let tier = tier.lock();
+            tier.first_held(self.space_id, first.number(), last.number())
+        });
+        let end = resident.into_iter().chain(kept).min();
+        end.unwrap_or(last.number() + 1) - first.number()
+    }
+}
+
 impl<P, M> LiveUserSpace for LiveSpace<P, M>
 where
     P: PageTable + Send,
@@ -1248,6 +1310,10 @@ where
         // never faulted in).
         self.committed_unbacked = self.committed_unbacked.saturating_sub(page_count);
         Ok(base_va)
+    }
+
+    fn back_anonymous(&mut self, page_va: u64, held: u64) -> Result<u64, LiveSpaceError> {
+        self.back_run(page_va, held, crate::ramzip::global())
     }
 
     fn map_anonymous_placed(&mut self, page_count: u64) -> Result<u64, LiveSpaceError> {
@@ -1627,12 +1693,7 @@ where
             self.discard(frames);
             return Err(LiveSpaceError::Anon(AnonError::NotMapped));
         }
-        let prepared = self
-            .space
-            .reserve_records(frames.len())
-            .map_err(|err| LiveSpaceError::Anon(map_errno(err)))
-            .and_then(|()| self.fence_code(frames));
-        if let Err(err) = prepared {
+        if let Err(err) = self.fence_code(frames) {
             self.unwind_code(base, 0, frames);
             return Err(err);
         }
@@ -2020,7 +2081,7 @@ impl<P: PageTable, M: PhysMap> Drop for LiveSpace<P, M> {
 #[cfg(test)]
 mod tests {
     use super::{LiveSpace, LiveSpaceError, LiveUserSpace};
-    use crate::anon::AnonError;
+    use crate::anon::{page_at, AnonError};
     use crate::dma::{DmaCustodian, DmaError};
     use crate::error::AllocError;
     use crate::frame::{Frame, FrameAllocator, MemoryClass, PhysAddr, PAGE_SIZE};
@@ -2029,7 +2090,7 @@ mod tests {
     use crate::retire::{SpaceTlb, TlbContext, Unpublished};
     use crate::test_fixture::{custody, frame_backing};
     use crate::uaccess::{copy_in, copy_out};
-    use crate::vmm::{AddressSpace, HostPageTable, Page, VirtAddr};
+    use crate::vmm::{AddressSpace, HostPageTable, Page, PageTableError, VirtAddr};
     use tairix_abi::MAP_FLOOR;
     use tairix_sync::Once;
 
@@ -2158,6 +2219,96 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0), "anonymous pages are zeroed");
     }
 
+    /// Memory a program walks up through is backed in runs as long as what it has used in
+    /// a row, up to the most one fault backs, and every page of them reads as zeros.
+    #[test]
+    fn a_walk_through_fresh_memory_is_backed_in_growing_runs() {
+        const PAGES: u64 = 33;
+        let mut live = live_space!();
+        let frames = live.frames;
+        let base = live.reserve_anonymous(PAGES).expect("reserve");
+        let (mut at, mut runs) = (0, Vec::new());
+        while at < PAGES {
+            let run = live.back_anonymous(base + at * PAGE_SIZE as u64, PAGES - at);
+            runs.push(run.expect("backed"));
+            at += runs[runs.len() - 1];
+        }
+        assert_eq!(runs, [1, 1, 2, 4, 8, 8, 8, 1], "to the end of the region");
+        assert_eq!(live.space().mapped_pages(), 33);
+        assert_eq!(
+            frames.committed_frames(),
+            0,
+            "each spent what it was promised"
+        );
+
+        let mut buf = vec![0xAAu8; 33 * PAGE_SIZE];
+        copy_in(live.space(), &live.physmap, VirtAddr::new(base), &mut buf).expect("readable");
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    /// A run ends where the caller's memory does and before a page already there, and a
+    /// touch with nothing used just below it backs that page alone.
+    #[test]
+    fn a_run_ends_with_what_is_held_and_not_there() {
+        let mut live = live_space!();
+        let frames = live.frames;
+        let base = live.reserve_anonymous(24).expect("reserve");
+        let at = |page: u64| base + page * PAGE_SIZE as u64;
+        live.map_anonymous(base, 8).expect("used");
+        assert_eq!(live.back_anonymous(at(8), 3), Ok(3), "all that is held");
+        live.map_anonymous(at(14), 1).expect("used apart");
+        assert_eq!(
+            live.back_anonymous(at(11), 13),
+            Ok(3),
+            "up to the one there"
+        );
+        assert_eq!(
+            live.back_anonymous(at(23), 1),
+            Ok(1),
+            "nothing used below it"
+        );
+        assert_eq!(
+            live.back_anonymous(at(14), 10),
+            Err(LiveSpaceError::Anon(AnonError::Map(
+                PageTableError::AlreadyMapped
+            )))
+        );
+        assert_eq!(live.space().mapped_pages(), 16);
+        assert_eq!(frames.committed_frames(), 8, "what no fault has backed");
+    }
+
+    /// A walk that uses every other page or every fourth, as one down the columns
+    /// of a picture does, is backed in runs too, and so are the pages it passed over
+    /// once the next column wants them.
+    #[test]
+    fn a_walk_that_passes_over_pages_is_backed_in_runs() {
+        const PAGES: u64 = 40;
+        let mut live = live_space!();
+        for (stride, first, faults) in [
+            (2, &[1, 1, 2, 4, 7, 7, 7, 6][..], 13),
+            (4, &[1, 1, 2, 3, 5, 5, 5][..], 15),
+        ] {
+            let base = live.reserve_anonymous(PAGES).expect("reserve");
+            let mut runs = Vec::new();
+            for column in 0..stride {
+                for page in (column..PAGES).step_by(usize::try_from(stride).expect("small")) {
+                    let at = page_at(base, page).expect("a page");
+                    if !live.space().is_mapped(at) {
+                        let run = live.back_anonymous(at.start().as_u64(), PAGES - page);
+                        runs.push(run.expect("backed"));
+                    }
+                }
+                if column == 0 {
+                    assert_eq!(runs, first, "its first column, a page in {stride}");
+                }
+            }
+            assert_eq!(runs.len(), faults, "every column, a page in {stride}");
+            assert_eq!(live.space().mapped_pages(), 40);
+            live.unmap_anonymous(base, PAGES, &mut Unpublished)
+                .expect("unmap");
+        }
+    }
+
     #[test]
     fn unmap_anonymous_releases_the_whole_region() {
         let mut live = live_space!();
@@ -2175,7 +2326,7 @@ mod tests {
         let mut live = live_space!();
         let base = MAP_FLOOR;
         // A demand-paged region: two of the three pages ever faulted in (the
-        // fault path backs one page at a time via `map_anonymous`), so the
+        // fault path backs what is touched via `map_anonymous`), so the
         // third is a never-touched reservation page.
         live.reserve_anonymous_at(base, 3).expect("reserve");
         live.map_anonymous(base, 2).expect("map");
@@ -4393,6 +4544,43 @@ mod tests {
                 .expect("released");
             assert_eq!(frames.committed_frames(), 3, "only the untouched one's");
             assert_eq!(entries(&tier), 0);
+        }
+
+        /// A page the tier keeps is still the program's, so a run of fresh ones stops
+        /// before it rather than lose what it holds.
+        #[test]
+        fn a_run_stops_before_a_page_the_tier_keeps() {
+            let (mut live, frames, pressure, simmap) = env!();
+            let tier = tier();
+            let base = live.reserve_anonymous(8).expect("window has room");
+            let at = |page: u64| base + page * PAGE_SIZE as u64;
+            live.map_anonymous(at(5), 1).expect("faulted in");
+            crate::uaccess::copy_out(live.space(), &simmap, VirtAddr::new(at(5)), &[7])
+                .expect("written");
+            press_to(frames, &pressure, PressureBand::Moderate);
+            let summary = live.ramzip_reclaim(
+                &tier,
+                &pressure,
+                0,
+                1,
+                PageCandidate::cold_anonymous(),
+                &NullSink,
+                &mut Unpublished,
+            );
+            assert_eq!(summary.compressed, 1);
+            live.map_anonymous(base, 3).expect("used");
+
+            assert_eq!(live.back_run(at(3), 5, Some(&tier)), Ok(2));
+            let kept = crate::vmm::Page::from_addr(VirtAddr::new(at(5))).expect("aligned");
+            assert!(!live.space().is_mapped(kept));
+            assert_eq!(
+                live.ramzip_fault_in(&tier, at(5), &NullSink),
+                RamzipFaultOutcome::Handled
+            );
+            let mut holds = [0];
+            crate::uaccess::copy_in(live.space(), &simmap, kept.start(), &mut holds)
+                .expect("readable");
+            assert_eq!(holds, [7]);
         }
 
         #[test]

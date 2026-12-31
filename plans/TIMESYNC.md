@@ -215,11 +215,11 @@ retry-until-it-works. The reference is RFC 8633 (NTP BCP).
   backoff of its own, apart from the servers', or `RETRY_DELAY` (a second, give
   or take a quarter) after the network stack's `Network` notice, whichever is
   sooner. No two requests that leave come closer together for it, since the one
-  made again was already due. A machine's first query keeps its initial delay
-  whatever the network does.
+  made again was already due.
 - **A randomised initial delay** before the very first query, for the same
   reason. The `Unset`-clock case still resolves quickly — the delay is small
-  and bounded — because a machine with no clock is unusable until it has one.
+  and bounded, and no longer than `RETRY_DELAY` once the network moves — because
+  a machine with no clock is unusable until it has one.
 - **Kiss-o'-Death is obeyed** (RFC 5905 §7.4). A stratum-0 response's 4-octet
   reference id is decoded as a kiss code: `RATE` widens this server's poll
   interval, `DENY` and `RSTR` retire the server for the boot. Ignoring a KoD

@@ -43,7 +43,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use tairix_abi::{
     Access, CapabilityQuery, Errno, FileKind, OpenFlags, ProgramKind, APPINFO_WIRE_MAX,
@@ -62,11 +62,13 @@ use crate::fs::{
     Acting, At, CreateMode, FilesystemService, FinalLink, NodeHandle, Start, VfsError,
 };
 use crate::launch_cache::LaunchCache;
-use crate::launch_load::Loads;
+use crate::launch_load::{FirstRead, Loads};
 use crate::memstats::MemStats;
 use crate::reclaim::CacheCell;
 use crate::sched::SchedulerArch;
+use crate::sleep::park_on_until;
 use crate::sleeplock::SleepLock;
+use crate::waitq::{app_load_wake, WakeKey, APP_LOAD_WAITQ};
 
 /// The on-disk application store has not reached a terminal state yet: the
 /// boot path that mounts `/System` is still running.
@@ -98,6 +100,8 @@ pub struct AppStore {
     /// gauge; an uninstalled cache serves every launch uncached.
     cache: OnceCell<Arc<SleepLock<LaunchCache>>>,
     loads: Loads,
+    /// When what is read only for later may begin: nought is at once.
+    ahead_from_ns: AtomicU64,
 }
 
 impl AppStore {
@@ -110,6 +114,7 @@ impl AppStore {
             anchor,
             cache: OnceCell::new(),
             loads: Loads::new(),
+            ahead_from_ns: AtomicU64::new(0),
         }
     }
 
@@ -257,6 +262,39 @@ impl AppStore {
             .is_some_and(|launches| launches.lock().contains(bundle))
     }
 
+    /// Let nothing be read only for later until `until_ns`, or [`Self::let_ahead`]
+    /// before it: a boot still finding the hardware it goes on from waits behind
+    /// everything else its disk is asked for.
+    pub fn hold_ahead(&self, until_ns: u64) {
+        self.ahead_from_ns.store(until_ns, Ordering::Release);
+    }
+
+    /// Let what is read only for later begin.
+    pub fn let_ahead(&self) {
+        self.ahead_from_ns.store(0, Ordering::Release);
+        app_load_wake(WakeKey::NONE);
+    }
+
+    /// Park the caller, about to read something only for later, until it may or it
+    /// is to `end`. One that cannot be parked goes on at once.
+    pub fn await_ahead(&self, end: impl Fn() -> bool) {
+        let from_ns = self.ahead_from_ns.load(Ordering::Acquire);
+        let over = || self.ahead_from_ns.load(Ordering::Acquire) == 0 || end();
+        let _ = park_on_until(&APP_LOAD_WAITQ, WakeKey::NONE, from_ns, over);
+    }
+
+    /// Go before every program at the disk until what this answers is dropped, to read
+    /// what a boot, or a device just found, goes on from.
+    pub fn read_first(&self) -> FirstRead<'_> {
+        self.loads.read_first()
+    }
+
+    /// Park `task` until the program at the disk has been read, or it is to end, and go
+    /// before every other until what this answers is dropped.
+    pub fn read_next(&self, task: u64) -> FirstRead<'_> {
+        self.loads.read_next(task)
+    }
+
     /// The bundles being loaded now.
     pub(crate) const fn loads(&self) -> &Loads {
         &self.loads
@@ -336,15 +374,23 @@ pub struct FsBundleStore<'a> {
     fs: &'a dyn FilesystemService,
     uid: u32,
     caps: &'a dyn CapabilityQuery,
-    aside: Option<Aside<'a>>,
+    pace: Option<&'a dyn Pace>,
+    /// What has been read since the pace was last asked.
+    stepped: Cell<usize>,
 }
 
-/// How a store nobody is waiting for lets others at the volume.
-struct Aside<'a> {
-    /// Waits until a file may be read from, or refuses to.
-    stand: &'a dyn Fn(&NodeHandle) -> Result<(), Errno>,
-    /// What has been read since it last stood aside.
-    read: Cell<usize>,
+/// How a store makes way for others at the disk as it reads a bundle.
+pub trait Pace {
+    /// Wait until more of `file` may be read. Asked before any of the bundle's
+    /// files is read from, and again after each step of reading.
+    ///
+    /// # Errors
+    ///
+    /// Why no more of the bundle is to be read.
+    fn before_step(&self, file: &NodeHandle) -> Result<(), Errno>;
+
+    /// The whole of the bundle has been read.
+    fn all_read(&self);
 }
 
 impl<'a> FsBundleStore<'a> {
@@ -355,30 +401,27 @@ impl<'a> FsBundleStore<'a> {
             fs,
             uid,
             caps,
-            aside: None,
+            pace: None,
+            stepped: Cell::new(READ_STEP),
         }
     }
 
-    /// This store, reading for nobody who is waiting: `stand` is called before
-    /// the first file is read from, and again after each step of reading.
+    /// This store, reading at `pace`.
     #[must_use]
-    pub fn standing_aside(self, stand: &'a dyn Fn(&NodeHandle) -> Result<(), Errno>) -> Self {
+    pub fn paced_by(self, pace: &'a dyn Pace) -> Self {
         Self {
-            aside: Some(Aside {
-                stand,
-                read: Cell::new(READ_STEP),
-            }),
+            pace: Some(pace),
             ..self
         }
     }
 
-    /// Let others at the volume before more of `file` is read, where this store
-    /// does and enough has been read since it last did.
-    fn stand_aside(&self, file: &NodeHandle) -> Result<(), Errno> {
-        match &self.aside {
-            Some(aside) if aside.read.get() >= READ_STEP => {
-                aside.read.set(0);
-                (aside.stand)(file)
+    /// Let others at the disk before more of `file` is read, where this store's
+    /// pace says so and a step has been read since it was asked.
+    fn make_way(&self, file: &NodeHandle) -> Result<(), Errno> {
+        match self.pace {
+            Some(pace) if self.stepped.get() >= READ_STEP => {
+                self.stepped.set(0);
+                pace.before_step(file)
             }
             _ => Ok(()),
         }
@@ -387,10 +430,8 @@ impl<'a> FsBundleStore<'a> {
     /// Note `bytes` read of one file: the least asks as much of a disk as a
     /// page does.
     fn note_read(&self, bytes: usize) {
-        if let Some(aside) = &self.aside {
-            let read = aside.read.get().saturating_add(bytes.max(PAGE_SIZE));
-            aside.read.set(read);
-        }
+        let stepped = self.stepped.get().saturating_add(bytes.max(PAGE_SIZE));
+        self.stepped.set(stepped);
     }
 
     /// Read the whole regular file at `path`, refusing one longer than
@@ -461,7 +502,7 @@ impl<'a> FsBundleStore<'a> {
         out.try_reserve_exact(size)
             .map_err(|_| Errno::OutOfMemory)?;
         while out.len() < size {
-            self.stand_aside(file)?;
+            self.make_way(file)?;
             let filled = out.len();
             // Never past the capacity reserved, so it cannot reallocate.
             out.resize(size.min(filled.saturating_add(READ_STEP)), 0);
@@ -569,6 +610,9 @@ impl BundleStore for FsBundleStore<'_> {
     fn files(&self, bundle: &str) -> Result<Vec<BundleFile>, Errno> {
         let mut files = Vec::new();
         self.collect_files(bundle, "", 0, &mut 0, &mut files)?;
+        if let Some(pace) = self.pace {
+            pace.all_read();
+        }
         Ok(files)
     }
 }
@@ -838,11 +882,32 @@ mod tests {
         assert_eq!(fs.read_calls("/System/Commands/x.app/Run"), 4);
     }
 
-    /// A store nobody waits for stands aside before it reads anything, and again
-    /// after each step's worth, small files among them; one refused there reads
-    /// no further.
+    /// A pace that counts what it is asked, and refuses past `most` steps.
+    struct Counting {
+        most: usize,
+        steps: Cell<usize>,
+        read: Cell<usize>,
+    }
+
+    impl Pace for Counting {
+        fn before_step(&self, _file: &NodeHandle) -> Result<(), Errno> {
+            assert_eq!(self.read.get(), 0, "nothing is read once all has been");
+            self.steps.set(self.steps.get() + 1);
+            (self.steps.get() <= self.most)
+                .then_some(())
+                .ok_or(Errno::Interrupted)
+        }
+
+        fn all_read(&self) {
+            self.read.set(self.read.get() + 1);
+        }
+    }
+
+    /// A store's pace is asked before anything is read, and again after each step's
+    /// worth, small files among them, and told once when all has been read; refused
+    /// there, the store reads no further.
     #[test]
-    fn a_store_nobody_waits_for_stands_aside_as_it_reads() {
+    fn a_store_asks_its_pace_before_each_step_it_reads() {
         let run = vec![7u8; 2 * READ_STEP];
         let help: Vec<String> = (0..2 * READ_STEP / PAGE_SIZE)
             .map(|at| std::format!("/System/Commands/x.app/Help/{at:03}.md"))
@@ -851,24 +916,25 @@ mod tests {
             help.iter().map(|name| (name.as_str(), &b"d"[..])).collect();
         files.push(("/System/Commands/x.app/Run", &run));
         let fs = crate::test_bundle::MemFs::new(&files);
-        let stood = Cell::new(0);
         let read = |most: usize| {
-            stood.set(0);
-            let stand = |_: &NodeHandle| {
-                stood.set(stood.get() + 1);
-                (stood.get() <= most)
-                    .then_some(())
-                    .ok_or(Errno::Interrupted)
+            let pace = Counting {
+                most,
+                steps: Cell::new(0),
+                read: Cell::new(0),
             };
-            FsBundleStore::new(&fs, 0, &NoCaps)
-                .standing_aside(&stand)
+            let got = FsBundleStore::new(&fs, 0, &NoCaps)
+                .paced_by(&pace)
                 .files("/System/Commands/x.app")
-                .map(|files| files.iter().map(|file| file.bytes.len()).sum::<usize>())
+                .map(|files| files.iter().map(|file| file.bytes.len()).sum::<usize>());
+            (got, pace.steps.get(), pace.read.get())
         };
-        assert_eq!(read(usize::MAX), Ok(run.len() + help.len()));
-        assert_eq!(stood.get(), 4, "once a step's worth, the first before any");
-        assert_eq!(read(1), Err(Errno::Interrupted));
-        assert_eq!(stood.get(), 2);
+        let whole = run.len() + help.len();
+        assert_eq!(
+            read(usize::MAX),
+            (Ok(whole), 4, 1),
+            "once a step's worth, the first before any"
+        );
+        assert_eq!(read(1), (Err(Errno::Interrupted), 2, 0));
     }
 
     #[test]
@@ -1093,6 +1159,32 @@ mod tests {
         assert!(!dead.is_available());
         dead.note_available();
         assert!(!dead.is_available());
+    }
+
+    /// What is read only for later waits for as long as the boot says, or until it is
+    /// let before then, and no longer than its reader is wanted.
+    #[test]
+    fn what_is_read_for_later_waits_for_the_boot() {
+        let boot = crate::test_boot::HostBoot::claim();
+        let store: &'static AppStore =
+            crate::forever(alloc::boxed::Box::new(AppStore::pending([9u8; 32])));
+        store.await_ahead(|| panic!("nothing holds it"));
+
+        store.hold_ahead(1_000);
+        let timed = boot.spawn(move || store.await_ahead(|| false));
+        boot.until_blocked(timed.id());
+        boot.advance_clock(999);
+        boot.until_blocked(timed.id());
+        boot.advance_clock(1);
+        timed.join();
+
+        store.hold_ahead(crate::NO_DEADLINE);
+        let held = boot.spawn(move || store.await_ahead(|| false));
+        boot.until_blocked(held.id());
+        store.let_ahead();
+        held.join();
+        store.hold_ahead(crate::NO_DEADLINE);
+        store.await_ahead(|| true);
     }
 
     #[test]

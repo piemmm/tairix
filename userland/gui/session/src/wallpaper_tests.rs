@@ -50,13 +50,66 @@ fn screen(source: &WallpaperSource) -> Surface {
     .expect("a screen-sized surface")
 }
 
+fn paper(source: &WallpaperSource) -> Paper {
+    Paper::new(screen(source))
+}
+
+/// The layer is the picture again where nothing shows through it. Anywhere the backdrop's
+/// colour does, or where there is no room to lay one, it is the desktop's to lay.
+#[test]
+fn a_picture_brings_the_layer_it_would_lay_where_it_hides_everything() {
+    let opaque = screen(&image("/a.png"));
+    let (picture, layer) = Paper::new(opaque.clone()).into_parts();
+    assert_eq!(picture, opaque);
+    assert_eq!(layer, Some(opaque.clone()));
+
+    let mut thin = opaque.clone();
+    let last = thin.pixels().len() - 1;
+    thin.pixels_mut()[last].a = 254;
+    let (picture, layer) = Paper::new(thin.clone()).into_parts();
+    assert_eq!((picture, layer), (thin, None));
+
+    let kept = opaque.clone();
+    let short_of_room = tairix_fuzzseed::meter::refusing_above(64 * 1024, || Paper::new(kept));
+    assert_eq!(short_of_room.into_parts(), (opaque, None));
+}
+
+/// A picture begun on before the desktop is made is the one the desktop then asks for,
+/// at its output's own size and at a smaller one it is drawn at.
+#[test]
+fn what_is_foreseen_is_what_the_desktop_asks_for() {
+    let output = (1920, 1080);
+    let chosen = tairix_wallpaper::Resolution::of((1280, 720), output);
+    for (resolution, size) in [
+        (tairix_wallpaper::Resolution::Native, output),
+        (chosen, (1280, 720)),
+    ] {
+        let settings = DesktopSettings {
+            resolution,
+            ..DesktopSettings::default()
+        };
+        assert_eq!(settings.resolution.on(output), size);
+        let mut desk = WallpaperDesk::new();
+        let foreseen = WallpaperSource::foreseen(&settings, output);
+        assert!(matches!(desk.take(&foreseen), Prepared::Pending));
+        let job = backdrop(&mut desk).expect("a job");
+        assert!(desk.deliver(job, Ok(paper(&foreseen))));
+
+        let wanted = WallpaperSource::wanted(&settings, Rect::new(0, 0, size.0, size.1));
+        assert!(matches!(
+            desk.take(&wanted),
+            Prepared::Ready { paper: Some(_), .. }
+        ));
+    }
+}
+
 #[test]
 fn a_colour_only_choice_never_reaches_a_preparer() {
     let mut desk = WallpaperDesk::new();
     assert!(matches!(
         desk.take(&colour_only()),
         Prepared::Ready {
-            surface: None,
+            paper: None,
             refusal: None
         }
     ));
@@ -87,23 +140,21 @@ fn asking_again_while_a_preparer_holds_it_starts_no_second_preparation() {
 }
 
 #[test]
-fn a_prepared_surface_is_served_once_and_installed() {
+fn a_prepared_wallpaper_is_served_once_and_installed() {
     let mut desk = WallpaperDesk::new();
     let wanted = image("/a.png");
     assert!(matches!(desk.take(&wanted), Prepared::Pending));
     let job = backdrop(&mut desk).expect("a job");
-    let painted = screen(&job);
-    let pixels = painted.pixels().to_vec();
-    assert!(desk.deliver(job, Ok(painted)));
+    assert!(desk.deliver(job, Ok(paper(&wanted))));
 
     let Prepared::Ready {
-        surface: Some(surface),
+        paper: Some(served),
         refusal: None,
     } = desk.take(&wanted)
     else {
-        panic!("the prepared surface was not served");
+        panic!("the prepared wallpaper was not served");
     };
-    assert_eq!(surface.pixels(), pixels.as_slice());
+    assert_eq!(served.into_parts().0, screen(&wanted));
     // Consumed: the desktop has installed it, so asking again means it wants
     // the picture prepared afresh.
     assert!(matches!(desk.take(&wanted), Prepared::Pending));
@@ -117,7 +168,7 @@ fn a_refusal_is_served_as_the_backdrop_colour() {
     let job = backdrop(&mut desk).expect("a job");
     assert!(desk.deliver(job, Err(String::from("unreadable"))));
     let Prepared::Ready {
-        surface: None,
+        paper: None,
         refusal: Some(reason),
     } = desk.take(&wanted)
     else {
@@ -139,7 +190,7 @@ fn a_surface_prepared_for_a_screen_the_desktop_left_is_never_painted() {
     // The screen mode changes while the picture is being fitted to the old one.
     assert!(matches!(desk.take(&large), Prepared::Pending));
     assert!(
-        !desk.deliver(job.clone(), Ok(screen(&job))),
+        !desk.deliver(job.clone(), Ok(paper(&job))),
         "an abandoned preparation must report that nobody wants it"
     );
     assert!(matches!(desk.take(&large), Prepared::Pending));
@@ -156,14 +207,14 @@ fn switching_to_a_colour_only_backdrop_discards_a_prepared_picture() {
     let wanted = image("/a.png");
     assert!(matches!(desk.take(&wanted), Prepared::Pending));
     let job = backdrop(&mut desk).expect("a job");
-    assert!(desk.deliver(job.clone(), Ok(screen(&job))));
+    assert!(desk.deliver(job.clone(), Ok(paper(&job))));
 
     // The user turns the wallpaper off before the answer is collected: the
     // prepared pixels must not survive to be painted later.
     assert!(matches!(
         desk.take(&colour_only()),
         Prepared::Ready {
-            surface: None,
+            paper: None,
             refusal: None
         }
     ));
@@ -207,8 +258,7 @@ fn an_answered_preparation_is_never_handed_out_again() {
     let wanted = image("/a.png");
     assert!(matches!(desk.take(&wanted), Prepared::Pending));
     let job = backdrop(&mut desk).expect("a job");
-    let painted = screen(&job);
-    assert!(desk.deliver(job, Ok(painted)));
+    assert!(desk.deliver(job, Ok(paper(&wanted))));
 
     assert!(
         !desk.has_work(),
@@ -219,11 +269,11 @@ fn an_answered_preparation_is_never_handed_out_again() {
         "a preparer looking for work after answering must find none and park"
     );
 
-    // And the surface is still there to be installed.
+    // And the wallpaper is still there to be installed.
     assert!(matches!(
         desk.take(&wanted),
         Prepared::Ready {
-            surface: Some(_),
+            paper: Some(_),
             refusal: None
         }
     ));
@@ -238,11 +288,10 @@ fn a_stale_preparation_does_not_clear_the_newer_request() {
     let second = image("/b.png");
     assert!(matches!(desk.take(&first), Prepared::Pending));
     let job = backdrop(&mut desk).expect("a job");
-    let painted = screen(&job);
 
     assert!(matches!(desk.take(&second), Prepared::Pending));
     assert!(
-        !desk.deliver(job, Ok(painted)),
+        !desk.deliver(job, Ok(paper(&first))),
         "an abandoned preparation owes no wake"
     );
 

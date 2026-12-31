@@ -55,7 +55,7 @@ use crate::image::ParsedImage;
 use crate::source::ImageSource;
 use crate::HostError;
 
-/// One bundle accepted by [`scan_store`]: its logical store path and the
+/// One bundle accepted by [`DriverStore::scan`]: its logical store path and the
 /// bind table decoded fail-closed from its signed manifest.
 ///
 /// The record **owns** its bytes (the path string and the decoded bind
@@ -104,9 +104,54 @@ impl ScannedDriver {
 pub struct DriverStore {
     drivers: Vec<ScannedDriver>,
     skipped: u32,
+    whole: bool,
 }
 
 impl DriverStore {
+    /// Scan the bundle whose image is at `path`, adding it to the store's drivers
+    /// where it is readable and well-formed.
+    ///
+    /// `source` fetches the bundle's bytes, into `image`, which one scan uses for
+    /// every bundle. An accepted bundle is audited
+    /// [`events::DRIVER_STORE_CANDIDATE`]; a skipped one
+    /// [`events::DRIVER_STORE_ENTRY_SKIPPED`] with the reason, and costs only itself
+    /// (fail closed, never abort the boot).
+    pub fn scan(
+        &mut self,
+        source: &dyn ImageSource,
+        path: &str,
+        image: &mut Vec<u8>,
+        sink: &dyn Sink,
+    ) {
+        // `ImageSource::read` appends.
+        image.clear();
+        match scan_one(source, path, image) {
+            Ok(bind_keys) => {
+                audit_candidate(sink, path, bind_keys.len());
+                self.drivers.push(ScannedDriver {
+                    path: path.to_string(),
+                    bind_keys,
+                });
+            }
+            Err(err) => {
+                self.skipped += 1;
+                audit_skip(sink, path, skip_reason(err));
+            }
+        }
+    }
+
+    /// Every bundle installed has been scanned.
+    pub fn close(&mut self) {
+        self.whole = true;
+    }
+
+    /// Whether every bundle installed has been, so one not among
+    /// [`Self::drivers`] is not to be had.
+    #[must_use]
+    pub const fn is_whole(&self) -> bool {
+        self.whole
+    }
+
     /// The accepted bundles, in enumeration order.
     #[must_use]
     pub fn drivers(&self) -> &[ScannedDriver] {
@@ -140,46 +185,6 @@ impl DriverStore {
     pub fn candidates(&self) -> Vec<DriverCandidate<'_>> {
         self.drivers.iter().map(ScannedDriver::candidate).collect()
     }
-}
-
-/// Scan the signed driver store, building an autoload candidate per
-/// readable, well-formed bundle.
-///
-/// `paths` is the set of bundle image paths the caller enumerated from
-/// `/System/Drivers/` (a VFS directory walk in production); `source`
-/// fetches each bundle's bytes. Every accepted bundle is audited
-/// [`events::DRIVER_STORE_CANDIDATE`]; every skipped bundle is audited
-/// [`events::DRIVER_STORE_ENTRY_SKIPPED`] with the reason and the scan
-/// continues (fail closed for that bundle
-/// only, never abort the boot).
-///
-/// The scan allocates one owned [`ScannedDriver`] per accepted bundle (a
-/// path string plus at most [`DRIVER_MANIFEST_MAX_BIND_KEYS`] bind keys)
-/// and reuses a single read buffer and a single fixed decode buffer across
-/// bundles (no per-bundle scratch allocation).
-#[must_use]
-pub fn scan_store(source: &dyn ImageSource, paths: &[&str], sink: &dyn Sink) -> DriverStore {
-    let mut store = DriverStore::default();
-    // One read buffer, reused across bundles; cleared before each read
-    // because `ImageSource::read` appends.
-    let mut image: Vec<u8> = Vec::new();
-    for &path in paths {
-        image.clear();
-        match scan_one(source, path, &mut image) {
-            Ok(bind_keys) => {
-                audit_candidate(sink, path, bind_keys.len());
-                store.drivers.push(ScannedDriver {
-                    path: path.to_string(),
-                    bind_keys,
-                });
-            }
-            Err(err) => {
-                store.skipped += 1;
-                audit_skip(sink, path, skip_reason(err));
-            }
-        }
-    }
-    store
 }
 
 /// Read, parse, and bind-decode a single bundle's manifest prefix,
@@ -388,6 +393,31 @@ mod tests {
             self.asked.borrow_mut().push(len);
             self.store.read_prefix(path, len, buf)
         }
+    }
+
+    /// The bundles at `paths`, scanned in that order.
+    fn scan_store(source: &dyn ImageSource, paths: &[&str], sink: &dyn Sink) -> DriverStore {
+        let mut store = DriverStore::default();
+        let mut image = Vec::new();
+        for path in paths {
+            store.scan(source, path, &mut image, sink);
+        }
+        store
+    }
+
+    /// A manifest may not claim the rank a driver has from its folder: it is skipped.
+    #[test]
+    fn a_bundle_claiming_a_first_folder_s_rank_is_skipped() {
+        let rank = tairix_abi::driver_store::FIRST_FOLDER_RANK;
+        let mut src = MemStore::new();
+        for (path, priority) in [("/System/Drivers/a", rank - 1), ("/System/Drivers/b", rank)] {
+            let keys = [DriverBindKey::new(priority, HwMatchKey::virtio(1))];
+            src.insert(path, build_image(&[2], &keys, b"payload"));
+        }
+        let sink = RecordingSink::new();
+        let store = scan_store(&src, &["/System/Drivers/a", "/System/Drivers/b"], &sink);
+        assert_eq!((store.len(), store.skipped()), (1, 1));
+        assert_eq!(store.drivers()[0].path(), "/System/Drivers/a");
     }
 
     #[test]

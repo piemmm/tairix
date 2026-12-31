@@ -877,6 +877,13 @@ opt-level = 1
 overflow-checks = true
 panic = "abort"
 
+# The standard library, which every kernel and program but riscv64's kernel
+# compiles for itself, and the outside crates: nothing in them is stepped
+# through, and at `opt-level = 1` every copy, comparison and number formatted
+# in a debug image pays for it.
+[profile.dev.package."*"]
+opt-level = 3
+
 # The image/raster decode path is the one place where the dev profile's
 # `opt-level = 1` is the difference between a usable development image and an
 # unusable one: decoding a photographic wallpaper or an icon master is
@@ -1034,30 +1041,9 @@ opt-level = 3
 # Every byte a debug kernel reads from an encrypted volume is authenticated
 # and decrypted here, so at `opt-level = 1` the debug image's disk throughput
 # measured the profile, not the storage path. `tairix-crypto` is where the
-# AEAD generics are instantiated; the RustCrypto crates beneath it carry the
-# rest of the per-byte work.
+# AEAD generics are instantiated; the RustCrypto crates beneath it, built so
+# with every outside crate, carry the rest of the per-byte work.
 [profile.dev.package.tairix-crypto]
-opt-level = 3
-
-[profile.dev.package.chacha20poly1305]
-opt-level = 3
-
-[profile.dev.package.chacha20]
-opt-level = 3
-
-[profile.dev.package.poly1305]
-opt-level = 3
-
-[profile.dev.package.universal-hash]
-opt-level = 3
-
-[profile.dev.package.cipher]
-opt-level = 3
-
-[profile.dev.package.aead]
-opt-level = 3
-
-[profile.dev.package.sha2]
 opt-level = 3
 
 # The same holds for a plaintext volume: every record ARXFS stores is

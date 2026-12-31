@@ -67,14 +67,30 @@ pub trait PhysMap {
     /// clean has none.
     fn cleans_caches(&self) -> bool;
 
-    /// [`clean_invalidate`](Self::clean_invalidate) the `len` bytes at each of
-    /// `starts`, every range complete on return. A port whose maintenance
-    /// ends in a barrier overrides this to pay one barrier for the set rather
-    /// than one per range; the default inherits each range's own decision.
-    fn clean_invalidate_each(&self, starts: &[PhysAddr], len: usize) {
-        for &phys in starts {
-            self.clean_invalidate(phys, len);
-        }
+    /// Write the cache line each of `count` places lies in back to the memory and
+    /// drop it from every cache, all complete on return: the first at `first`, each
+    /// `stride` bytes past the last. Answers whether that was done, so that what is
+    /// read there next is what the memory holds: not on a port with no way to, nor
+    /// where a place lies outside the direct map.
+    ///
+    /// [`clean_invalidate`](Self::clean_invalidate) is owed only to a device that
+    /// snoops no cache. A test of the memory asks this of every port, for without it
+    /// it reads what the caches hold.
+    fn evict_strided(&self, first: PhysAddr, stride: usize, count: usize) -> bool {
+        let reach = count
+            .checked_sub(1)
+            .and_then(|gaps| gaps.checked_mul(stride)?.checked_add(1));
+        reach
+            .and_then(|reach| self.translate(first, reach))
+            .is_some_and(|start| self.evict_lines(start, stride, count))
+    }
+
+    /// [`evict_strided`](Self::evict_strided) of places the direct map holds, from
+    /// the pointer it reaches the first by: what a port with an instruction for it
+    /// provides.
+    fn evict_lines(&self, first: NonNull<u8>, stride: usize, count: usize) -> bool {
+        let _ = (first, stride, count);
+        false
     }
 
     /// Make bytes the kernel just wrote through the direct-map alias of
@@ -417,6 +433,11 @@ impl PhysMap for SimPhysMap {
         true
     }
 
+    fn evict_lines(&self, _first: NonNull<u8>, _stride: usize, _count: usize) -> bool {
+        // As above: what is read is always what the memory holds.
+        true
+    }
+
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {
         // Deliberate no-op: the simulator's "physical RAM" is ordinary host
         // memory that is never fetched as instructions, so there is no
@@ -449,6 +470,10 @@ impl PhysMap for &SimPhysMap {
         (**self).cleans_caches()
     }
 
+    fn evict_lines(&self, first: NonNull<u8>, stride: usize, count: usize) -> bool {
+        (**self).evict_lines(first, stride, count)
+    }
+
     fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
         (**self).sync_instruction_cache(phys, len);
     }
@@ -473,6 +498,22 @@ mod tests {
         // outlives every use the caller makes of the returned map.
         let map = unsafe { DirectPhysMap::from_root(root, base, limit) }.expect("rooted map");
         (map, backing)
+    }
+
+    /// Words are said to come from the memory only where every place asked for is in the
+    /// map, and by a map whose port takes them out of the caches.
+    #[test]
+    fn places_outside_the_map_are_not_evicted() {
+        let base = 0x4000;
+        let sim = SimPhysMap::new(PhysAddr::new(base), 2 * PAGE_SIZE);
+        let evicted = |first, count| sim.evict_strided(PhysAddr::new(first), PAGE_SIZE, count);
+        assert!(evicted(base, 2));
+        assert!(!evicted(base, 3));
+        assert!(!evicted(base, usize::MAX));
+        assert!(!evicted(base, 0));
+        assert!(!evicted(base - 1, 1));
+        let (direct, _backing) = rooted(base, 2);
+        assert!(!direct.evict_strided(PhysAddr::new(base), PAGE_SIZE, 1));
     }
 
     #[test]

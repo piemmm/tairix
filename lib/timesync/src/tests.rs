@@ -290,6 +290,35 @@ fn the_boot_instant_offsets_the_schedule() {
     assert!(client.next_deadline().expect("scheduled") >= start);
 }
 
+/// A network that comes up while the first query of a boot waits is asked shortly
+/// where the clock is not to be believed, never later than it would have been, and
+/// leaves a believed clock's refresh where it was.
+#[test]
+fn a_network_that_moves_hurries_an_urgent_first_query_alone() {
+    let client =
+        |reading, record| TimeSync::new(1, DEFAULT_REFRESH, reading, record, Duration64::ZERO, 0);
+    let mut urgent = client(unset(), SyncRecord::EMPTY);
+    let due = urgent.next_deadline().expect("scheduled");
+    let moved = Duration64::from_secs(2);
+    assert!(urgent.network_moved(moved, u64::MAX));
+    let hurried = urgent.next_deadline().expect("scheduled");
+    assert!(
+        hurried > moved && hurried < Duration64::from_secs(4),
+        "{hurried:?}"
+    );
+    assert!(hurried < due);
+    assert!(urgent.network_moved(Duration64::from_secs(3), 0));
+    assert_eq!(urgent.next_deadline(), Some(hurried), "never later");
+
+    let mut believed = client(
+        reading(plausible(), WallTimeState::Firmware),
+        seen_at(plausible()),
+    );
+    let due = believed.next_deadline();
+    assert!(!believed.network_moved(moved, 0));
+    assert_eq!(believed.next_deadline(), due);
+}
+
 #[test]
 fn a_client_switched_on_queries_promptly_whatever_the_reading() {
     let start = Duration64::from_secs(500);

@@ -31,7 +31,7 @@ use tairix_abi::driver::i2c::{
 };
 use tairix_abi::{
     compatible_key, CapabilityId, Delay, DriverBindKey, DriverError, DriverHandle, DriverHost,
-    RegisterBlock,
+    RegisterBlock, EXACT_BIND_PRIORITY,
 };
 use tairix_i2cbus::{step_budget_ns, wire_ns, I2cBus};
 
@@ -55,13 +55,10 @@ const REGISTER_HANDLE_MARKER: u64 = 0x4444_4331_0000_0001;
 /// Device-tree `compatible` string of a BCM2711 HDMI block's DDC controller.
 pub const DDC_COMPATIBLE: &[u8] = b"brcm,bcm2711-hdmi-i2c";
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table, which both the bundle's signed manifest
 /// and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(DDC_COMPATIBLE),
 )];
 

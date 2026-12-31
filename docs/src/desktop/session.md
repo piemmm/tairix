@@ -41,14 +41,17 @@ catalog engine, and merges them:
   guessing at a half-parsed store or dying over a settings file
   (`AGENTS.md` §2.24, §5.4).
 
-The `Run` binary asks for the library as the session starts and **re-reads the
-stores each time the popup opens**, so an edit made through `applib` shows
-without restarting the session. The merged catalog is handed to the popup
-with `DesktopShell::set_library`, which re-presents an open popup in the
-same frame. A `LibraryLaunch { entry }` response is resolved back through
+The `Run` binary reads the library with the account's settings, **before the
+desktop's first frame**, so a launcher opened however soon lists its programs, and
+**re-reads the stores each time the popup opens**, so an edit made through `applib`
+shows without restarting the session. The merged catalog is handed to the popup
+with `Taskbar::set_library_catalog`, and an open popup shows it in the same
+frame. A `LibraryLaunch { entry }` response is resolved back through
 that same catalog — the entry's bundle names its `Run` binary — and spawned
 asynchronously under the session's own identity, with a refusal reported
-loudly and non-fatally (see *Launch bookkeeping*).
+loudly and non-fatally (see *Launch bookkeeping*). What a program may ask of the
+desktop is judged by its manifest, so one opened before the installed bundles are
+known is started once they are (`Programs::open`).
 
 All three things a program can ask for — to run, to run as an administrator,
 and a desktop shortcut — resolve through the **one** lookup,
@@ -56,10 +59,12 @@ and a desktop shortcut — resolve through the **one** lookup,
 another, and a catalog that changed under the click is refused once, in one
 wording.
 
-The catalogue scan also reads each bundle's signed manifest, so the launcher
-is handed every entry's facts — what it is for, its version, who made it —
-with no read of its own (`DesktopShell::set_library_facts`); the search reads
-the purpose and the entry menu's *Info* states it.
+The walk of the installed stores (`library::load_installed`) reads each bundle's
+signed manifest, so the launcher is handed every entry's facts — what it is for,
+its version, who made it — with no read of its own
+(`Taskbar::set_library_facts`); the search reads the purpose and the entry
+menu's *Info* states it. It is far longer than the library's two documents, so the
+two are read apart and neither waits for the other.
 
 What runs reaches the launcher as bundle directories
 (`DesktopShell::set_library_running`, built by `launcher::running_bundles`):
@@ -71,7 +76,8 @@ those latches once — never recomputed on a wake that changed neither.
 
 *Run as Administrator…* asks the console's broker to start the entry's own
 `Run` binary (`launcher::elevated_launch`); the prompt names the program and
-shows its picture, and says it *wants to run as an administrator*.
+shows its picture, and says it *wants to run as an administrator*. What it names is
+the manifest's, so the row is offered once the walk has read it.
 
 ### The launcher's memory
 
@@ -1907,12 +1913,19 @@ A desktop the login service starts while its login screen still fades
 ([The graphical round](../userland/login.md#the-graphical-round)) takes the seat
 last (`Seating`). Given the seat but not yet holding it, it may ask the display
 service what the output runs, and so has everything its first frame is drawn from
-made before it is called: the stores read, on a thread of their own so their disk is
-waited for beside the rest (`StoresRead`), its workers started, the shell and the
-compositor laid out for that screen, the user's settings in force, the wallpaper
-and the text it drew provisionally asked for. Only what the seat's holder alone
+made before it is called: the wallpaper asked for, the stores read, its workers
+started, the shell and the
+compositor laid out for that screen, the user's settings in force, and the text it
+drew provisionally asked for. The stores and the settings are each read on a thread
+of their own (`ReadAhead`), so their disk is waited for beside the rest. Only what the
+seat's holder alone
 may do is left for the dark: taking the lease and the display's frames, presenting,
 and binding the seat's rendezvous.
+
+- **The wallpaper first.** Reading and decoding it takes longer than all the rest
+  together, so it is asked for as soon as the screen's size and the settings that name
+  it are known, before there is a desktop to draw it on (`Wallpapers::foresee`). The
+  desktop then asks for what it wants as ever, which is that unless something moved.
 
 - **The output is read again once the seat is held.** One that moved since — a
   monitor plugged in meanwhile — goes through the one re-lay a resume and a change
@@ -1932,8 +1945,10 @@ login, and when a session is brought back to the screen — after a present that
 the display. It carries how the desktop came up: `frames`, the steps of
 the reveal and the backdrop's dissolve that reached the display,
 `longest_us`, the longest any of them was waited for, `longest_from_us`, how far
-into the arrival that wait began, and `dark_us`, how long the screen was the
-session's and black before the reveal began. It marks the desktop
+into the arrival that wait began, `dark_us`, how long the screen was the
+session's and black before the reveal began, and `papered_us`, how far into the
+arrival the wallpaper came, zero where it was there from the first frame. It marks the
+desktop
 *visible*, which "a frame was presented"
 no longer does: every frame before it is black to a degree, so an observer
 keyed on the first present cannot tell a revealing desktop from a blank
@@ -2141,14 +2156,16 @@ frame that carries it, which is enough to click but not to photograph:
   session autostarts, a separate process — and either may win. A reader keyed
   on the reveal has been seen to photograph the strip 24 ms before the slot
   reached it.
-* the slot may still hold its built-in glyph. A bundle's icon is read and
+* the slot may still hold its built-in glyph. The walk of the installed bundles
+  that says whose it is may land after the reveal, and a bundle's icon is read and
   decoded through the sandboxed pipeline off the serve loop, so the artwork
   lands a frame or two behind the slot that asked for it
   ([icons](../lib/icon.md)).
 
-So the settled witness waits for all three facts at once: the reveal witness
-has been given, the strip seats at least one slot, and no slot is still
-waiting on a decode that is coming. The last is read from the artwork cache's
+So the settled witness waits for all four facts at once: the reveal witness
+has been given, the strip seats at least one slot, no slot is one the walk may
+yet name, and none is still waiting on a decode that is coming. The last is read
+from the artwork cache's
 own answer, which distinguishes a decode in flight from a final refusal — so a
 bundle that ships no drawable icon settles on its glyph instead of holding the
 witness back for ever, and a bar that never seats a slot stays silent rather
@@ -3315,8 +3332,8 @@ changed. Six things it needs are I/O of arbitrary length on arbitrary
 hardware — listing a directory (`fs_open` + `fs_readdir`), preparing the
 wallpaper (a bounded read, then a sandbox round trip), decoding an icon,
 publishing the user's desktop settings (a store round trip through the app-data
-service), reading the program catalogue (two documents plus one `AppInfo`
-per catalogued application), and the filesystem calls the user asks the desktop
+service), reading which programs there are (the library's two documents, and one
+`AppInfo` per installed bundle), and the filesystem calls the user asks the desktop
 for (opening what a pick chose or a document opened from the desktop, making a
 folder or a shortcut). Run on the session's own task any one of them stalls the
 compositor, the seat drain, and every application blocked in a window call for
@@ -3325,7 +3342,7 @@ as long as the disk takes. All six therefore run on `lib/rt` worker threads.
 The arrangement is the same shape six times, and the shape is a **desk**: a
 host-tested state machine (`tairix_browse::ListingDesk`, `WallpaperDesk`,
 `tairix_icon::ArtworkDesk`, `tairix_util::defer::JobDesk` for the settings
-publish and the catalogue scan, and `tairix_util::defer::JobQueue` for the file
+publish, and `tairix_util::defer::JobQueue` for the program reads and the file
 calls, each of which is its own and answered in turn) holding what each consumer
 asked for, what has come back, and the staleness rule that discards an answer
 for somewhere the desktop has since left. A file call too many for the queue's
@@ -3408,6 +3425,11 @@ asking again for a folder whose read is merely under way (`take`) joins it.
   so no sandbox handle ever crosses a thread boundary. Previews render on as
   many preparers at once as the memory band allows: all of them while memory is
   plentiful, one otherwise.
+- **A wallpaper brings the layer it lays (`Paper`).** The desktop's layer over a picture
+  that hides all beneath it is that picture and the icons, so the preparer copies the
+  picture for it and the serve loop draws the icons alone. Laying a screenful there held
+  one frame of the arrival up for five frames' time. A picture with margins, or one the
+  heap had no room to copy, is laid by the loop as any whole repaint is.
 - **A closed window's previews go with it.** Every close is recorded in the
   session's window table, whichever path closed it, and before its next park
   the serve loop withdraws that window's waiting previews from the desk and
@@ -3450,18 +3472,22 @@ asking again for a folder whose read is merely under way (`take`) joins it.
     whether its document was actually published. A request the user's next
     gesture overtakes before any worker took it is answered there and then, so
     no caller is left parked on an answer nobody will produce.
-- **The program catalogue is read off the loop too.** Two configuration
-  documents and then one `AppInfo` per catalogued application is far more than a
-  frame's worth of reads, and it used to happen on the very click that opened
-  the launcher. The popup now opens on the catalogue already in hand and adopts
-  the fresh one when it lands. The catalogue and the file-type associations
-  arrive as *one* snapshot, because the associations are read from the bundles
-  that very catalogue names — so a click can never resolve a bundle against a
-  catalogue it was not read from. The first read is the longest the session makes,
-  a manifest for every installed bundle, so it is asked for before anything else and
-  nothing waits on it: until it lands the launcher is empty, a slot wears its neutral
-  label, and a document opened is answered that the applications are still being
-  read.
+- **The programs are read off the loop too**, by one worker
+  (`ProgramWorker`) with two jobs: the library, which is two configuration
+  documents, and the walk of the installed stores, one `AppInfo` per bundle and
+  far more than a frame's worth of reads. Opening the launcher asks for both, the
+  library first; the popup opens on what is already in hand and adopts each as it
+  lands. The file-type associations and the bundle identities arrive as *one*
+  snapshot, because one walk finds both — so a click can never open a file with a
+  bundle the identities no longer name. The first walk is the longest read the
+  session makes, so it is asked for before anything else and nothing waits on it:
+  until it lands a slot wears its neutral label, a program states no facts and is
+  not offered to an administrator, and a document opened is answered that the
+  applications are still being read. When it lands, the programs opened from the
+  library meanwhile are started (`Programs::take_opened`) and the windows opened
+  meanwhile are given their title icons. The library itself, and whether Settings is
+  installed, are read with what the first frame is drawn from, so the launcher and
+  the system menu are whole as soon as there is a desktop to open them on.
 
 ### Text never waits on the font service
 
@@ -3593,9 +3619,9 @@ exit.
 
 The shell holds no framebuffer and grants itself no authority: the `Compositor`
 is the embedder's and is passed in on each call. A loaded notification-icon set
-is installed with `set_icons`, the merged catalog handed over with
-`set_library`, a running app's window raised with `raise_window`, a title-bar
-drag armed with `begin_move`, and the desktop torn down with `teardown`. A
+is installed with `set_icons`, a running app's window raised with
+`raise_window`, a title-bar drag armed with `begin_move`, and the desktop torn
+down with `teardown`. A
 response the shell cannot perform with its own state — launching an app,
 opening the file manager — is surfaced as a `ShellOutcome` for the embedder,
 which holds those capabilities (`AGENTS.md` §16.5).
@@ -3904,8 +3930,8 @@ whatsoever — the bar and popup drawing pixel-for-pixel what the glyph-only
 desktop draws.
 
 It covers `DesktopShell`: `pump` opening the popup from a press on the Library
-button and presenting it, `set_library`/`set_apps` handing the catalog and the
-strip over and refreshing open views, the full launch flow, `raise_window`
+button and presenting it, an open launcher showing the library and the facts that
+land under it, `set_apps` handing the strip over, the full launch flow, `raise_window`
 restoring and focusing a minimised window, hover latching a present of the
 bar, fault propagation, `begin_move` arming a grab, `set_icons` installing a
 loaded set, and `teardown`. It covers the window host relaying a declaration

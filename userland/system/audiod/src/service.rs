@@ -296,24 +296,22 @@ impl<H: RegionHost, N: Notifier, C: MonotonicClock> AudioService<H, N, C> {
     }
 
     /// Bind one driver's discovered device channel, at `location` in the
-    /// hardware tree, into [`bind_slot`](Self::bind_slot), and enumerate what
-    /// it presents.
+    /// hardware tree, and enumerate what it presents. `open` makes the channel
+    /// for the slot the device is to fill, which it keeps until it is reaped.
     ///
-    /// Idempotent in the endpoint id while the device is there: a repeated
-    /// hand-off of a channel already bound is a no-op rather than a duplicate
-    /// device, because the hardware-tree node persists for as long as the
-    /// driver lives and the device manager re-offers it on every generation
-    /// bump. A lost device's endpoint is a new driver's to take.
+    /// Idempotent in the endpoint id while the device is there: a device
+    /// manager that restarted offers every channel it finds again, and one
+    /// already bound opens nothing. A lost device's endpoint is a new driver's
+    /// to take.
     ///
     /// # Errors
     ///
-    /// The driver's typed refusal, or [`Errno::OutOfMemory`].
+    /// What `open` or the driver refused, or [`Errno::OutOfMemory`].
     pub fn bind_device(
         &mut self,
         channel_endpoint: u64,
         location: u64,
-        notify_endpoint: u64,
-        transport: Box<dyn AudioChannelTransport>,
+        open: impl FnOnce(usize) -> Result<Box<dyn AudioChannelTransport>, Errno>,
         sink: &dyn Sink,
     ) -> Result<(), Errno> {
         if self
@@ -322,13 +320,11 @@ impl<H: RegionHost, N: Notifier, C: MonotonicClock> AudioService<H, N, C> {
         {
             return Ok(());
         }
-        let device = match Device::bind(
-            channel_endpoint,
-            location,
-            notify_endpoint,
-            transport,
-            self.next_device_id,
-        ) {
+        let slot = self.bind_slot();
+        let bound = open(slot).and_then(|transport| {
+            Device::bind(channel_endpoint, location, transport, self.next_device_id)
+        });
+        let device = match bound {
             Ok(device) => device,
             Err(err) => {
                 audit(
@@ -351,7 +347,6 @@ impl<H: RegionHost, N: Notifier, C: MonotonicClock> AudioService<H, N, C> {
             }
         };
         let endpoints = u32::try_from(device.endpoints.len()).unwrap_or(0);
-        let slot = self.bind_slot();
         if slot == self.devices.len() {
             if !fallible::reserve(&mut self.devices, 1) {
                 return Err(Errno::OutOfMemory);
@@ -387,8 +382,7 @@ impl<H: RegionHost, N: Notifier, C: MonotonicClock> AudioService<H, N, C> {
 
     /// The slot the next [`bind_device`](Self::bind_device) fills: the first
     /// a reaped device left vacant, else a new one at the end.
-    #[must_use]
-    pub fn bind_slot(&self) -> usize {
+    pub(crate) fn bind_slot(&self) -> usize {
         self.devices
             .iter()
             .position(Option::is_none)
@@ -407,7 +401,7 @@ impl<H: RegionHost, N: Notifier, C: MonotonicClock> AudioService<H, N, C> {
         self.devices
             .get(device)
             .and_then(Option::as_ref)
-            .map(|device| device.notify_endpoint)
+            .map(|device| device.channel.notify_endpoint())
     }
 
     /// Streams open.

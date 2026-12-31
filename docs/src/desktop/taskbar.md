@@ -816,7 +816,8 @@ re-derives what it lights.
 ### The entry menu
 
 `menu::EntryRow` lists every row once: *Open*; *Run as Administrator…* where
-the console can authorise an account; *Add to Favourites* or *Remove from
+the console can authorise an account and the program's manifest, which names what
+that account is asked to run, has been read; *Add to Favourites* or *Remove from
 Favourites*, with *Move Earlier* and *Move Later* on a favourite that has a
 neighbour that way; *Remove from Frequently Used* and *Clear Frequently Used*
 on a program with a record of use; and *Create Desktop Shortcut*. A row's id is

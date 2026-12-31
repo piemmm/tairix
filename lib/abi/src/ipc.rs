@@ -403,29 +403,99 @@ const fn owner_by_range(id: u64) -> Option<EndpointOwner> {
     None
 }
 
-/// The unreserved port id a protocol tagged `tag` derives for slot `slot`
-/// of the process `pid`: `pid` takes the 40 bits [`crate::PID_MAX`] spans and
-/// the slot the low byte, so the fields tile the word, no pid reaches the
-/// tag, and each side derives the id from the other's kernel-attested pid.
-/// `slot` is below [`TAGGED_PORT_SLOTS`].
-#[must_use]
-pub const fn tagged_port(tag: u64, pid: u64, slot: u64) -> u64 {
-    tag | ((pid & crate::PID_MAX) << 8) | (slot & (TAGGED_PORT_SLOTS - 1))
+/// The protocols whose ports are named for the process that binds them, each by
+/// the tag its ids carry.
+///
+/// Such an id is the tag, the 40 bits [`crate::PID_MAX`] spans and a slot in the
+/// low byte, which tile the word, so a peer works it out from the binder's
+/// kernel-attested pid. Binding one needs no privilege, and the kernel lets no
+/// process bind another's ([`port_namesake`]).
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ProcessPorts {
+    /// An audio client's, one for each stream.
+    AudioStream = u16::from_be_bytes(*b"AU"),
+    /// A mixer's, one for each device channel.
+    AudioChannel = u16::from_be_bytes(*b"AA"),
+    /// A GPU driver's, for its own threads.
+    GpuDesk = u16::from_be_bytes(*b"GD"),
+    /// A network stack's, one for each NIC's channel.
+    NetChannel = u16::from_be_bytes(*b"NN"),
+    /// A desktop session's, for the session authority.
+    SessionWake = u16::from_be_bytes(*b"SE"),
+    /// A Switchboard's, for the session's commands.
+    SwitchboardCommand = u16::from_be_bytes(*b"WG"),
+    /// A USB class driver's, one for each isochronous endpoint.
+    UsbStream = u16::from_be_bytes(*b"US"),
+    /// An application's, for its window events.
+    WindowEvent = 0xE117,
+    /// A wireless service's, one for each radio.
+    WlanChannel = u16::from_be_bytes(*b"WN"),
 }
 
-/// Slots a [`tagged_port`] numbers: its low byte.
-pub const TAGGED_PORT_SLOTS: u64 = 1 << 8;
+impl ProcessPorts {
+    /// Every protocol, which is what the kernel guards.
+    pub const ALL: [Self; 9] = [
+        Self::AudioStream,
+        Self::AudioChannel,
+        Self::GpuDesk,
+        Self::NetChannel,
+        Self::SessionWake,
+        Self::SwitchboardCommand,
+        Self::UsbStream,
+        Self::WindowEvent,
+        Self::WlanChannel,
+    ];
 
-/// The bits of a [`tagged_port`] its protocol's tag occupies: those above the
-/// pid.
-pub const TAGGED_PORT_TAG_MASK: u64 = !((crate::PID_MAX << 8) | (TAGGED_PORT_SLOTS - 1));
+    /// The ports of one protocol a process numbers.
+    pub const SLOTS: u64 = 1 << 8;
 
-/// Whether `id` is one of the [`tagged_port`]s of protocol `tag` the process
-/// `pid` derives, whatever its slot: a driver told to send to a port that is
-/// not its caller's own would carry wakes into another's mailbox.
+    /// The port `slot` of the process `pid`, for a `slot` below
+    /// [`Self::SLOTS`].
+    #[must_use]
+    pub const fn port(self, pid: u64, slot: u64) -> u64 {
+        ((self as u64) << 48) | ((pid & crate::PID_MAX) << 8) | (slot & (Self::SLOTS - 1))
+    }
+
+    /// As [`Self::port`], and [`None`] for a `slot` that would alias a lower
+    /// one's port.
+    #[must_use]
+    pub const fn checked_port(self, pid: u64, slot: u64) -> Option<u64> {
+        if slot < Self::SLOTS {
+            Some(self.port(pid, slot))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `id` is one of these ports, whichever process's.
+    #[must_use]
+    pub const fn contains(self, id: u64) -> bool {
+        id >> 48 == self as u64
+    }
+
+    /// Whether `id` is one of these ports of the process `pid`, whatever its
+    /// slot: a driver told to send to a port that is not its caller's own would
+    /// carry wakes into another's mailbox.
+    #[must_use]
+    pub const fn is_port_of(self, pid: u64, id: u64) -> bool {
+        id & !(Self::SLOTS - 1) == self.port(pid, 0)
+    }
+}
+
+/// The process a port id is named for ([`ProcessPorts`]), the only one that may
+/// bind it: another would take the wakes meant for its namesake, or keep it from
+/// having any.
 #[must_use]
-pub const fn is_tagged_port_of(tag: u64, pid: u64, id: u64) -> bool {
-    id & !(TAGGED_PORT_SLOTS - 1) == tagged_port(tag, pid, 0)
+pub const fn port_namesake(id: u64) -> Option<u64> {
+    let mut i = 0;
+    while i < ProcessPorts::ALL.len() {
+        if ProcessPorts::ALL[i].contains(id) {
+            return Some((id >> 8) & crate::PID_MAX);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Whether `id` is a reserved well-known call-endpoint id
@@ -802,34 +872,71 @@ mod tests {
     };
     use crate::{Errno, ABI_VERSION_CURRENT_U16};
 
+    /// The fields tile the word, so no two processes, slots or protocols share a
+    /// port, and none is a well-known rendezvous.
     #[test]
-    fn a_tagged_port_keeps_its_slot_out_of_the_pid_and_its_pid_out_of_the_tag() {
-        use super::{tagged_port, TAGGED_PORT_SLOTS};
-        const TAG: u64 = 0x5445_0000_0000_0000;
-        let port = tagged_port(TAG, 0x12_3456_789A, 7);
-        assert_eq!(port & 0xFF, 7);
-        assert_eq!((port >> 8) & crate::PID_MAX, 0x12_3456_789A);
-        assert_eq!(port & !((crate::PID_MAX << 8) | 0xFF), TAG);
-        assert_eq!(
-            tagged_port(TAG, 1, TAGGED_PORT_SLOTS + 2),
-            tagged_port(TAG, 1, 2),
-            "a slot past the byte reaches no pid bit"
-        );
-        assert_eq!(tagged_port(TAG, u64::MAX, 0) & !(crate::PID_MAX << 8), TAG);
-        assert_eq!(port & super::TAGGED_PORT_TAG_MASK, TAG);
+    fn a_process_s_ports_are_its_own_and_their_protocol_s() {
+        extern crate alloc;
+        use super::ProcessPorts;
+        let mut seen = alloc::collections::BTreeSet::new();
+        for family in ProcessPorts::ALL {
+            for pid in [0, 1, 77, 0x12_3456_789A, crate::PID_MAX] {
+                for slot in [0, 1, ProcessPorts::SLOTS - 1] {
+                    let port = family.port(pid, slot);
+                    assert!(seen.insert(port), "{family:?} {pid} {slot}");
+                    assert_eq!(family.checked_port(pid, slot), Some(port));
+                    assert_eq!(super::port_namesake(port), Some(pid));
+                    assert!(family.is_port_of(pid, port));
+                    assert!(!family.is_port_of(pid ^ 1, port));
+                    assert!(!super::is_reserved_endpoint(port));
+                    let holders = ProcessPorts::ALL.iter().filter(|f| f.contains(port));
+                    assert_eq!(holders.count(), 1);
+                }
+            }
+            assert_eq!(family.checked_port(1, ProcessPorts::SLOTS), None);
+            assert_eq!(
+                family.port(2, ProcessPorts::SLOTS + 2),
+                family.port(2, 2),
+                "a slot past the byte reaches no pid bit"
+            );
+            assert_eq!(family.port(crate::PID_MAX + 1, 0), family.port(0, 0));
+        }
+    }
+
+    /// Each protocol names its ports through the one definition the kernel guards.
+    #[test]
+    fn every_protocol_s_ports_are_named_for_the_process_that_binds_them() {
+        use crate::driver::{audio_channel, net_channel, wlan_channel};
+        const PID: u64 = 0x65_4321_0FED;
+        for port in [
+            Some(crate::audio::notify_endpoint_for(PID, 3)),
+            audio_channel::notify_endpoint_for(PID, 3),
+            Some(crate::gpu::desk_endpoint_for(PID)),
+            net_channel::notify_endpoint_for(PID, 3),
+            Some(crate::session_ipc::session_wake_endpoint(PID)),
+            Some(crate::switchboard_ipc::command_endpoint_for(PID)),
+            Some(crate::usb_urb::iso_notify_endpoint_for(PID, 0x81)),
+            Some(crate::window_ipc::event_endpoint_for(PID)),
+            wlan_channel::wlan_notify_endpoint_for(PID, 3),
+        ] {
+            assert_eq!(port.and_then(super::port_namesake), Some(PID));
+        }
     }
 
     #[test]
-    fn a_tagged_port_belongs_to_its_own_process_and_protocol_alone() {
-        use super::{is_tagged_port_of, tagged_port, TAGGED_PORT_SLOTS};
-        const TAG: u64 = 0x5445_0000_0000_0000;
-        const OTHER: u64 = 0x5446_0000_0000_0000;
-        for slot in [0, 1, TAGGED_PORT_SLOTS - 1] {
-            assert!(is_tagged_port_of(TAG, 77, tagged_port(TAG, 77, slot)));
+    fn a_rendezvous_is_named_for_no_process() {
+        for id in [
+            0,
+            1,
+            crate::audio::AUDIO_ENDPOINT,
+            crate::window_ipc::WINDOW_ENDPOINT,
+            crate::session_ipc::SESSION_ENDPOINT,
+        ] {
+            assert_eq!(super::port_namesake(id), None);
         }
-        assert!(!is_tagged_port_of(TAG, 77, tagged_port(TAG, 78, 0)));
-        assert!(!is_tagged_port_of(TAG, 77, tagged_port(OTHER, 77, 0)));
-        assert!(!is_tagged_port_of(TAG, 77, 0x0A55_0001));
+        for block in crate::hwtree::NodeEndpointBlock::ALL {
+            assert_eq!(super::port_namesake(block.endpoint(0)), None);
+        }
     }
 
     /// Back-pressure and the sender's own budget wait on the destination's

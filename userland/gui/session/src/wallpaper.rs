@@ -89,8 +89,8 @@ pub struct WallpaperSource {
 }
 
 impl WallpaperSource {
-    /// The bytes preparing this source holds beside its render: the picture
-    /// drawn for the screen, and the surface made from it.
+    /// The most bytes preparing this source holds beside its render: the surface it is
+    /// drawn into, and the [layer](Paper::new) laid over it.
     #[must_use]
     pub fn surface_bytes(&self) -> u64 {
         2 * u64::from(self.width) * u64::from(self.height) * 4
@@ -111,6 +111,14 @@ impl WallpaperSource {
         }
     }
 
+    /// What a desktop drawn by `settings` on an `output`-sized display will want, for
+    /// a preparer to begin on before there is such a desktop.
+    #[must_use]
+    pub fn foreseen(settings: &DesktopSettings, output: (u32, u32)) -> Self {
+        let (width, height) = settings.resolution.on(output);
+        Self::wanted(settings, Rect::new(0, 0, width, height))
+    }
+
     /// The image file this source names, or `None` for a colour-only backdrop
     /// that needs no preparation at all.
     #[must_use]
@@ -119,6 +127,37 @@ impl WallpaperSource {
             WallpaperChoice::None => None,
             WallpaperChoice::Image(path) => Some(path.as_str()),
         }
+    }
+}
+
+/// A wallpaper fitted to the screen it was prepared for.
+#[derive(Debug)]
+pub struct Paper {
+    picture: Surface,
+    /// The desktop's layer as the picture leaves it, for the icons to be drawn on:
+    /// the picture again, where nothing beneath it shows.
+    layer: Option<Surface>,
+}
+
+impl Paper {
+    /// `picture`, the screen's size, with the desktop's layer laid over it.
+    ///
+    /// Laying a layer takes longer the larger the screen, and a frame of a fade has no
+    /// room for it, so it is done where the picture is prepared. One that lets the
+    /// backdrop's colour through, or that the heap has no room to lay, leaves the layer
+    /// to the desktop.
+    #[must_use]
+    pub fn new(picture: Surface) -> Self {
+        let pixels = picture.pixels();
+        let hides_all = tairix_raster::leading_opaque(pixels) == pixels.len();
+        let layer = hides_all.then(|| picture.try_clone()).flatten();
+        Self { picture, layer }
+    }
+
+    /// The picture, and the layer laid over it where there is one.
+    #[must_use]
+    pub fn into_parts(self) -> (Surface, Option<Surface>) {
+        (self.picture, self.layer)
     }
 }
 
@@ -355,17 +394,32 @@ pub enum WallpaperJob {
 pub enum Prepared {
     /// The preparation finished.
     Ready {
-        /// The surface to paint the desktop layer over, or `None` for "paint the
+        /// The wallpaper to paint the desktop layer over, or `None` for "paint the
         /// backdrop colour" — the answer both for a colour-only choice and for
         /// every refusal, since a wallpaper is never load-bearing.
-        surface: Option<Surface>,
-        /// Why there is no surface, for the session to state once on its own
+        paper: Option<Paper>,
+        /// Why there is no wallpaper, for the session to state once on its own
         /// thread. `None` when nothing went wrong.
         refusal: Option<String>,
     },
     /// The preparation is under way somewhere else. The desktop keeps whatever
     /// it is painting until the answer arrives.
     Pending,
+}
+
+impl From<Result<Paper, String>> for Prepared {
+    fn from(outcome: Result<Paper, String>) -> Self {
+        match outcome {
+            Ok(paper) => Self::Ready {
+                paper: Some(paper),
+                refusal: None,
+            },
+            Err(refusal) => Self::Ready {
+                paper: None,
+                refusal: Some(refusal),
+            },
+        }
+    }
 }
 
 /// The wallpaper arrangement's policy: what is wanted, what has been prepared,
@@ -380,9 +434,9 @@ pub struct WallpaperDesk {
     /// answered, so the same picture is never prepared twice at once and an
     /// eject knows what is being read.
     preparing: Option<WallpaperSource>,
-    /// The prepared surface (or the reason there is none), kept until the
+    /// The prepared wallpaper (or the reason there is none), kept until the
     /// desktop asks for that same source.
-    done: Option<(WallpaperSource, Result<Surface, String>)>,
+    done: Option<(WallpaperSource, Result<Paper, String>)>,
     /// The bytes the backdrop in preparation holds against the budget.
     preparing_reserved: u64,
     /// Previews accepted and not yet taken by a preparer, oldest first.
@@ -479,9 +533,9 @@ impl WallpaperDesk {
     /// Answer the desktop's request for `source`, recording it if this desk does
     /// not already hold the answer.
     ///
-    /// [`Prepared::Ready`] once — the desktop installs the surface, so a later
-    /// ask for the same source means it genuinely wants it prepared again. A
-    /// surface prepared for a *different* source is dropped as stale rather than
+    /// [`Prepared::Ready`] once — the desktop installs the wallpaper, so a later
+    /// ask for the same source means it genuinely wants it prepared again. One
+    /// prepared for a *different* source is dropped as stale rather than
     /// stretched onto the wrong screen.
     ///
     /// A colour-only choice needs nothing prepared and is answered at once, so
@@ -491,23 +545,12 @@ impl WallpaperDesk {
             self.wanted = None;
             self.done = None;
             return Prepared::Ready {
-                surface: None,
+                paper: None,
                 refusal: None,
             };
         }
         match self.done.take() {
-            Some((prepared, outcome)) if prepared == *source => {
-                return match outcome {
-                    Ok(surface) => Prepared::Ready {
-                        surface: Some(surface),
-                        refusal: None,
-                    },
-                    Err(refusal) => Prepared::Ready {
-                        surface: None,
-                        refusal: Some(refusal),
-                    },
-                };
-            }
+            Some((prepared, outcome)) if prepared == *source => return outcome.into(),
             Some(_) | None => {}
         }
         if self.wanted.as_ref() != Some(source) {
@@ -915,7 +958,7 @@ impl WallpaperDesk {
     /// made the desk workable again the instant it was answered, so a preparer
     /// handed itself the same picture forever — a decode loop, and this one
     /// reads and rasterises a whole screen's worth each time round.
-    pub fn deliver(&mut self, source: WallpaperSource, outcome: Result<Surface, String>) -> bool {
+    pub fn deliver(&mut self, source: WallpaperSource, outcome: Result<Paper, String>) -> bool {
         self.preparing = None;
         self.preparing_reserved = 0;
         if self.wanted.as_ref() != Some(&source) {

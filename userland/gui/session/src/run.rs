@@ -185,9 +185,9 @@ mod program {
     use tairix_desktop_session::{
         admitted_pid, adopt_unlocks, catalogued, chain_geometry, deliver_pending_open,
         desktop_info, drain_authorising, drain_away, drain_locked, drop_is_noteworthy,
-        encode_switchboard_reply, focus_reports, hand_file_manager, land_preview, launch_argv,
-        load_pinboard as read_pinboard_store, load_programs, maybe_send_seat_report, open_entry,
-        open_tray, park_within, parse, publish_asked, reap_launched, relay_power,
+        encode_switchboard_reply, focus_reports, hand_file_manager, is_installed, land_preview,
+        launch_argv, load_installed, load_library, load_pinboard, maybe_send_seat_report,
+        open_entry, open_tray, park_within, parse, publish_asked, reap_launched, relay_power,
         resize_drag_event, resolve_launch, resolve_window_identities, seat_held, serve_park_ns,
         serve_pinboard, serve_switchboard_request, settled_size_event, size_state_name,
         tool_move_abandoned_event, tool_move_event, trusted_up, window_control_alternate_event,
@@ -201,19 +201,20 @@ mod program {
         FileManagerKeeper, FileOffer, FrameContent, FrameCopy, FrameLender, FrameOutcome,
         FramePacer, FrameReportGate, FrameShow, FrameStatsPublisher, FrameStatsSink,
         GestureRefusal, HangTracker, HeldTarget, HoldBack, IdleAction, IdleClock, IdlePolicy,
-        InputPolicy, ItemsOffer, ItemsOfferEnd, KeyboardInputSource, Launch, LaunchDocument,
-        LaunchHost, LaunchTable, LaunchTarget, LayerDecision, LayerFeed, LendingHost,
-        Listing as Authorisers, LoadedPrograms, MachineWatch, OfferEnd, OwedReport, OwnPick,
-        OwnerBundleGate, OwnerWindow, PickAccess, PickEnd, PickStep, PinboardApplied, PinboardCall,
-        PinboardRefusal, PlacedItem, Prepared, PresentedOwners, PreviewBudget, PreviewDone,
-        PreviewJob, PreviewRequest, PreviewRun, PreviewTarget, PromptOutcome, Publication,
-        Requester, ResizedRecord, ResolutionAsk, ResolutionPrompt, Routed, SaveEnd, SaveOffer,
-        SaverContext, SaverEnd, SaverLaunch, SaverLauncher, SaverSetup, ScreenFade, ScreenLock,
-        Screensaver, Seat, SeatDrain, SeatEventReader, SeatInputChannel, SeatRouter, SeatWake,
-        SessionFileReader, SessionPicker, SessionWindows, ShellWindowHost, SizedRecord, SlideWant,
-        SlotAnswer, SlotKey, SoundCall, SwitchboardMailbox, SwitchboardOutcome, SwitchboardServe,
-        Timed, Trial, TrialEnd, TrialOutcome, Typing, UnlockAnswer, UnlockAsk, WallpaperDesk,
-        WallpaperJob, WallpaperService, WallpaperSource, WindowUnder, APP_ATTACH, APP_BAR_SETTLED,
+        InputPolicy, InstalledPrograms, ItemsOffer, ItemsOfferEnd, KeyboardInputSource, Launch,
+        LaunchDocument, LaunchHost, LaunchTable, LaunchTarget, LayerDecision, LayerFeed,
+        LendingHost, Listing as Authorisers, LoadedLibrary, LoadedPinboard, MachineWatch, OfferEnd,
+        OwedReport, OwnPick, OwnerBundleGate, OwnerWindow, Paper, PickAccess, PickEnd, PickStep,
+        PinboardApplied, PinboardCall, PinboardRefusal, PlacedItem, Prepared, PresentedOwners,
+        PreviewBudget, PreviewDone, PreviewJob, PreviewRequest, PreviewRun, PreviewTarget,
+        Programs, PromptOutcome, Publication, Requester, ResizedRecord, ResolutionAsk,
+        ResolutionPrompt, Routed, SaveEnd, SaveOffer, SaverContext, SaverEnd, SaverLaunch,
+        SaverLauncher, SaverSetup, ScreenFade, ScreenLock, Screensaver, Seat, SeatDrain,
+        SeatEventReader, SeatInputChannel, SeatRouter, SeatWake, SessionFileReader, SessionPicker,
+        SessionWindows, ShellWindowHost, SizedRecord, SlideWant, SlotAnswer, SlotKey, SoundCall,
+        SwitchboardMailbox, SwitchboardOutcome, SwitchboardServe, Timed, Trial, TrialEnd,
+        TrialOutcome, Typing, UnlockAnswer, UnlockAsk, WallpaperDesk, WallpaperJob,
+        WallpaperService, WallpaperSource, WindowUnder, APP_ATTACH, APP_BAR_SETTLED,
         APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN, APP_BAR_SLOT_SHOWN_MESSAGE, CONTENT_RELEASED,
         CONTENT_RELEASED_MESSAGE, DESKTOP_RESIZED, DESKTOP_RESIZED_MESSAGE, DESKTOP_RESTYLED,
         DESKTOP_RESTYLED_MESSAGE, ELEVATE_PROMPT_SHOWN, ELEVATE_PROMPT_SHOWN_MESSAGE, FILES_LABEL,
@@ -254,8 +255,8 @@ mod program {
     use tairix_rt::work::Worker;
     use tairix_rt::ServedCall;
     use tairix_sandbox::imagerender::{
-        plan_wallpaper, rasterise_icon, upload_document, ImageRenderService, UploadFailure,
-        WallpaperRenderFailure, WALLPAPER_PREPARATION_BYTES,
+        plan_wallpaper, rasterise_icon, upload_document, ImageRenderService, PlannedWallpaper,
+        UploadFailure, WallpaperRenderFailure, WALLPAPER_PREPARATION_BYTES,
     };
     use tairix_sandbox::rt::{
         serve_stdio, worker_role, RtLauncher, RtSessionChannel, SessionMembers, WaitSetReaper,
@@ -272,7 +273,8 @@ mod program {
         WALLPAPER_STORE,
     };
     use tairix_window::{
-        app, Activation, AuthoriseFor, CallerIdentity, ClientRegion, DragConclusion, DragReport,
+        app::{self, ReadAhead},
+        Activation, AuthoriseFor, CallerIdentity, ClientRegion, DragConclusion, DragReport,
         EventSink, OpenEntry, PickedFile, WallpaperName, WindowServer, WINDOW_REPLY_MAX,
     };
     use tairix_wlanclient::trip::{
@@ -511,7 +513,7 @@ mod program {
 
     /// Every fixed wait-set token, which a pick's watch token stays clear of,
     /// no two alike.
-    const FIXED_TOKENS: [u64; 38] = [
+    const FIXED_TOKENS: [u64; 39] = [
         SEAT_TOKEN,
         WINDOW_TOKEN,
         CHILD_TOKEN,
@@ -550,6 +552,7 @@ mod program {
         WIRELESS_TOKEN,
         HELD_WRITES_TOKEN,
         FRAME_COPY_TOKEN,
+        PROGRAMS_TOKEN,
     ];
 
     const _: () = {
@@ -589,6 +592,10 @@ mod program {
     /// The wake of the thread that copies a window's picture out of the display's
     /// memory ([`FrameCopier`]).
     const FRAME_COPY_TOKEN: u64 = 49;
+
+    /// The wait-set token of the program reader's wake: the library or the
+    /// installed bundles were read.
+    const PROGRAMS_TOKEN: u64 = 50;
 
     /// The key the desktop's own capture notices go by, so each replaces the
     /// last rather than stacking.
@@ -2236,7 +2243,6 @@ mod program {
         wallpapers: alloc::sync::Arc<Wallpapers>,
         artworks: alloc::sync::Arc<Artworks>,
         publisher: alloc::sync::Arc<Publisher>,
-        catalogs: alloc::sync::Arc<Catalogs>,
     }
 
     impl Drop for WorkerGuard {
@@ -2245,7 +2251,6 @@ mod program {
             self.wallpapers.stop();
             self.artworks.stop();
             self.publisher.stop();
-            self.catalogs.stop();
         }
     }
 
@@ -2256,7 +2261,6 @@ mod program {
     /// Held for the session's life and detached at teardown; a `None` is a
     /// thread the kernel would not grant, whose desk is stopped so its work
     /// falls back to the serve loop.
-    #[derive(Default)]
     struct SessionWorkers {
         /// One wallpaper preparer per CPU; empty when the kernel granted none.
         wallpaper: Vec<tairix_rt::thread::JoinHandle<()>>,
@@ -2938,6 +2942,7 @@ mod program {
         wallpapers: Vec<WallpaperName>,
         cursor_sets: Vec<(tairix_theme::CursorSetId, tairix_cursor::CursorTheme)>,
         font_families: Vec<tairix_font::FamilyEntry>,
+        settings_installed: bool,
     }
 
     impl Stores {
@@ -2948,35 +2953,9 @@ mod program {
                 wallpapers: list_wallpaper_store(),
                 cursor_sets: load_cursor_sets(),
                 font_families: tairix_font::families(),
+                settings_installed: tairix_appstore::bundle_of_entry(SETTINGS_RUN_PATH)
+                    .is_some_and(|bundle| is_installed(&VfsFileReader, bundle)),
             }
-        }
-    }
-
-    /// The stores, being read while the rest of the desktop is made.
-    struct StoresRead(Option<tairix_rt::thread::JoinHandle<Stores>>);
-
-    impl StoresRead {
-        fn begin() -> Self {
-            match tairix_rt::thread::Thread::spawn(Stores::read) {
-                Ok(reading) => Self(Some(reading)),
-                Err(reason) => {
-                    app::report(
-                        APP_NAME,
-                        format_args!(
-                            "no thread to read the system's stores ({reason:?}); the desktop waits for them"
-                        ),
-                    );
-                    Self(None)
-                }
-            }
-        }
-
-        /// What they hold, waiting for what is not in yet; read here where no
-        /// thread was to be had, or it ended early.
-        fn finish(self) -> Stores {
-            self.0
-                .and_then(|reading| reading.join().ok())
-                .unwrap_or_else(Stores::read)
         }
     }
 
@@ -3071,23 +3050,39 @@ mod program {
         if !worker_wake.is_armed() {
             io::write_stderr_line(
                 "desktop: no worker wake pipe; directory listings, icon artwork, the wallpaper, \
-                 the program catalogue, settings publishing, and opening files all happen on \
-                 the serve loop",
+                 settings publishing, and opening files all happen on the serve loop",
             );
         }
-        // The program catalogue is asked for before anything else: a manifest for
-        // every installed bundle, it is the longest read there is and nothing
-        // drawn first waits on it.
-        let catalogs = alloc::sync::Arc::new(Catalogs::new(alloc::sync::Arc::clone(&worker_wake)));
-        let scanner = worker_wake.is_armed().then(|| {
-            let served = alloc::sync::Arc::clone(&catalogs);
-            spawn_worker("program catalogue", move || served.serve())
-        });
-        if scanner.flatten().is_none() {
-            catalogs.stop();
+        // The installed bundles are asked for before anything else: a manifest for
+        // every one, it is the longest read there is and nothing drawn first waits
+        // on it.
+        let program_reads: alloc::sync::Arc<ProgramWorker> = match Worker::queued(
+            read_programs,
+            (),
+            tairix_rt::sync::WorkerWake::create(),
+            PROGRAM_READS,
+        ) {
+            Ok(worker) => alloc::sync::Arc::new(worker),
+            Err(_) => {
+                return app::fail(
+                    APP_NAME,
+                    EXIT_WAIT_FAILED,
+                    "no memory for the program reader",
+                );
+            }
+        };
+        if let Err(reason) = Worker::start(&program_reads) {
+            app::report(
+                APP_NAME,
+                format_args!(
+                    "no program reader thread ({reason:?}); the installed programs are read on \
+                     the serve loop"
+                ),
+            );
         }
-        let library = catalogs.submit();
-        let stores = StoresRead::begin();
+        let _program_reads_guard = tairix_rt::work::WorkerGuard::new(&program_reads);
+        let _ = ask_programs(&program_reads, ProgramRead::Installed);
+        let stores = ReadAhead::begin(APP_NAME, "the system's stores", Stores::read);
 
         // Bind the fast-user-switching wake mailbox before the first frame,
         // so a session is resumable from the moment it can be switched away
@@ -3146,6 +3141,31 @@ mod program {
         let Some(mut frame_bytes) = frame_len(&mode) else {
             return app::fail(APP_NAME, EXIT_BAD_MODE, "queried mode is zero-sized");
         };
+
+        // The wallpaper takes longer than all else the first frame is drawn from,
+        // so it is asked for as soon as the settings naming it are in. The library
+        // is among what is waited for: a desktop shown before it is one whose
+        // launcher lists nothing.
+        let wallpapers =
+            alloc::sync::Arc::new(Wallpapers::new(alloc::sync::Arc::clone(&worker_wake)));
+        let settings = ReadAhead::begin(APP_NAME, "the desktop's settings and library", {
+            let wallpapers = alloc::sync::Arc::clone(&wallpapers);
+            move || {
+                let loaded = load_pinboard(&mut RtHost);
+                wallpapers.foresee(&loaded.settings, mode);
+                (loaded, load_library(&mut VfsFileReader, &mut RtHost))
+            }
+        });
+        let cpus = tairix_procinfo::cpu_info(&IpcTransport).ok();
+        let online = tairix_procinfo::online_count(cpus.as_deref());
+        let preparers = if worker_wake.is_armed() {
+            spawn_preparers(&wallpapers, online)
+        } else {
+            Vec::new()
+        };
+        if preparers.is_empty() {
+            wallpapers.stop();
+        }
 
         // --- Desktop bring-up: the shell, the compositor over the active
         // theme's desktop colour, and the two live seat input sources with
@@ -3214,8 +3234,6 @@ mod program {
             );
         };
         compositor.set_refresh_rate(refresh);
-        let cpus = tairix_procinfo::cpu_info(&IpcTransport).ok();
-        let online = tairix_procinfo::online_count(cpus.as_deref());
         compositor.set_job_runner(composite_pool(online));
         let screen = Rect::new(0, 0, mode.width_px, mode.height_px);
         let Ok(mut pointer) = DeviceInputSource::new(
@@ -3261,8 +3279,6 @@ mod program {
             alloc::sync::Arc::clone(&worker_wake),
             keys.unwrap_or(tairix_hash::BuildSipHash13::UNKEYED),
         ));
-        let wallpapers =
-            alloc::sync::Arc::new(Wallpapers::new(alloc::sync::Arc::clone(&worker_wake)));
         let listings = alloc::sync::Arc::new(Listings::new(
             alloc::sync::Arc::clone(&worker_wake),
             set,
@@ -3276,27 +3292,24 @@ mod program {
         // One worker per kind of work, spawned only where there is a wake to
         // deliver through. Each handle is held for the session's life; the
         // worker's own `Arc` keeps its desk alive either way.
-        let workers = if worker_wake.is_armed() {
-            SessionWorkers {
-                wallpaper: spawn_preparers(&wallpapers, online),
-                publish: {
-                    let served = alloc::sync::Arc::clone(&publisher);
-                    spawn_worker("settings", move || served.serve())
-                },
-            }
-        } else {
-            SessionWorkers::default()
+        let publishing = worker_wake.is_armed().then(|| {
+            let served = alloc::sync::Arc::clone(&publisher);
+            spawn_worker("settings", move || served.serve())
+        });
+        let workers = SessionWorkers {
+            wallpaper: preparers,
+            publish: publishing.flatten(),
         };
         // With no worker there is nobody to answer a recorded request, so the
         // desk is stopped and that work happens on this task instead.
         if !(worker_wake.is_armed() && listings.start()) {
             listings.alone();
         }
-        if workers.wallpaper.is_empty() {
-            wallpapers.stop();
-        }
-        let preparers = workers.wallpaper.len();
-        wallpapers.adopt_band(preparers, memory_total, tairix_rt::pressure::gauge().band());
+        wallpapers.adopt_band(
+            workers.wallpaper.len(),
+            memory_total,
+            tairix_rt::pressure::gauge().band(),
+        );
         // The artwork's readers come and go as the volumes its pictures are on
         // need them; with none the decode happens on this task.
         let artwork_readers = keys.is_some() && worker_wake.is_armed() && artworks.start();
@@ -3539,6 +3552,7 @@ mod program {
             wallpapers: wallpaper_catalog,
             cursor_sets,
             font_families,
+            settings_installed,
         } = stores.finish();
         let cursor_set_names: Vec<tairix_window::CursorSetName> = cursor_sets
             .iter()
@@ -3547,6 +3561,7 @@ mod program {
         shell.set_cursors(cursor_sets, &mut compositor);
         // Before the stored text choice is resolved against them.
         shell.session_mut().set_font_families(font_families);
+        shell.set_settings_installed(settings_installed);
         let mut clipboard =
             tairix_desktop_session::clipboard::SessionClipboard::new(RtPayloadRegions);
         let mut documents_asks: Vec<DocumentsAsk> = Vec::new();
@@ -3564,7 +3579,6 @@ mod program {
             wallpapers: alloc::sync::Arc::clone(&wallpapers),
             artworks: alloc::sync::Arc::clone(&artworks),
             publisher: alloc::sync::Arc::clone(&publisher),
-            catalogs: alloc::sync::Arc::clone(&catalogs),
         };
 
         // The desktop's icon artwork — the shipped `/System/Graphics` masters
@@ -3588,13 +3602,14 @@ mod program {
             )));
         }
 
-        // Read here where there was no worker to: a layer or manifest that cannot
-        // be used is reported loudly and contributes nothing, so the desktop comes
-        // up with a calm empty library rather than dying over a settings file.
+        // A layer or manifest that cannot be used is reported loudly and
+        // contributes nothing, so the desktop comes up with a calm empty library
+        // rather than dying over a settings file.
+        let (pinboard_settings, library) = settings.finish();
         let mut programs = Programs::new();
-        if let Some(loaded) = library {
-            adopt_programs(loaded, &mut shell, &mut compositor, &mut programs);
-        }
+        adopt_library(library, &mut shell, &programs);
+        // Landed already where it was read here for want of a worker.
+        adopt_programs(&program_reads, &mut shell, &mut compositor, &mut programs);
 
         // The icon bar's application strip: one slot per running
         // application, resolved from the bundle the kernel attested owns
@@ -3648,7 +3663,8 @@ mod program {
             );
         }
         let _zone_guard = tairix_rt::work::WorkerGuard::new(&zone_worker);
-        let mut pinboard = load_pinboard(
+        let mut pinboard = adopt_pinboard(
+            pinboard_settings,
             &mut desktop,
             &mut shell,
             &mut compositor,
@@ -4223,6 +4239,11 @@ mod program {
                 held_writes.wake().read_end(),
                 HELD_WRITES_TOKEN,
                 "held-writes wake wait refused",
+            ),
+            (
+                program_reads.wake().read_end(),
+                PROGRAMS_TOKEN,
+                "program reader wake wait refused",
             ),
         ] {
             if let Some(read) = read {
@@ -4906,7 +4927,7 @@ mod program {
                         pinboard: &mut pinboard,
                         wallpapers: &wallpapers,
                         publisher: &publisher,
-                        catalogs: &catalogs,
+                        program_reads: &program_reads,
                         files: &listings,
                         desktop: &mut desktop,
                         launched: &mut launched,
@@ -5288,7 +5309,7 @@ mod program {
                                 asks: &mut riscos_asks,
                                 home: riscos_home.as_deref(),
                             },
-                            manifests: &programs.bundles,
+                            manifests: programs.bundles(),
                         };
                         server.serve(
                             &mut bridge,
@@ -5322,7 +5343,7 @@ mod program {
                         &mut shell,
                         &mut compositor,
                         &mut windows,
-                        &programs.bundles,
+                        programs.bundles(),
                         |owner| identity.app_of(owner),
                     );
                     // A present replacing a frame not yet shown is answered
@@ -5680,7 +5701,7 @@ mod program {
                             authorise: None,
                             documents: &mut NoDocuments,
                             riscos: &mut NoRiscOs::default(),
-                            manifests: &programs.bundles,
+                            manifests: programs.bundles(),
                         };
                         server.client_exited(&mut bridge, client);
                         if focused.is_some_and(|id| server.owner_of(id).is_none()) {
@@ -5729,9 +5750,6 @@ mod program {
                         report_saver_end(&end);
                     }
                 }
-                if let Some(loaded) = catalogs.collect() {
-                    adopt_programs(loaded, &mut shell, &mut compositor, &mut programs);
-                }
                 // A listing landing and what the folder's watch reported change
                 // the icon cells they touch and nothing behind them.
                 let mut cells = damage::sink();
@@ -5746,6 +5764,7 @@ mod program {
                     tairix_rt::clock_get(),
                 );
                 if papered {
+                    fade.papered(tairix_rt::clock_get());
                     fade.set_awaiting_backdrop(!shell.backdrop_settled());
                 }
                 // The batch names which decodes came back, so each surface
@@ -5761,7 +5780,7 @@ mod program {
                         &server,
                         &windows,
                         &identity,
-                        &programs.bundles,
+                        programs.bundles(),
                     );
                     // The monitor draws these same applications against its
                     // task rows, and the bundle each runs is a fact only this
@@ -5773,7 +5792,7 @@ mod program {
                         &mut shell,
                         &mut compositor,
                         &mut windows,
-                        &programs.bundles,
+                        programs.bundles(),
                         |owner| identity.app_of(owner),
                     );
                     shell.present_icon_artwork(&mut compositor, &arted);
@@ -5958,7 +5977,7 @@ mod program {
                 // nobody can see.
                 if tairix_procinfo::pressure::refresh() {
                     wallpapers.adopt_band(
-                        preparers,
+                        workers.wallpaper.len(),
                         memory_total,
                         tairix_rt::pressure::gauge().band(),
                     );
@@ -6059,6 +6078,33 @@ mod program {
                     &mut shell,
                     &mut compositor,
                 );
+            } else if token == PROGRAMS_TOKEN {
+                program_reads.wake().drain();
+                adopt_programs(&program_reads, &mut shell, &mut compositor, &mut programs);
+                // What came before the walk waited for it: a window for its
+                // application's icon, a program opened from the library.
+                resolve_window_identities(
+                    &mut shell,
+                    &mut compositor,
+                    &mut windows,
+                    programs.bundles(),
+                    |owner| identity.app_of(owner),
+                );
+                for entry in programs.take_opened() {
+                    launch_library_entry(
+                        &mut shell,
+                        &mut compositor,
+                        &entry,
+                        &mut LaunchCtx {
+                            launched: &mut launched,
+                            apps: &apps.service,
+                            server: &mut server,
+                            sink: &mut sink,
+                            windows: &windows,
+                            identity: &identity,
+                        },
+                    );
+                }
             } else if token == HELD_WRITES_TOKEN {
                 held_writes.wake().drain();
                 serve_held(
@@ -6180,7 +6226,7 @@ mod program {
                                 authorise: None,
                                 documents: &mut NoDocuments,
                                 riscos: &mut NoRiscOs::default(),
-                                manifests: &programs.bundles,
+                                manifests: programs.bundles(),
                             };
                             server.client_exited(&mut bridge, client);
                             if focused.is_some_and(|id| server.owner_of(id).is_none()) {
@@ -6566,7 +6612,7 @@ mod program {
                     &mut keyboard,
                     &mut SessionRoute {
                         publisher: &publisher,
-                        catalogs: &catalogs,
+                        program_reads: &program_reads,
                         files: &listings,
                         pinboard: &mut pinboard,
                         wallpapers: &wallpapers,
@@ -6715,7 +6761,7 @@ mod program {
                     &server,
                     &windows,
                     &identity,
-                    &programs.bundles,
+                    programs.bundles(),
                 );
                 owner_bundles.publish(switchboard_pid, &apps.strip, &mut RtSwitchboardMailbox);
                 // A menu of an application that has left the bar, and its
@@ -6815,7 +6861,7 @@ mod program {
                             {
                                 library_opened(
                                     &memory.launcher,
-                                    &catalogs,
+                                    &program_reads,
                                     (&mut shell, &mut compositor),
                                     &mut programs,
                                 );
@@ -6957,62 +7003,6 @@ mod program {
         moved: bool,
     }
 
-    /// What the installed programs let the desktop resolve: the file types
-    /// each opens, and the bundle directory each kernel-attested application
-    /// identity names.
-    ///
-    /// One value rather than two because one scan produces both, so a click
-    /// can never resolve a bundle against a scan the identities did not come
-    /// from.
-    struct Programs {
-        associations: alloc::vec::Vec<AppAssociation>,
-        bundles: BundleIndex,
-        /// Set when a scan replaced the index. The app strip drains it, so a
-        /// slot that took the neutral label while the first scan was still
-        /// running adopts its real identity the moment the index lands —
-        /// requested, never waited for.
-        adopted: bool,
-        /// Whether a scan has landed: until one has, no installed program is
-        /// known.
-        landed: bool,
-    }
-
-    impl Programs {
-        fn new() -> Self {
-            Self {
-                associations: alloc::vec::Vec::new(),
-                bundles: BundleIndex::new(),
-                adopted: false,
-                landed: false,
-            }
-        }
-
-        /// Take the adoption latch.
-        fn take_adopted(&mut self) -> bool {
-            core::mem::take(&mut self.adopted)
-        }
-
-        /// What each installed application opens, once a scan has landed.
-        fn known(&self) -> Option<&[AppAssociation]> {
-            self.landed.then_some(self.associations.as_slice())
-        }
-
-        /// What the installed bundle at `bundle` declares, when it is known.
-        fn association(&self, bundle: &str) -> Option<&AppAssociation> {
-            self.associations
-                .iter()
-                .find(|association| association.bundle_path() == bundle)
-        }
-
-        /// What the one installed bundle the kernel attests `app` runs
-        /// declares, when there is exactly one.
-        fn of_app(&self, app: &tairix_abi::AppIdentity) -> Option<&AppAssociation> {
-            self.bundles
-                .path_of(app)
-                .and_then(|bundle| self.association(bundle))
-        }
-    }
-
     /// The serve loop's side of the documents folder: the folder each
     /// installed manifest names, and the requests accepted while serving,
     /// for the file worker.
@@ -7046,7 +7036,7 @@ mod program {
 
     impl RiscOsHost for RiscOsDesk<'_> {
         fn ready(&self) -> bool {
-            self.programs.landed
+            self.programs.known().is_some()
         }
 
         fn handler(&self, bundle: &str) -> Option<Handler> {
@@ -7056,7 +7046,7 @@ mod program {
         fn is_file_surface(&self, app: &tairix_abi::AppIdentity) -> bool {
             let files = tairix_appstore::bundle_of_entry(FILES_RUN_PATH);
             self.programs
-                .bundles
+                .bundles()
                 .path_of(app)
                 .is_some_and(|bundle| Some(bundle) == files)
         }
@@ -7255,11 +7245,13 @@ mod program {
         launch: &mut LaunchCtx<'_>,
         (shell, compositor, desktop): (&mut DesktopShell, &mut Compositor, &mut Desktop<S>),
     ) {
-        let handler = programs.associations.iter().find_map(Handler::of);
-        let runs = match (&handler, programs.landed) {
-            (_, false) => Runs::Unknown,
-            (None, true) => Runs::Nothing,
-            (Some(handler), true) => Runs::By(Runner {
+        let handler = programs
+            .known()
+            .map(|known| known.iter().find_map(Handler::of));
+        let runs = match &handler {
+            None => Runs::Unknown,
+            Some(None) => Runs::Nothing,
+            Some(Some(handler)) => Runs::By(Runner {
                 handler,
                 running: launch.apps.resident(&handler.bundle),
                 activation: Activation::Granted {
@@ -7492,7 +7484,8 @@ mod program {
                             if self.desk.lock().plan_backdrop(planned) {
                                 self.work.notify_one();
                             }
-                        });
+                        })
+                        .map(Paper::new);
                         self.delivered(|desk| desk.deliver(source, outcome))
                     }
                     WallpaperJob::Slide(source) => {
@@ -7593,6 +7586,17 @@ mod program {
             self.desk.lock().forget_slides();
         }
 
+        /// Have a preparer begin the wallpaper a desktop with `settings` will ask
+        /// for on an output running `mode`, before there is a desktop to ask.
+        fn foresee(&self, settings: &DesktopSettings, mode: DisplayMode) {
+            let output = (mode.width_px, mode.height_px);
+            let wanted = WallpaperSource::foreseen(settings, output);
+            let mut desk = self.desk.lock();
+            if matches!(desk.take(&wanted), Prepared::Pending) {
+                self.work.notify_one();
+            }
+        }
+
         /// Record `source` as wanted and wake a preparer.
         ///
         /// With no preparer to answer it the picture is prepared on the calling
@@ -7611,20 +7615,13 @@ mod program {
             let Some(prepared) = deferred else {
                 if source.image_path().is_none() {
                     return Prepared::Ready {
-                        surface: None,
+                        paper: None,
                         refusal: None,
                     };
                 }
-                return match prepare_wallpaper_surface(&mut own.borrow_mut(), source, |_| {}) {
-                    Ok(surface) => Prepared::Ready {
-                        surface: Some(surface),
-                        refusal: None,
-                    },
-                    Err(refusal) => Prepared::Ready {
-                        surface: None,
-                        refusal: Some(refusal),
-                    },
-                };
+                return prepare_wallpaper_surface(&mut own.borrow_mut(), source, |_| {})
+                    .map(Paper::new)
+                    .into();
             };
             if matches!(prepared, Prepared::Pending) {
                 self.work.notify_one();
@@ -7660,29 +7657,34 @@ mod program {
             ));
         };
         let screen = (source.width, source.height);
-        let mut placed = tairix_util::fallible::filled(rgba_len(screen), 0u8).ok_or_else(|| {
+        let mut picture = Surface::new(source.width, source.height).ok_or_else(|| {
             alloc::format!("no memory to draw wallpaper {path}; using the backdrop colour")
         })?;
+        let mut filled = true;
         let geometry = RenderGeometry {
             screen,
             dest: screen,
             fit: source.fit,
         };
-        render_file_into(
+        render_file(
             sandbox,
             path,
             MAX_WALLPAPER_BYTES,
             geometry,
-            &mut placed,
             |cost| {
                 planned(cost.saturating_add(source.surface_bytes()));
                 true
+            },
+            |plan| {
+                plan.render_rows(|first_row, rows| {
+                    filled &= picture.write_rgba8_rows(first_row, rows);
+                })
             },
         )
         .map_err(|failure| {
             alloc::format!("wallpaper {path} {failure}; using the backdrop colour")
         })?;
-        Surface::from_rgba8(source.width, source.height, &placed).ok_or_else(|| {
+        filled.then_some(picture).ok_or_else(|| {
             alloc::format!("wallpaper {path} did not fill the screen; using the backdrop colour")
         })
     }
@@ -7802,11 +7804,18 @@ mod program {
             fit: PREVIEW_FIT,
         };
         let mut asked = None;
-        let rendered = render_file_into(sandbox, &job.path, job.bound, geometry, out, |planned| {
-            let answer = acquire(planned);
-            asked = Some((answer, planned));
-            answer == Acquisition::Granted
-        });
+        let rendered = render_file(
+            sandbox,
+            &job.path,
+            job.bound,
+            geometry,
+            |planned| {
+                let answer = acquire(planned);
+                asked = Some((answer, planned));
+                answer == Acquisition::Granted
+            },
+            |plan| plan.render_into(out),
+        );
         match (rendered, asked) {
             (Ok(()), _) => PreviewRun::Concluded(PreviewOutcome::Rendered),
             (Err(FileRenderFailure::Withheld), Some((Acquisition::Wait, planned))) => {
@@ -7864,11 +7873,6 @@ mod program {
         }
     }
 
-    /// The bytes a straight-alpha RGBA8 picture of `size` takes.
-    fn rgba_len(size: (u32, u32)) -> usize {
-        usize::try_from(u64::from(size.0) * u64::from(size.1) * 4).unwrap_or(usize::MAX)
-    }
-
     /// How a picture is drawn: the screen it models, the destination drawn,
     /// and how it is fitted.
     #[derive(Copy, Clone)]
@@ -7878,20 +7882,20 @@ mod program {
         fit: tairix_wallpaper::WallpaperFit,
     }
 
-    /// Draw the picture at `path`, at most `bound` bytes, as `geometry` says,
-    /// straight into `out`.
+    /// Have `draw` take the picture at `path`, at most `bound` bytes, drawn as
+    /// `geometry` says.
     ///
     /// The file is streamed to the worker a run at a time rather than held
     /// here. Once the worker has read its header, and before anything is
     /// decoded, `admit` is told what the render will hold and answers whether
     /// it may go on.
-    fn render_file_into<L: tairix_sandbox::Launcher, S: tairix_log::Sink>(
+    fn render_file<L: tairix_sandbox::Launcher, S: tairix_log::Sink>(
         sandbox: &mut ParserSandbox<L, S>,
         path: &str,
         bound: usize,
         geometry: RenderGeometry,
-        out: &mut [u8],
         admit: impl FnOnce(u64) -> bool,
+        draw: impl FnOnce(PlannedWallpaper<'_, L, S>) -> Result<(), WallpaperRenderFailure>,
     ) -> Result<(), FileRenderFailure> {
         let RenderGeometry { screen, dest, fit } = geometry;
         let file = tairix_rt::open(path.as_bytes())
@@ -7914,7 +7918,7 @@ mod program {
         if !admit(plan.peak_bytes()) {
             return Err(FileRenderFailure::Withheld);
         }
-        plan.render_into(out).map_err(FileRenderFailure::Render)
+        draw(plan).map_err(FileRenderFailure::Render)
     }
 
     /// The desktop's icon artwork, read and decoded off the serve loop by
@@ -9310,86 +9314,58 @@ mod program {
         }
     }
 
-    /// The program catalogue and the file associations its bundles declare,
-    /// read on a worker thread.
-    ///
-    /// Two configuration documents and then one `AppInfo` per catalogued
-    /// application: on a machine with a full program store that is far more
-    /// than a frame's worth of reads, and it used to happen on the very click
-    /// that opened the launcher. The popup now opens on the catalogue already
-    /// in hand and adopts the fresh one when it lands.
-    struct Catalogs {
-        desk: tairix_rt::sync::Mutex<tairix_util::defer::JobDesk<(), LoadedPrograms>>,
-        /// Signalled when a scan is submitted, and on teardown.
-        work: tairix_rt::sync::Condvar,
-        wake: alloc::sync::Arc<tairix_rt::sync::WorkerWake>,
+    /// What of the programs there are is to be read.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    enum ProgramRead {
+        /// The program library.
+        Library,
+        /// Every installed bundle's manifest.
+        Installed,
     }
 
-    impl Catalogs {
-        /// A desk with no worker yet.
-        fn new(wake: alloc::sync::Arc<tairix_rt::sync::WorkerWake>) -> Self {
-            Self {
-                desk: tairix_rt::sync::Mutex::new(tairix_util::defer::JobDesk::new()),
-                work: tairix_rt::sync::Condvar::new(),
-                wake,
+    /// What a read of them found.
+    enum ProgramsFound {
+        Library(LoadedLibrary),
+        Installed(InstalledPrograms),
+    }
+
+    /// The program reads asked for before a desktop has taken up any: one of
+    /// each waiting, and one of each done.
+    const PROGRAM_READS: usize = 4;
+
+    /// The thread that reads which programs there are. The installed bundles'
+    /// manifests are far more than a frame's worth of reads, and the library's
+    /// two documents are not, so each is a job of its own.
+    type ProgramWorker = Worker<
+        (),
+        ProgramRead,
+        ProgramsFound,
+        tairix_util::defer::JobQueue<ProgramRead, ProgramsFound>,
+    >;
+
+    fn read_programs((): &mut (), read: &mut ProgramRead) -> ProgramsFound {
+        match read {
+            ProgramRead::Library => {
+                ProgramsFound::Library(load_library(&mut VfsFileReader, &mut RtHost))
+            }
+            ProgramRead::Installed => {
+                ProgramsFound::Installed(load_installed(&VfsFileReader, home_dir().as_deref()))
             }
         }
+    }
 
-        /// One scanner's whole life: park until a scan is wanted, read the
-        /// stores and the manifests, deliver the snapshot, wake the session.
-        fn serve(&self) {
-            loop {
-                {
-                    let mut desk = self.desk.lock();
-                    loop {
-                        if desk.stopping() {
-                            return;
-                        }
-                        if desk.next_job().is_some() {
-                            break;
-                        }
-                        desk = self.work.wait(desk);
-                    }
-                }
-                // The reads, with no lock held.
-                let loaded = load_programs(&mut VfsFileReader, &mut RtHost, home_dir().as_deref());
-                if self.desk.lock().deliver(loaded) {
-                    self.wake.nudge();
-                }
-            }
-        }
-
-        /// Ask for a fresh scan, answering with the snapshot when there is no
-        /// scanner to do it elsewhere.
-        fn submit(&self) -> Option<LoadedPrograms> {
-            let submitted = {
-                let mut desk = self.desk.lock();
-                if desk.stopping() {
-                    drop(desk);
-                    return Some(load_programs(
-                        &mut VfsFileReader,
-                        &mut RtHost,
-                        home_dir().as_deref(),
-                    ));
-                }
-                desk.submit(())
-            };
-            if submitted.wake {
-                self.work.notify_one();
-            }
-            None
-        }
-
-        /// Take a landed scan, if one has.
-        fn collect(&self) -> Option<LoadedPrograms> {
-            self.desk.lock().collect()
-        }
-
-        /// Ask the worker to leave and wake it.
-        fn stop(&self) {
-            self.desk.lock().stop();
-            self.work.notify_all();
-        }
+    /// Ask for `read`, in place of one like it still waiting. Answers whether it
+    /// ran here, for want of a worker, and so has landed.
+    fn ask_programs(reads: &ProgramWorker, read: ProgramRead) -> bool {
+        reads.retain_waiting(|waiting| *waiting != read);
+        let asked = reads.submit_as(read, tairix_util::defer::Admit::BoundElseOwn);
+        asked.unwrap_or_else(|_| {
+            app::report(
+                APP_NAME,
+                "no memory to read which programs are installed; what is known of them stands",
+            );
+            false
+        })
     }
 
     /// The most filesystem calls the desktop holds for the user at once,
@@ -10617,6 +10593,16 @@ mod program {
             let _ = tairix_rt::fs_unlink(path.as_bytes(), tairix_abi::UnlinkFlags::empty());
         }
 
+        fn names(&mut self, path: &str, each: &mut dyn FnMut(&str)) {
+            let Ok(stream) = tairix_rt::read_dir_all(path.as_bytes()) else {
+                return;
+            };
+            tairix_abi::fs::DirEntries::new(&stream)
+                .map_while(Result::ok)
+                .filter_map(|entry| core::str::from_utf8(entry.name).ok())
+                .for_each(each);
+        }
+
         fn found(&mut self, path: &str) -> Option<Found> {
             let flags = tairix_abi::OpenFlags::READ.union(tairix_abi::OpenFlags::NO_FOLLOW);
             let stat = tairix_rt::File::open(path.as_bytes(), flags)
@@ -11380,7 +11366,7 @@ mod program {
         pinboard: &'a mut PinboardPanel,
         wallpapers: &'a Wallpapers,
         publisher: &'a Publisher,
-        catalogs: &'a Catalogs,
+        program_reads: &'a ProgramWorker,
         files: &'a Listings,
         desktop: &'a mut Desktop<S>,
         launched: &'a mut LaunchTable,
@@ -11396,7 +11382,7 @@ mod program {
     /// authority.
     struct SessionRoute<'a, S: DirectorySource, F: PickSources<S>> {
         publisher: &'a Publisher,
-        catalogs: &'a Catalogs,
+        program_reads: &'a ProgramWorker,
         files: &'a Listings,
         pinboard: &'a mut PinboardPanel,
         wallpapers: &'a Wallpapers,
@@ -11599,7 +11585,7 @@ mod program {
             let routed = route_outcome(
                 outcome,
                 key,
-                self.catalogs,
+                self.program_reads,
                 (self.files, self.desktop),
                 self.focused,
                 seat.shell,
@@ -11668,7 +11654,7 @@ mod program {
                     pinboard: self.pinboard,
                     wallpapers: self.wallpapers,
                     publisher: self.publisher,
-                    catalogs: self.catalogs,
+                    program_reads: self.program_reads,
                     files: self.files,
                     desktop: self.desktop,
                     launched: self.launched,
@@ -11976,7 +11962,7 @@ mod program {
         /// nothing can vouch for.
         fn slot_answer(&self, slot: usize, items: &DragItems) -> Option<SlotAnswer> {
             let bundle = self.apps.strip.get(slot)?.bundle.as_deref()?;
-            let app = self.programs.bundles.identity_of(bundle)?;
+            let app = self.programs.bundles().identity_of(bundle)?;
             SlotAnswer::of(&app.name, bundle, self.programs.association(bundle), items)
         }
 
@@ -12297,7 +12283,7 @@ mod program {
         }
     }
 
-    /// Load the user's pinboard settings into `desktop` (reporting an
+    /// Put the user's pinboard settings `loaded` into `desktop` (reporting an
     /// unusable store loudly) and answer with the session's pinboard state
     /// over the production file seams and `sandbox`. `publisher` publishes
     /// over what was loaded only once the store has been read.
@@ -12308,14 +12294,14 @@ mod program {
     /// a desktop that came up in the default appearance because nothing read
     /// its own `appearance` key would be showing a setting the user did not
     /// choose.
-    fn load_pinboard<S: DirectorySource>(
+    fn adopt_pinboard<S: DirectorySource>(
+        loaded: LoadedPinboard,
         desktop: &mut Desktop<S>,
         shell: &mut DesktopShell,
         compositor: &mut Compositor,
         publisher: &Publisher,
         sandbox: SharedSandbox,
     ) -> PinboardPanel {
-        let loaded = read_pinboard_store(&mut RtHost);
         for warning in &loaded.warnings {
             app::report_line(warning);
         }
@@ -12388,7 +12374,7 @@ mod program {
         }
         match wallpapers.request(&wanted, &pinboard.sandbox) {
             Prepared::Pending => false,
-            Prepared::Ready { surface, refusal } => {
+            Prepared::Ready { paper, refusal } => {
                 // Stated here, on the serve loop's own thread, so a worker's
                 // diagnosis cannot interleave with anything else reaching
                 // `stderr`.
@@ -12396,7 +12382,7 @@ mod program {
                     app::report(APP_NAME, reason);
                 }
                 pinboard.prepared = Some(wanted);
-                shell.set_wallpaper(surface, desktop.settings().backdrop, now_ns);
+                shell.set_wallpaper(paper, desktop.settings().backdrop, now_ns);
                 true
             }
         }
@@ -12717,7 +12703,7 @@ mod program {
         // installed too, so a program installed since bring-up can open a
         // document from here without the library popup being opened first.
         if refresh {
-            request_programs(desk.catalogs, shell, compositor, desk.programs);
+            reread_programs(desk.program_reads, shell, compositor, desk.programs);
         }
         if acted.rearranged || applied == Ok(true) {
             shell.present_desktop(compositor, desk.desktop);
@@ -13072,7 +13058,7 @@ mod program {
     fn route_outcome<S: DirectorySource, F: PickSources<S>>(
         outcome: Timed<tairix_desktop_session::ShellOutcome>,
         key: Option<KeyInput>,
-        catalogs: &Catalogs,
+        program_reads: &ProgramWorker,
         (files, desktop): (&Listings, &mut Desktop<S>),
         focused: &mut Option<u64>,
         shell: &mut DesktopShell,
@@ -13889,19 +13875,21 @@ mod program {
                 // popup was handed and spawn its `Run` binary: admitted
                 // immediately, loaded on its own task, refusal reported
                 // (synchronously here or by the reap), desktop carries on.
-                launch_library_entry(
-                    shell,
-                    compositor,
-                    &entry,
-                    &mut LaunchCtx {
-                        launched,
-                        apps: &apps.service,
-                        server,
-                        sink,
-                        windows,
-                        identity,
-                    },
-                );
+                if let Some(entry) = programs.open(entry) {
+                    launch_library_entry(
+                        shell,
+                        compositor,
+                        &entry,
+                        &mut LaunchCtx {
+                            launched,
+                            apps: &apps.service,
+                            server,
+                            sink,
+                            windows,
+                            identity,
+                        },
+                    );
+                }
             }
             ShellOutcome::Taskbar(TaskbarResponse::LibraryLaunchElevated { entry }) => {
                 // As the clock's *Set Date & Time…*: the session asks for an
@@ -13910,7 +13898,8 @@ mod program {
                 let catalog = shell.session().taskbar().library().catalog();
                 match catalogued(catalog, &entry) {
                     Ok(chosen) => {
-                        let Some(attested) = programs.bundles.identity_of(chosen.bundle().as_str())
+                        let Some(attested) =
+                            programs.bundles().identity_of(chosen.bundle().as_str())
                         else {
                             app::report(
                                 APP_NAME,
@@ -13955,7 +13944,7 @@ mod program {
                 );
             }
             ShellOutcome::Taskbar(TaskbarResponse::OpenLibrary) => {
-                library_opened(memory, catalogs, (shell, compositor), programs);
+                library_opened(memory, program_reads, (shell, compositor), programs);
             }
             ShellOutcome::Taskbar(TaskbarResponse::AppDefault { app }) => {
                 // The application declared that it handles the primary click
@@ -14163,7 +14152,7 @@ mod program {
                 // while it is open raises it rather than starting a second
                 // elevated copy.
                 let open = bundle.and_then(|bundle| {
-                    window_of_bundle(bundle, server, windows, identity, &programs.bundles)
+                    window_of_bundle(bundle, server, windows, identity, programs.bundles())
                 });
                 if open.is_some_and(|wm| shell.raise_window(compositor, wm)) {
                     return Routed::Continue;
@@ -15406,38 +15395,54 @@ mod program {
         shell.tasks().window_for(task)
     }
 
-    /// Adopt a program-catalogue snapshot: state whatever could not be used,
-    /// hand the catalog to the taskbar's popup, warm its icon artwork, and
-    /// replace the file-type associations.
-    ///
-    /// The catalog and the associations arrive together because the
-    /// associations are read from the bundles that very catalog names, so a
-    /// click can never resolve a bundle against a catalog it was not read
-    /// from.
+    /// Take up every program read that has landed, showing an open launcher what
+    /// changed and warming the icons of the programs it lists.
     fn adopt_programs(
-        loaded: LoadedPrograms,
+        reads: &ProgramWorker,
         shell: &mut DesktopShell,
         compositor: &mut Compositor,
         programs: &mut Programs,
     ) {
-        for warning in &loaded.warnings {
+        let mut landed = false;
+        while let Some(found) = reads.collect() {
+            landed = true;
+            match found {
+                ProgramsFound::Library(library) => adopt_library(library, shell, programs),
+                ProgramsFound::Installed(installed) => adopt_installed(installed, shell, programs),
+            }
+        }
+        if landed {
+            shell.present(compositor);
+            shell.warm_icon_artwork(compositor);
+        }
+    }
+
+    /// Hand the program library to the bar, stating whatever of it could not be
+    /// used.
+    fn adopt_library(library: LoadedLibrary, shell: &mut DesktopShell, programs: &Programs) {
+        for warning in &library.warnings {
             app::report_line(warning);
         }
-        // Read in the same scan as the catalog, so a program's stated purpose
-        // can never be another bundle's.
-        shell.set_library_facts(loaded.bundles.library_facts(&loaded.catalog));
-        shell.set_library(compositor, loaded.catalog);
-        shell.warm_icon_artwork(compositor);
-        programs.associations = loaded.associations;
-        // Latched only on a real change, so the strip is re-resolved when an
-        // identity actually became knowable rather than once per rescan.
-        programs.adopted |= programs.bundles != loaded.bundles;
-        programs.bundles = loaded.bundles;
-        programs.landed = true;
-        shell.set_settings_installed(
-            tairix_appstore::bundle_of_entry(SETTINGS_RUN_PATH)
-                .is_some_and(|bundle| programs.bundles.holds(bundle)),
-        );
+        let taskbar = shell.session_mut().taskbar_mut();
+        taskbar.set_library_facts(programs.bundles().library_facts(&library.catalog));
+        taskbar.set_library_catalog(library.catalog);
+    }
+
+    /// Take up what the installed bundles' manifests declare, and hand the bar
+    /// the facts the library states of its programs.
+    fn adopt_installed(
+        installed: InstalledPrograms,
+        shell: &mut DesktopShell,
+        programs: &mut Programs,
+    ) {
+        if let Some(warning) = programs.adopt(installed) {
+            app::report_line(&warning);
+        }
+        let taskbar = shell.session_mut().taskbar_mut();
+        let facts = programs
+            .bundles()
+            .library_facts(taskbar.library().catalog());
+        taskbar.set_library_facts(facts);
     }
 
     /// The launcher opened, from its button or a lone tap of Meta: its shelf is
@@ -15445,29 +15450,31 @@ mod program {
     /// asked to be re-read so an edit made through `applib`, or a fresh
     /// install, shows without restarting the session.
     ///
-    /// The popup opens on the catalogue already in hand and adopts the fresh
-    /// one when it lands: two documents and a manifest per installed program
-    /// are far more than a frame's worth of reads.
+    /// The popup opens on what is already in hand and takes up what changed when
+    /// it lands.
     fn library_opened(
         memory: &LauncherMemory,
-        catalogs: &Catalogs,
+        program_reads: &ProgramWorker,
         (shell, compositor): (&mut DesktopShell, &mut Compositor),
         programs: &mut Programs,
     ) {
         shell.set_library_shelf(compositor, memory.shelf(launcher_now()));
-        request_programs(catalogs, shell, compositor, programs);
+        reread_programs(program_reads, shell, compositor, programs);
     }
 
-    /// Ask for a fresh program catalogue, adopting it at once when there is no
-    /// scanner to read it elsewhere.
-    fn request_programs(
-        catalogs: &Catalogs,
+    /// Ask for the library and the installed bundles to be read again, the
+    /// library first as it is the sooner read, taking up at once what ran here for
+    /// want of a worker.
+    fn reread_programs(
+        program_reads: &ProgramWorker,
         shell: &mut DesktopShell,
         compositor: &mut Compositor,
         programs: &mut Programs,
     ) {
-        if let Some(loaded) = catalogs.submit() {
-            adopt_programs(loaded, shell, compositor, programs);
+        let landed = [ProgramRead::Library, ProgramRead::Installed]
+            .map(|read| ask_programs(program_reads, read));
+        if landed.contains(&true) {
+            adopt_programs(program_reads, shell, compositor, programs);
         }
     }
 

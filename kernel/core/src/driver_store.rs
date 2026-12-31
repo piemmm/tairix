@@ -4,10 +4,10 @@
 //!
 //! TAIRiX does not ship a compiled-in list of *which* drivers exist: the discovered driver set is found at runtime by
 //! scanning the installed signed bundles under `/System/Drivers/` and
-//! reading each bundle's manifest bind table. [`enumerate_driver_store`]
+//! reading each bundle's manifest bind table. [`StoreWalk`]
 //! is the kernel's half of that scan — the *path enumeration* that turns
-//! the on-disk store tree into the list of bundle image paths the
-//! user-space driver-store scan (`tairix_drvhost::store::scan_store`)
+//! the on-disk store tree, a folder at a time, into the bundle image paths the
+//! driver-store scan (`tairix_drvhost::store`)
 //! reads, bind-decodes, and hands to the `devmgr` autoloader.
 //!
 //! It mirrors [`crate::users::load_users_db`]: given the live
@@ -51,6 +51,7 @@ use alloc::vec::Vec;
 use tairix_abi::appinfo::BundleEntry;
 use tairix_abi::driver::filesystem::{DirVisit, FilesystemRead, FilesystemSecurity, NodeKind};
 use tairix_abi::driver::firmware::FIRMWARE_DIR;
+use tairix_abi::driver_store::is_first_folder;
 use tairix_abi::Errno;
 use tairix_caps::CapabilitySet;
 use tairix_kernel_sec::{GroupId, UserId};
@@ -95,80 +96,156 @@ pub const MAX_STORE_DEPTH: usize = 8;
 /// than allowed to grow the scan without limit.
 pub const MAX_STORE_DRIVERS: usize = 256;
 
-/// Enumerate the signed-driver store rooted at `store_root` on the mounted
-/// volume `fs`, returning the image path of every driver bundle found.
+/// A walk of the signed-driver store a folder at a time, those the boot goes on
+/// from [first](is_first_folder), so that what they hold is known before the whole
+/// store has been read.
 ///
-/// `store_root` is the store's path **relative to the root of `fs`** — the
-/// global [`DRIVER_STORE_PATH`] on a whole-root volume, or
-/// [`SYSTEM_VOLUME_STORE_PATH`] on a dedicated `/System` volume (design B).
-///
-/// The returned paths are absolute and rooted at `store_root`, in the
-/// driver's on-disk enumeration order. Each is understood verbatim by the
-/// user-space scan (`tairix_drvhost::store::scan_store`, which reads and
-/// bind-decodes the bundle) and by the load gate
-/// (`tairix_drvhost::Host::load`, which verifies it). This function does
-/// none of that — it only finds the paths.
-///
-/// A single [`AuditEvent::DriverStoreScanned`] record is emitted with the
-/// count of paths found and the count of entries skipped fail-closed. The scan never errors: a missing store, an
-/// unreadable sub-directory, or a malformed entry all simply contribute
-/// fewer paths.
-#[must_use]
-pub fn enumerate_driver_store<F>(fs: &mut F, store_root: &str, audit: &dyn Sink) -> Vec<String>
-where
-    F: FilesystemRead + FilesystemSecurity + ?Sized,
-{
-    let mut drivers: Vec<String> = Vec::new();
-    let mut skipped: usize = 0;
-
-    match crate::fs::root_backed_vfs() {
-        Ok(vfs) => {
-            let caps = CapabilitySet::empty();
-            let cred = bootstrap_credentials(&caps);
-            walk_dir(&vfs, &cred, fs, store_root, 0, &mut drivers, &mut skipped);
-        }
-        // The private root mount could not be built; nothing to scan. The
-        // walk is fail-closed, so this surfaces as an
-        // empty store rather than a panic.
-        Err(_) => skipped += 1,
-    }
-
-    audit_scan(audit, store_root, drivers.len(), skipped);
-    drivers
+/// It finds the image path of every driver bundle and does nothing else with one.
+/// Each path is understood verbatim by the scan (`tairix_drvhost::store`), which
+/// reads and bind-decodes the bundle, and by the load gate
+/// (`tairix_drvhost::Host::load`), which verifies it. The walk never errors: a
+/// missing store, an unreadable directory, or a malformed entry all simply
+/// contribute fewer paths.
+pub struct StoreWalk {
+    store_root: String,
+    /// The volume's private view; nothing where it could not be had, and then no
+    /// folder is.
+    vfs: Option<Vfs>,
+    /// The folders still to walk, the next one last.
+    folders: Vec<String>,
+    /// How many of those are read first.
+    first: usize,
+    drivers: usize,
+    skipped: usize,
 }
 
-/// Recursively collect the regular-file image paths under the directory at
-/// `dir`, descending into sub-directories up to [`MAX_STORE_DEPTH`].
+impl StoreWalk {
+    /// The walk of the store at `store_root` on the mounted volume `fs`, its
+    /// folders found.
+    ///
+    /// `store_root` is the store's path **relative to the root of `fs`** — the
+    /// global [`DRIVER_STORE_PATH`] on a whole-root volume, or
+    /// [`SYSTEM_VOLUME_STORE_PATH`] on a dedicated `/System` volume (design B).
+    #[must_use]
+    pub fn begin<F>(fs: &mut F, store_root: &str) -> Self
+    where
+        F: FilesystemRead + FilesystemSecurity + ?Sized,
+    {
+        let mut walk = Self {
+            store_root: String::from(store_root),
+            vfs: crate::fs::root_backed_vfs().ok(),
+            folders: Vec::new(),
+            first: 0,
+            drivers: 0,
+            skipped: 0,
+        };
+        let Some(vfs) = &walk.vfs else {
+            walk.skipped = 1;
+            return walk;
+        };
+        let caps = CapabilitySet::empty();
+        let cred = bootstrap_credentials(&caps);
+        let entries = match list_dir(vfs, &cred, fs, store_root, &mut walk.skipped) {
+            Ok(entries) => entries,
+            // A store that is not there is one with no drivers, not a refusal.
+            Err(Unlisted::Refused) => return walk,
+            Err(Unlisted::NoMemory) => {
+                walk.skipped += 1;
+                return walk;
+            }
+        };
+        let mut folders: Vec<(bool, String)> = Vec::new();
+        for entry in entries {
+            match entry.kind {
+                NodeKind::Directory => folders.push((is_first_folder(&entry.name), entry.path)),
+                NodeKind::Symlink => walk.skipped += 1,
+                NodeKind::RegularFile => {}
+            }
+        }
+        walk.first = folders.iter().filter(|(first, _)| *first).count();
+        // Taken from the end: those read first last, each kind in the volume's order.
+        folders.reverse();
+        folders.sort_by_key(|(first, _)| *first);
+        walk.folders = folders.into_iter().map(|(_, path)| path).collect();
+        walk
+    }
+
+    /// Whether a folder read first is still to be walked.
+    #[must_use]
+    pub const fn first_left(&self) -> bool {
+        self.first > 0
+    }
+
+    /// Walk the next folder, answering the image path of every driver bundle in it:
+    /// `None`, once there is no other.
+    pub fn next_folder<F>(&mut self, fs: &mut F) -> Option<Vec<String>>
+    where
+        F: FilesystemRead + FilesystemSecurity + ?Sized,
+    {
+        let vfs = self.vfs.as_ref()?;
+        let folder = self.folders.pop()?;
+        self.first = self.first.saturating_sub(1);
+        let caps = CapabilitySet::empty();
+        let cred = bootstrap_credentials(&caps);
+        let mut found = FoundDrivers {
+            paths: Vec::new(),
+            room: MAX_STORE_DRIVERS.saturating_sub(self.drivers),
+            skipped: 0,
+        };
+        walk_dir(vfs, &cred, fs, &folder, 1, &mut found);
+        self.drivers += found.paths.len();
+        self.skipped += found.skipped;
+        Some(found.paths)
+    }
+
+    /// Emit the walk's one [`AuditEvent::DriverStoreScanned`] record: how many
+    /// bundles it found, and how many entries it skipped fail-closed.
+    pub fn audit(&self, audit: &dyn Sink) {
+        audit_scan(audit, &self.store_root, self.drivers, self.skipped);
+    }
+}
+
+/// One entry of a store directory.
+struct StoreEntry {
+    name: String,
+    path: String,
+    kind: NodeKind,
+}
+
+/// The driver images found beneath one folder.
+struct FoundDrivers {
+    paths: Vec<String>,
+    /// How many more the store may hold.
+    room: usize,
+    skipped: usize,
+}
+
+/// Why a store directory was not listed.
+enum Unlisted {
+    /// It is not there, the boot identity may not list it, or the volume faulted.
+    Refused,
+    NoMemory,
+}
+
+/// The entries of the store directory at `dir`.
 ///
-/// `depth` counts levels below the store root (`store_root` itself is depth
-/// `0`). Every fail-closed refusal increments `skipped` and the walk
-/// continues; nothing here returns an error.
-fn walk_dir<F>(
+/// No directory holds more entries than the whole store may: the surplus is counted
+/// into `skipped`, never held, and so is an entry whose name is not one path
+/// component.
+fn list_dir<F>(
     vfs: &Vfs,
     cred: &Credentials<'_>,
     fs: &mut F,
     dir: &str,
-    depth: usize,
-    drivers: &mut Vec<String>,
     skipped: &mut usize,
-) where
+) -> Result<Vec<StoreEntry>, Unlisted>
+where
     F: FilesystemRead + FilesystemSecurity + ?Sized,
 {
-    let Ok(dir_path) = Path::parse(dir) else {
-        *skipped += 1;
-        return;
-    };
-
-    // A directory the boot identity may not list, a driver fault, or a
-    // store that simply does not exist all leave this subtree empty. A
-    // non-root listing failure is a skipped entry; a missing store root is
-    // the legitimate "no drivers" case and is not counted, because the empty
-    // result already says so. No directory holds more entries than the
-    // whole store may: the surplus is counted, never held.
-    let mut entries = Vec::new();
-    let mut surplus = 0usize;
+    let dir_path = Path::parse(dir).map_err(|_| Unlisted::Refused)?;
+    let mut entries: Vec<StoreEntry> = Vec::new();
     let mut unheld = false;
-    let listed = vfs.list_via_secured(
+    vfs.list_via_secured(
         cred,
         &dir_path,
         fs,
@@ -176,87 +253,85 @@ fn walk_dir<F>(
         &mut DirPosition::default(),
         &mut |entry| {
             if entries.len() >= MAX_STORE_DRIVERS {
-                surplus += 1;
+                *skipped += 1;
                 return DirVisit::Take;
             }
-            if let Some(owned) = entries
+            let held = entries
                 .try_reserve(1)
                 .ok()
-                .and_then(|()| entry.owned().ok())
-            {
-                entries.push(owned);
-                DirVisit::Take
-            } else {
+                .and_then(|()| entry.owned().ok());
+            let Some(mut owned) = held else {
                 unheld = true;
-                DirVisit::Stop
+                return DirVisit::Stop;
+            };
+            let name = core::mem::take(&mut owned.name);
+            let mut path = String::with_capacity(dir.len() + 1 + name.len());
+            path.push_str(dir.trim_end_matches('/'));
+            path.push('/');
+            path.push_str(&name);
+            // Defend against a driver returning a name that is not a single path
+            // component (an embedded `/`, an empty or dotted token).
+            if Path::parse(&path).is_ok_and(|child| child.depth() == dir_path.depth() + 1) {
+                // The listing carries each entry's kind, so the walk never resolves
+                // a child again by path.
+                entries.push(StoreEntry {
+                    name,
+                    path,
+                    kind: owned.info.kind,
+                });
+            } else {
+                *skipped += 1;
             }
+            DirVisit::Take
         },
-    );
-    if listed.is_err() && depth == 0 {
-        return;
+    )
+    .map_err(|_| Unlisted::Refused)?;
+    if unheld {
+        return Err(Unlisted::NoMemory);
     }
-    if listed.is_err() || unheld {
-        *skipped += 1;
-        return;
-    }
-    *skipped += surplus;
+    Ok(entries)
+}
 
-    for mut entry in entries {
-        let name = core::mem::take(&mut entry.name);
-        if drivers.len() >= MAX_STORE_DRIVERS {
-            // The store presents more entries than the validation bound
-            // permits; the surplus is refused fail-closed rather than growing the scan without limit.
-            *skipped += 1;
+/// Collect into `found` the driver images under the directory at `dir`, descending
+/// into sub-directories up to [`MAX_STORE_DEPTH`].
+///
+/// `depth` counts levels below the store root. Every fail-closed refusal is counted
+/// and the walk goes on; nothing here returns an error.
+fn walk_dir<F>(
+    vfs: &Vfs,
+    cred: &Credentials<'_>,
+    fs: &mut F,
+    dir: &str,
+    depth: usize,
+    found: &mut FoundDrivers,
+) where
+    F: FilesystemRead + FilesystemSecurity + ?Sized,
+{
+    let Ok(entries) = list_dir(vfs, cred, fs, dir, &mut found.skipped) else {
+        found.skipped += 1;
+        return;
+    };
+    for entry in entries {
+        if found.paths.len() >= found.room {
+            // More than the store's validation bound: the surplus is refused
+            // rather than growing the walk without limit.
+            found.skipped += 1;
             continue;
         }
-
-        let child = if dir == "/" {
-            let mut s = String::with_capacity(1 + name.len());
-            s.push('/');
-            s.push_str(&name);
-            s
-        } else {
-            let mut s = String::with_capacity(dir.len() + 1 + name.len());
-            s.push_str(dir);
-            s.push('/');
-            s.push_str(&name);
-            s
-        };
-
-        let Ok(child_path) = Path::parse(&child) else {
-            *skipped += 1;
-            continue;
-        };
-        // Defend against a driver returning a name that is not a single
-        // path component (an embedded `/`, an empty or dotted token): the
-        // child must add exactly one level to its parent, or it is refused
-        // (validate every input).
-        if child_path.depth() != dir_path.depth() + 1 {
-            *skipped += 1;
-            continue;
-        }
-
-        // The listing carries each entry's structural kind, so the walk
-        // never re-resolves a child by path.
-        match entry.info.kind {
-            NodeKind::RegularFile if name == BundleEntry::Run.as_str() => drivers.push(child),
+        match entry.kind {
+            NodeKind::RegularFile if entry.name == BundleEntry::Run.as_str() => {
+                found.paths.push(entry.path);
+            }
             // What a bundle carries beside its `Run` is no image to scan.
             NodeKind::RegularFile => {}
-            NodeKind::Directory if name == FIRMWARE_DIR => {}
-            // A link in the driver store is neither a driver image nor a
-            // directory to descend, and following one would let a name
-            // outside the signed store decide what gets loaded. Skipped,
-            // and counted, so the refusal is visible rather than silent.
-            NodeKind::Symlink => *skipped += 1,
-            NodeKind::Directory => {
-                if depth >= MAX_STORE_DEPTH {
-                    // Deeper than the validation bound; refuse rather
-                    // than recurse without limit.
-                    *skipped += 1;
-                } else {
-                    walk_dir(vfs, cred, fs, &child, depth + 1, drivers, skipped);
-                }
+            NodeKind::Directory if entry.name == FIRMWARE_DIR => {}
+            NodeKind::Directory if depth < MAX_STORE_DEPTH => {
+                walk_dir(vfs, cred, fs, &entry.path, depth + 1, found);
             }
+            // Deeper than a legitimate store goes; or a link, which is neither an
+            // image nor a directory to descend, and following one would let a name
+            // outside the signed store decide what gets loaded.
+            NodeKind::Directory | NodeKind::Symlink => found.skipped += 1,
         }
     }
 }
@@ -293,7 +368,7 @@ pub const MAX_DRIVER_IMAGE_LEN: usize = 16 * 1024 * 1024;
 /// Every variant is a fail-closed refusal. The
 /// precise reason is retained for in-kernel logging; [`Self::to_errno`]
 /// maps it to the stable [`Errno`] the user-space scan
-/// (`tairix_drvhost::store::scan_store`) records as the bundle's skip
+/// (`tairix_drvhost::store`) records as the bundle's skip
 /// reason.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DriverImageError {
@@ -365,16 +440,16 @@ fn path_within_store(store_root: &str, path: &str) -> bool {
 /// Reads driver-bundle images off the mounted root volume's
 /// `/System/Drivers/` store.
 ///
-/// [`enumerate_driver_store`] finds *which* bundle paths exist; this reader
+/// A [`StoreWalk`] finds *which* bundle paths exist; this reader
 /// fetches the *bytes* of a chosen bundle, so the user-space scan
-/// (`tairix_drvhost::store::scan_store`) can parse and bind-decode it. The
+/// (`tairix_drvhost::store`) can parse and bind-decode it. The
 /// reader is the byte-fetching half the scan's `ImageSource` seam needs;
 /// the bin crate's `ImageSource` adapter (the one layer that may name
 /// `drvhost`) delegates to it.
 ///
 /// The root-backed VFS is built **once** at [`open`](Self::open) and reused
 /// across every read (no per-read VFS construction),
-/// mirroring [`enumerate_driver_store`]'s single walk.
+/// as a [`StoreWalk`]'s is.
 ///
 /// Like that walk and [`crate::users::load_users_db`], every read runs
 /// under the kernel's bootstrap identity (`uid 0`, no capabilities): a bundle is reachable only because its stored
@@ -403,7 +478,7 @@ impl DriverImageReader {
     ///
     /// `path` must be an absolute path strictly below `store_root` (the
     /// store root the path was enumerated under, typically one
-    /// [`enumerate_driver_store`] returned with the same `store_root`). The
+    /// a [`StoreWalk`] of the same `store_root` found). The
     /// read is bounded against [`MAX_DRIVER_IMAGE_LEN`] before a single
     /// byte is read and fails closed on any refusal,
     /// leaving `buf` unchanged from its entry length on error.

@@ -30,6 +30,8 @@ use tairix_desktop_session::capture::RECORDING_STARTED_MESSAGE;
 use tairix_desktop_session::SizedRecord;
 use tairix_desktop_session::PINBOARD_SETTLED_MESSAGE;
 use tairix_itest_harness::pie::{PieArch, Profile};
+use tairix_kernel_syscall::AuditEvent;
+use tairix_log::EventId;
 use tairix_qemu::screendump::Rgb;
 use tairix_qemu::{
     Display, DmaTranslation, InterruptControllers, NamedKey, Outcome, ReservedSocket, Runner,
@@ -41,6 +43,7 @@ use super::filter::Filter;
 use super::guest_run::{remove_stale_sidecar, GuestRun};
 use super::image_apps::AppStoreFile;
 use super::parallel::{self, Job};
+use super::transcript::{self, witness_field};
 use crate::children::Children;
 use crate::{Context, LONG_BUILD_COMMAND_TIMEOUT};
 
@@ -224,6 +227,14 @@ impl QemuTest {
         }
     }
 
+    /// The same, of a run that is there to provoke the errors with `ids`.
+    const fn provoking(self, ids: &'static [EventId]) -> Self {
+        Self {
+            expect: Expect::PassProvoking(ids),
+            ..self
+        }
+    }
+
     /// The same, built as the system ships: in the release profile, whose code
     /// a run of the dev build says nothing of.
     const fn shipped(self) -> Self {
@@ -278,8 +289,12 @@ fn shared_slot(t: &QemuTest) -> Option<usize> {
 /// The verdict an enrolment must reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expect {
-    /// The guest reports success through its debug-exit device.
+    /// The guest reports success through its debug-exit device, its log of no
+    /// error and of nothing handed to a service twice ([`transcript`]).
     Pass,
+    /// As [`Self::Pass`], for a run that is there to provoke the errors with
+    /// these ids: each is logged, and no other.
+    PassProvoking(&'static [EventId]),
     /// The guest's kernel stops on its fatal record, and the record names
     /// every one of these fields. The runner ends a run the moment that
     /// record lands, so reaching it also proves the stop was reported rather
@@ -2134,7 +2149,7 @@ const fn virtio_gpu_greeter(
 const AUTOLOAD_INPUT_AARCH64: QemuTest = QemuTest {
     package: "tairix-test-autoload-input-qemu-aarch64",
     binary: "tairix-test-autoload-input-qemu-aarch64",
-    target: "aarch64-unknown-none",
+    target: "aarch64-tairix-none",
     profile: Profile::Dev,
     cpus: 1,
     timeout: Duration::from_secs(300),
@@ -2172,7 +2187,7 @@ const AUTOLOAD_INPUT_AARCH64: QemuTest = QemuTest {
 const IPI_SMP_AARCH64: QemuTest = QemuTest {
     package: "tairix-test-ipi-smp-qemu-aarch64",
     binary: "tairix-test-ipi-smp-qemu-aarch64",
-    target: "aarch64-unknown-none",
+    target: "aarch64-tairix-none",
     profile: Profile::Dev,
     cpus: tairix_test_board_wire::IPI_CPUS,
     timeout: Duration::from_secs(60),
@@ -2196,7 +2211,7 @@ const IPI_SMP_AARCH64: QemuTest = QemuTest {
 /// The aarch64 vertical [`TESTS`] runs on a GICv2 and on a GICv3 board.
 const FIQ_SELFSAMPLE_AARCH64: QemuTest = QemuTest::plain(
     "tairix-test-fiq-selfsample-qemu-aarch64",
-    "aarch64-unknown-none",
+    "aarch64-tairix-none",
 );
 
 /// The aarch64 vertical [`TESTS`] runs on a GICv2 board on the baseline
@@ -2205,7 +2220,7 @@ const FIQ_SELFSAMPLE_AARCH64: QemuTest = QemuTest::plain(
 const KERNEL_ARCH_BOOT_AARCH64: QemuTest = QemuTest {
     package: "tairix-test-kernel-arch-boot-aarch64",
     binary: "tairix-test-kernel-arch-boot-aarch64",
-    target: "aarch64-unknown-none",
+    target: "aarch64-tairix-none",
     profile: Profile::Dev,
     cpus: tairix_test_kernel_arch_boot_wire::CPUS,
     timeout: Duration::from_secs(60),
@@ -2230,7 +2245,7 @@ const KERNEL_ARCH_BOOT_AARCH64: QemuTest = QemuTest {
 const DMA_TRANSLATION_AARCH64: QemuTest = QemuTest {
     package: "tairix-test-dma-translation-qemu-aarch64",
     binary: "tairix-test-dma-translation-qemu-aarch64",
-    target: "aarch64-unknown-none",
+    target: "aarch64-tairix-none",
     profile: Profile::Dev,
     cpus: 1,
     timeout: Duration::from_secs(60),
@@ -2328,6 +2343,12 @@ const AUTOLOAD_INPUT_RISCV64: QemuTest = QemuTest {
 // A `static`, not a `const`: enrolments sharing one binary are told apart
 // by their index here, found by pointer identity, which a `const`'s inlined
 // copies do not keep.
+/// The records of a system call refused: for want of a capability, for a number
+/// no call has, and by its handler.
+const CALL_DENIED: EventId = AuditEvent::SyscallPermissionDenied.id();
+const CALL_UNKNOWN: EventId = AuditEvent::SyscallUnknown.id();
+const CALL_REJECTED: EventId = AuditEvent::SyscallHandlerRejected.id();
+
 static TESTS: &[QemuTest] = &[
     // The memory-isolation vertical (`tests/integration/isolation_vertical`):
     // a root that does not map the victim's page faults on it.
@@ -2347,7 +2368,7 @@ static TESTS: &[QemuTest] = &[
     },
     QemuTest::plain(
         "tairix-test-memory-isolation-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // x86_64 floating-point isolation under the FXSAVE64 (`qemu64`, no XSAVE) save flavour
     // (`plans/OPEN-DEFECTS.md` D359). One package, four CPU models, so every
@@ -2447,7 +2468,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-world-determinism-qemu-aarch64",
         binary: "tairix-test-world-determinism-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(180),
@@ -2546,7 +2567,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-fatal-fault-qemu-aarch64",
         binary: "tairix-test-fatal-fault-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -2573,7 +2594,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-fatal-stack-overrun-qemu-aarch64",
         binary: "tairix-test-fatal-stack-overrun-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -2710,7 +2731,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-raster-kernels-qemu-aarch64",
         binary: "tairix-test-raster-kernels-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(90),
@@ -2743,7 +2764,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-figure-determinism-qemu-aarch64",
         binary: "tairix-test-figure-determinism-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(90),
@@ -2841,7 +2862,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-rules-determinism-qemu-aarch64",
         binary: "tairix-test-rules-determinism-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(90),
@@ -2939,7 +2960,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-client-frame-qemu-aarch64",
         binary: "tairix-test-client-frame-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -3036,7 +3057,7 @@ static TESTS: &[QemuTest] = &[
         cpu: Some(tairix_qemu::aarch64::BASELINE_CPU),
         ..QemuTest::plain(
             "tairix-test-accessed-bit-qemu-aarch64",
-            "aarch64-unknown-none",
+            "aarch64-tairix-none",
         )
     },
     QemuTest::plain(
@@ -3054,7 +3075,7 @@ static TESTS: &[QemuTest] = &[
         "tairix-test-bootguard-qemu-riscv64",
         "riscv64gc-unknown-none-elf",
     ),
-    QemuTest::plain("tairix-test-bootguard-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-bootguard-qemu-aarch64", "aarch64-tairix-none"),
     QemuTest::plain("tairix-test-bootguard-qemu-x86_64", X86_64_TARGET),
     // The user-counters vertical (`tests/integration/counters_vertical`): a
     // CPU the port holds gives user code none of its counters.
@@ -3064,12 +3085,12 @@ static TESTS: &[QemuTest] = &[
     ),
     QemuTest::plain(
         "tairix-test-user-counters-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     QemuTest::plain("tairix-test-user-counters-qemu-x86_64", X86_64_TARGET),
     // The Pi firmware's entry level: the trampoline's EL2 hand-off, which no
     // other vertical enters through.
-    QemuTest::plain("tairix-test-el2-entry-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-el2-entry-qemu-aarch64", "aarch64-tairix-none"),
     // Stage 3a (b) deliverable: AP bring-up + scheduler stress on real
     // (emulated) cores. The host-side `tairix-test-scheduler-stress`
     // workspace test continues to satisfy the unit / cross-
@@ -3145,7 +3166,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-physmap-qemu-aarch64",
         binary: "tairix-test-physmap-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -3214,7 +3235,7 @@ static TESTS: &[QemuTest] = &[
     // Stage 2.7 follow-up (f6): over the x86_64 production boot, a synthesised
     // dispatcher runs `cap_query` then `exit`, each answered and audited as the
     // table says.
-    QemuTest::plain("tairix-test-syscall-dispatch-qemu", X86_64_TARGET),
+    QemuTest::plain("tairix-test-syscall-dispatch-qemu", X86_64_TARGET).provoking(&[CALL_UNKNOWN]),
     // The syscall-register vertical (`tests/integration/syscall_regs_vertical`)
     // on the user chassis: every general register but the result's must come
     // back from one syscall as it went in.
@@ -3222,7 +3243,7 @@ static TESTS: &[QemuTest] = &[
     // The aarch64 twin of the syscall-register vertical.
     QemuTest::plain(
         "tairix-test-syscall-regs-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // The riscv64 twin of the syscall-register vertical.
     QemuTest::plain(
@@ -3239,7 +3260,7 @@ static TESTS: &[QemuTest] = &[
     // program written in C against the generated headers must pass every check it
     // makes, its capability query marshalled exactly and its clock read answered
     // with the sentinel it requires.
-    QemuTest::plain("tairix-test-c-program-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-c-program-qemu-aarch64", "aarch64-tairix-none"),
     // The x86_64 twin of the aarch64 C-ABI vertical.
     QemuTest::plain("tairix-test-c-program-qemu-x86_64", X86_64_TARGET),
     // Stage 4 deliverable: boot the production kernel pipeline, instantiate
@@ -3432,7 +3453,7 @@ static TESTS: &[QemuTest] = &[
         cpus: tairix_test_kernel_arch_boot_wire::CPUS,
         ..QemuTest::plain(
             "tairix-test-supervisor-memtest-takeover-qemu-aarch64",
-            "aarch64-unknown-none",
+            "aarch64-tairix-none",
         )
     },
     // `plans/NEW-SUPERVISOR.md` §9 Stage E (x86_64 sibling of the riscv64 /
@@ -3580,14 +3601,14 @@ static TESTS: &[QemuTest] = &[
     // (`plans/PI.md` P4).
     QemuTest::plain(
         "tairix-test-sched-drive-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // The kernel-thread switch vertical: two kernel threads, one holding
     // interrupt taking masked, hand the CPU back and forth through the
     // production dispatch loop, each resuming under its own mask.
     QemuTest::plain(
         "tairix-test-kthread-switch-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     QemuTest::plain(
         "tairix-test-kthread-switch-qemu-riscv64",
@@ -3646,7 +3667,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-cross-cpu-tlb-shootdown-qemu-aarch64",
         binary: "tairix-test-cross-cpu-tlb-shootdown-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: tairix_test_board_wire::TLB_CPUS,
         timeout: Duration::from_secs(60),
@@ -3671,7 +3692,7 @@ static TESTS: &[QemuTest] = &[
         cpus: tairix_test_board_wire::TLB_CPUS,
         ..QemuTest::plain(
             "tairix-test-cross-cpu-tlb-shootdown-qemu-aarch64",
-            "aarch64-unknown-none",
+            "aarch64-tairix-none",
         )
     }
     .shipped(),
@@ -3787,7 +3808,7 @@ static TESTS: &[QemuTest] = &[
     // page faults.
     QemuTest::plain(
         "tairix-test-uaccess-fault-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // The x86_64 member boots the **production** `tairix-kernel` pipeline
     // (the dedicated `#PF` entry install + guarded-copy arm live on the
@@ -3943,20 +3964,13 @@ static TESTS: &[QemuTest] = &[
     },
     // The spawn-init vertical (`tests/integration/spawn_init_vertical`) over the
     // aarch64 production boot, and over the build of it that ships.
-    QemuTest::plain(
-        "tairix-test-spawn-init-qemu-aarch64",
-        "aarch64-unknown-none",
-    ),
-    QemuTest::plain(
-        "tairix-test-spawn-init-qemu-aarch64",
-        "aarch64-unknown-none",
-    )
-    .shipped(),
+    QemuTest::plain("tairix-test-spawn-init-qemu-aarch64", "aarch64-tairix-none"),
+    QemuTest::plain("tairix-test-spawn-init-qemu-aarch64", "aarch64-tairix-none").shipped(),
     // The spawn-session vertical over the aarch64 production boot.
     QemuTest {
         package: "tairix-test-spawn-session-qemu-aarch64",
         binary: "tairix-test-spawn-session-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -3979,7 +3993,7 @@ static TESTS: &[QemuTest] = &[
             ("Password", Duration::ZERO, "wrong\n"),
             ("1 failed attempt", Duration::ZERO, OVERLONG_USERNAME),
         ],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[tairix_login::events::CONSOLE_ERROR]),
     },
     // PI Design D P-3 (`plans/PI.md`):
     // `tairix-test-devmgr-hwtree-qemu-aarch64` boots the *production* aarch64
@@ -4020,7 +4034,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-devmgr-hwtree-qemu-aarch64",
         binary: "tairix-test-devmgr-hwtree-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4044,7 +4058,7 @@ static TESTS: &[QemuTest] = &[
     // user mode, which is not a tick, preempts it exactly once.
     QemuTest::plain(
         "tairix-test-preempt-wake-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     QemuTest::plain(
         "tairix-test-preempt-wake-qemu-riscv64",
@@ -4056,7 +4070,7 @@ static TESTS: &[QemuTest] = &[
     // task runs and parks, and the first resumes with its result intact.
     QemuTest::plain(
         "tairix-test-syscall-resume-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     QemuTest::plain(
         "tairix-test-syscall-resume-qemu-riscv64",
@@ -4089,7 +4103,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-preempt-inkernel-qemu-aarch64",
         binary: "tairix-test-preempt-inkernel-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4146,7 +4160,7 @@ static TESTS: &[QemuTest] = &[
     // expected handle and a stub exit of 0.
     QemuTest::plain(
         "tairix-test-driver-spawn-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     QemuTest::plain(
         "tairix-test-driver-spawn-qemu-riscv64",
@@ -4158,7 +4172,7 @@ static TESTS: &[QemuTest] = &[
     // are reclaimed and a second unload is refused as unknown.
     QemuTest::plain(
         "tairix-test-driver-unload-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     QemuTest::plain(
         "tairix-test-driver-unload-qemu-riscv64",
@@ -4170,10 +4184,10 @@ static TESTS: &[QemuTest] = &[
     // releases it, maps the same range `FIXED`, verifies a pattern there and
     // unmaps it; its read of the released range must kill it, audited as a read
     // fault.
-    QemuTest::plain("tairix-test-mem-map-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-mem-map-qemu-aarch64", "aarch64-tairix-none"),
     // The file-mapping vertical (`tests/integration/file_map_vertical`) on the
     // user chassis.
-    QemuTest::plain("tairix-test-file-map-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-file-map-qemu-aarch64", "aarch64-tairix-none"),
     // The riscv64 twin of the file-map vertical above: the same four-role
     // fixture program and production `KernelDispatchHook` chassis, driven on
     // the riscv64 `virt` board through the S-mode trap path (load *and*
@@ -4185,17 +4199,15 @@ static TESTS: &[QemuTest] = &[
     ),
     // The stack-growth vertical (`tests/integration/stack_grow_vertical`) on the
     // user chassis.
-    QemuTest::plain(
-        "tairix-test-stack-grow-qemu-aarch64",
-        "aarch64-unknown-none",
-    ),
+    QemuTest::plain("tairix-test-stack-grow-qemu-aarch64", "aarch64-tairix-none"),
     // The memory-pinning vertical (`tests/integration/mem_pin_vertical`) on the
     // user chassis.
-    QemuTest::plain("tairix-test-mem-pin-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-mem-pin-qemu-aarch64", "aarch64-tairix-none")
+        .provoking(&[CALL_DENIED]),
     QemuTest {
         package: "tairix-test-mem-pin-migration-qemu-aarch64",
         binary: "tairix-test-mem-pin-migration-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 4,
         timeout: Duration::from_secs(60),
@@ -4213,19 +4225,20 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[CALL_DENIED]),
     },
     // USERS U4: the service-ceiling vertical
     // (`tests/integration/service_ceiling_vertical`) on the user chassis.
     QemuTest::plain(
         "tairix-test-service-ceiling-qemu-aarch64",
-        "aarch64-unknown-none",
-    ),
+        "aarch64-tairix-none",
+    )
+    .provoking(&[CALL_DENIED, CALL_REJECTED]),
     // The block-I/O fault vertical (`tests/integration/blkio_fault_vertical`) on
     // the user chassis.
     QemuTest::plain(
         "tairix-test-blkio-fault-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // The riscv64 twin of the stack-grow vertical above: the same
     // four-role fixture program and production `KernelDispatchHook`
@@ -4248,7 +4261,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest::plain("tairix-test-stack-grow-qemu-x86_64", X86_64_TARGET),
     // The threads vertical (`tests/integration/threads_vertical`) on the user
     // chassis.
-    QemuTest::plain("tairix-test-threads-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-threads-qemu-aarch64", "aarch64-tairix-none"),
     // The riscv64 twin of the threads vertical above: the same fixture
     // program and production chassis, driven on the riscv64 `virt` board through
     // the S-mode trap path, so each thread's `tp` is the port's own per-task
@@ -4274,31 +4287,37 @@ static TESTS: &[QemuTest] = &[
     // match the sibling boot-then-do-fixed-work tests.
     QemuTest::plain(
         "tairix-test-code-install-qemu-aarch64",
-        "aarch64-unknown-none",
-    ),
+        "aarch64-tairix-none",
+    )
+    .provoking(&[CALL_REJECTED]),
     // The riscv64 twin of the code-installation vertical above: each install
     // fences instruction fetch through the SBI remote `fence.i`.
     QemuTest::plain(
         "tairix-test-code-install-qemu-riscv64",
         "riscv64gc-unknown-none-elf",
-    ),
+    )
+    .provoking(&[CALL_REJECTED]),
     // The x86_64 twin of the code-installation verticals above, driven
     // through the shared production board bring-up.
-    QemuTest::plain("tairix-test-code-install-qemu-x86_64", X86_64_TARGET),
+    QemuTest::plain("tairix-test-code-install-qemu-x86_64", X86_64_TARGET)
+        .provoking(&[CALL_REJECTED]),
     // The parser-sandbox vertical (`tests/integration/sandbox_vertical`) on the
     // user chassis.
-    QemuTest::plain("tairix-test-sandbox-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-sandbox-qemu-aarch64", "aarch64-tairix-none")
+        .provoking(&[CALL_DENIED]),
     // The mmio vertical (`plans/PI.md` 5d-0-ii) on each board with a
     // virtio-MMIO transport: a driver admitted for a seeded node maps its
     // window and reads the transport's magic through the production
     // `mmio_map`, carves a zeroed buffer through the production `dma_alloc`
     // and DMA quarantine, and is refused an escaping sub-window and an
     // unminted handle.
-    QemuTest::plain("tairix-test-mmio-map-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-mmio-map-qemu-aarch64", "aarch64-tairix-none")
+        .provoking(&[CALL_REJECTED]),
     QemuTest::plain(
         "tairix-test-mmio-map-qemu-riscv64",
         "riscv64gc-unknown-none-elf",
-    ),
+    )
+    .provoking(&[CALL_REJECTED]),
     // The riscv64 twin of the aarch64 anonymous-memory vertical.
     QemuTest::plain(
         "tairix-test-mem-map-qemu-riscv64",
@@ -4411,14 +4430,14 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[("Username:", Duration::ZERO, OVERLONG_USERNAME)],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[tairix_login::events::CONSOLE_ERROR]),
     },
     // The heap vertical on the user chassis: `tairix-rt`'s `mem_map`-backed
     // allocator through boxes, vectors, reuse, growth and the pressure-band trim.
     // PASS on an exit of 0 with no unmap refused and at least one range given back,
     // since the arena is resized in granules and a run that fits in one would
     // leave the release path untested.
-    QemuTest::plain("tairix-test-heap-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-heap-qemu-aarch64", "aarch64-tairix-none"),
     // The riscv64 twin of the heap vertical.
     QemuTest::plain(
         "tairix-test-heap-qemu-riscv64",
@@ -4431,7 +4450,7 @@ static TESTS: &[QemuTest] = &[
     // spinning until the other advances, finishes only through involuntary
     // preemption; then a lone spinner must see no preemption at all, the
     // tickless kernel leaving the timer unarmed with nothing to switch to.
-    QemuTest::plain("tairix-test-sched-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-sched-qemu-aarch64", "aarch64-tairix-none"),
     // The riscv64 twin.
     QemuTest::plain(
         "tairix-test-sched-qemu-riscv64",
@@ -4449,12 +4468,12 @@ static TESTS: &[QemuTest] = &[
     // The parent spawns its child through the production `spawn` syscall and
     // blocks in the production `wait` for any child, which must reap that child
     // with its status intact. PASS once the chassis reaps a parent exit of 0.
-    QemuTest::plain("tairix-test-wait-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-wait-qemu-aarch64", "aarch64-tairix-none"),
     // SPAWN SP7 / STRESSTEST ST3: the signal vertical on the user chassis. A parent
     // stops, continues and terminates its spinning child, reaping each change; then
     // `^C`s pushed through a console's line discipline reach the intake holding its
     // foreground: observed, left pending, then escalated to the 130 reap.
-    QemuTest::plain("tairix-test-signal-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-signal-qemu-aarch64", "aarch64-tairix-none"),
     // The riscv64 twin of the signal vertical.
     QemuTest::plain(
         "tairix-test-signal-qemu-riscv64",
@@ -4473,7 +4492,7 @@ static TESTS: &[QemuTest] = &[
     // and must be the PL011 it advertises.
     QemuTest::plain(
         "tairix-test-uart-console-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // Stage W11: the block vertical (`tests/integration/virtio_qemu_support`)
     // over the aarch64 production boot; the 2048-sector image holds the planted
@@ -4481,7 +4500,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-virtio-blk-mmio-aarch64",
         binary: "tairix-test-virtio-blk-mmio-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -4506,7 +4525,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-users-db-qemu-aarch64",
         binary: "tairix-test-users-db-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -4573,7 +4592,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-root-unlock-login-qemu-aarch64",
         binary: "tairix-test-root-unlock-login-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -4643,7 +4662,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-root-unlock-admission-qemu-aarch64",
         binary: "tairix-test-root-unlock-admission-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4671,7 +4690,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-root-grow-qemu-aarch64",
         binary: "tairix-test-root-grow-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4696,7 +4715,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-supervisor-esc-qemu-aarch64",
         binary: "tairix-test-supervisor-esc-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4736,7 +4755,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-supervisor-esc-qemu-aarch64",
         binary: "tairix-test-supervisor-esc-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4773,7 +4792,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-supervisor-esc-qemu-aarch64",
         binary: "tairix-test-supervisor-esc-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4802,7 +4821,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-supervisor-esc-qemu-aarch64",
         binary: "tairix-test-supervisor-esc-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -4936,7 +4955,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-session-ceiling-qemu-aarch64",
         binary: "tairix-test-session-ceiling-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -5001,7 +5020,7 @@ static TESTS: &[QemuTest] = &[
                 "exit\n",
             ),
         ],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[CALL_REJECTED]),
     },
     // `plans/ALIAS.md` §6.2: the value-pipe vertical.
     // `tairix-test-value-pipe-qemu-aarch64` boots the *production* aarch64
@@ -5029,7 +5048,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-value-pipe-qemu-aarch64",
         binary: "tairix-test-value-pipe-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -5103,7 +5122,7 @@ static TESTS: &[QemuTest] = &[
             ),
             (VALUE_PIPE_WRITE_REFUSED_MARKER, Duration::ZERO, "exit\n"),
         ],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[CALL_REJECTED]),
     },
     // `plans/APPS.md` "Immediate work" I2/I3: the memory-stability vertical.
     // `tairix-test-memsoak-qemu-aarch64` boots the *production* aarch64
@@ -5133,7 +5152,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-memsoak-qemu-aarch64",
         binary: "tairix-test-memsoak-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5173,7 +5192,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-pcemu-qemu-aarch64",
         binary: "tairix-test-pcemu-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(600),
@@ -5290,7 +5309,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-stalltrace-qemu-aarch64",
         binary: "tairix-test-stalltrace-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5345,7 +5364,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-stream-qemu-aarch64",
         binary: "tairix-test-netstack-stream-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5396,7 +5415,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-audio-qemu-aarch64",
         binary: "tairix-test-audio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5515,7 +5534,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-audio-qemu-aarch64",
         binary: "tairix-test-audio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5602,7 +5621,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-audio-qemu-aarch64",
         binary: "tairix-test-audio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5688,7 +5707,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-audio-qemu-aarch64",
         binary: "tairix-test-audio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5774,7 +5793,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-audio-qemu-aarch64",
         binary: "tairix-test-audio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5864,7 +5883,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-audio-qemu-aarch64",
         binary: "tairix-test-audio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5902,7 +5921,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-optical-qemu-aarch64",
         binary: "tairix-test-optical-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5942,7 +5961,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-twins-qemu-aarch64",
         binary: "tairix-test-twins-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5975,7 +5994,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-images-qemu-aarch64",
         binary: "tairix-test-images-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -5999,7 +6018,7 @@ static TESTS: &[QemuTest] = &[
             ("root@tairix ~% ", Duration::ZERO, IMAGES_COMMAND_LINE),
             (IMAGES_PASS_PREFIX, Duration::ZERO, "exit\n"),
         ],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[CALL_REJECTED]),
     },
     // `plans/SOUND.md` SND7: the same vertical over QEMU's USB speaker
     // behind a `qemu-xhci` controller (`FsDisk::UsbAudioRootDisk`). The
@@ -6070,7 +6089,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-audio-qemu-aarch64",
         binary: "tairix-test-audio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6174,7 +6193,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-ecn-qemu-aarch64",
         binary: "tairix-test-netstack-ecn-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6230,7 +6249,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-listener-qemu-aarch64",
         binary: "tairix-test-netstack-listener-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6289,7 +6308,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-synflood-qemu-aarch64",
         binary: "tairix-test-netstack-synflood-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6341,7 +6360,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-icmp-qemu-aarch64",
         binary: "tairix-test-netstack-icmp-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6398,7 +6417,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-discovery-qemu-aarch64",
         binary: "tairix-test-discovery-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6488,7 +6507,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-telnet-qemu-aarch64",
         binary: "tairix-test-netstack-telnet-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6561,7 +6580,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-static-qemu-aarch64",
         binary: "tairix-test-netstack-static-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(240),
@@ -6612,7 +6631,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-dhcp-qemu-aarch64",
         binary: "tairix-test-netstack-dhcp-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(240),
@@ -6642,7 +6661,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-wifi-qemu-aarch64",
         binary: "tairix-test-wifi-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6672,7 +6691,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-wifi-desktop-qemu-aarch64",
         binary: "tairix-test-wifi-desktop-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6736,7 +6755,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-timed-qemu-aarch64",
         binary: "tairix-test-timed-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6779,7 +6798,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-timed-switch-qemu-aarch64",
         binary: "tairix-test-timed-switch-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(420),
@@ -6846,7 +6865,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-timed-dhcp-qemu-aarch64",
         binary: "tairix-test-timed-dhcp-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -6893,7 +6912,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-rtc-pl031-qemu-aarch64",
         binary: "tairix-test-rtc-pl031-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -7001,7 +7020,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-servicectl-qemu-aarch64",
         binary: "tairix-test-servicectl-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(180),
@@ -7040,7 +7059,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-smbd-qemu-aarch64",
         binary: "tairix-test-smbd-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -7058,7 +7077,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: SMBD_SCRIPT,
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[CALL_REJECTED]),
     },
     // `plans/NEW-SERVICEMANAGER.md` SVC-8: the live liveness-watchdog
     // vertical. `tairix-test-watchdog-qemu-aarch64` boots the *production*
@@ -7092,7 +7111,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-watchdog-qemu-aarch64",
         binary: "tairix-test-watchdog-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -7110,7 +7129,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[tairix_discoveryd::events::SERVICE_UNAVAILABLE]),
     },
     // `plans/TIMESYNC.md` TS-5b: the live *enrolment* vertical.
     // `tairix-test-enrol-qemu-aarch64` boots the same production aarch64
@@ -7136,7 +7155,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-enrol-qemu-aarch64",
         binary: "tairix-test-enrol-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(180),
@@ -7204,7 +7223,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-bond-qemu-aarch64",
         binary: "tairix-test-netstack-bond-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(240),
@@ -7580,7 +7599,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-dhcp6-qemu-aarch64",
         binary: "tairix-test-netstack-dhcp6-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(360),
@@ -7727,7 +7746,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-pipeline-qemu-aarch64",
         binary: "tairix-test-pipeline-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -7806,7 +7825,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-sysmon-qemu-aarch64",
         binary: "tairix-test-sysmon-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(120),
@@ -7863,7 +7882,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-stress-qemu-aarch64",
         binary: "tairix-test-stress-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 4,
         timeout: Duration::from_secs(300),
@@ -8053,7 +8072,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-appbar-qemu-aarch64",
         binary: "tairix-test-appbar-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8138,7 +8157,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-filepick-qemu-aarch64",
         binary: "tairix-test-filepick-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8189,7 +8208,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-filepicks-qemu-aarch64",
         binary: "tairix-test-filepicks-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8271,7 +8290,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-handover-qemu-aarch64",
         binary: "tairix-test-handover-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8339,7 +8358,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-fsmutate-qemu-aarch64",
         binary: "tairix-test-fsmutate-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8399,7 +8418,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-menu-qemu-aarch64",
         binary: "tairix-test-menu-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8449,7 +8468,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-datetime-elevate-qemu-aarch64",
         binary: "tairix-test-datetime-elevate-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8521,7 +8540,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-settings-qemu-aarch64",
         binary: "tairix-test-settings-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8598,7 +8617,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-screensaver-qemu-aarch64",
         binary: "tairix-test-screensaver-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8665,7 +8684,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netmap-qemu-aarch64",
         binary: "tairix-test-netmap-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8712,7 +8731,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-openmicro-qemu-aarch64",
         binary: "tairix-test-openmicro-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8755,7 +8774,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-riscos-qemu-aarch64",
         binary: "tairix-test-riscos-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8792,7 +8811,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-riscos-qemu-aarch64",
         binary: "tairix-test-riscos-machine-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8841,7 +8860,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-wintersun-client-qemu-aarch64",
         binary: "tairix-test-wintersun-client-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8916,7 +8935,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-gpucheck-present-qemu-aarch64",
         binary: "tairix-test-gpucheck-present-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -8966,7 +8985,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-cinder-qemu-aarch64",
         binary: "tairix-test-cinder-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9048,7 +9067,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-desktop-pressure-qemu-aarch64",
         binary: "tairix-test-desktop-pressure-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9125,7 +9144,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-desktop-hover-qemu-aarch64",
         binary: "tairix-test-desktop-hover-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9159,7 +9178,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-touch-qemu-aarch64",
         binary: "tairix-test-touch-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9235,7 +9254,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-svgtext-qemu-aarch64",
         binary: "tairix-test-svgtext-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9292,7 +9311,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-greeter-default-qemu-aarch64",
         binary: "tairix-test-greeter-default-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9341,7 +9360,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-switch-user-qemu-aarch64",
         binary: "tairix-test-switch-user-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9372,7 +9391,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Pass,
+        expect: Expect::PassProvoking(&[CALL_REJECTED]),
     },
     // `plans/DISPLAY.md` D8: text that comes back after a desktop, on a display
     // whose text console only its driver can show. The machine is set to log in as
@@ -9388,7 +9407,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-text-return-qemu-aarch64",
         binary: "tairix-test-text-return-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(300),
@@ -9430,7 +9449,7 @@ static TESTS: &[QemuTest] = &[
     virtio_gpu_greeter(
         "tairix-test-greeter-default-qemu-aarch64",
         "tairix-test-greeter-default-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     virtio_gpu_greeter(
         "tairix-test-virtio-gpu-qemu-riscv64",
@@ -9460,6 +9479,7 @@ static TESTS: &[QemuTest] = &[
     },
     QemuTest {
         binary: "tairix-test-virtio-gpu-venus-unconfined-qemu-x86-64",
+        expect: Expect::PassProvoking(&[CALL_REJECTED]),
         ..VENUS_ON_Q35
     },
     // `plans/GPU.md` GP8 / MG3: the same board with the production driver
@@ -9833,7 +9853,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-autoload-qemu-aarch64",
         binary: "tairix-test-netstack-autoload-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(240),
@@ -9878,7 +9898,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-netstack-autoload-qemu-aarch64",
         binary: "tairix-test-netstack-autoload-smp-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 4,
         timeout: Duration::from_secs(240),
@@ -10003,7 +10023,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-framebuffer-display-qemu-aarch64",
         binary: "tairix-test-framebuffer-display-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -10033,7 +10053,7 @@ static TESTS: &[QemuTest] = &[
     // Single CPU and a 60-second budget.
     QemuTest::plain(
         "tairix-test-timer-preempt-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // `plans/FIX-KHEAP.md` page supply: `tairix-test-kslab-qemu-aarch64` proves
     // the kernel heap's page accounting on real hardware. It builds a
@@ -10049,19 +10069,19 @@ static TESTS: &[QemuTest] = &[
     // gives them back at once. A regression in the routing, the descriptor placement, or the page
     // provenance reports FAILURE explicitly. Single CPU and a 60-second budget
     // match the other boot-then-do-fixed-work aarch64 tests.
-    QemuTest::plain("tairix-test-kslab-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-kslab-qemu-aarch64", "aarch64-tairix-none"),
     // D82: the window-backed kthread stack vertical
     // (`tests/integration/stack_overrun_vertical`) over the aarch64 production
     // boot.
     QemuTest::plain(
         "tairix-test-stack-overrun-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // WIRING Stage W3-B: the device-IRQ vertical
     // (`tests/integration/device_irq_vertical`): the PL031's SPI, discovered from
     // the tree, wakes the boot CPU's masked check-then-wait with the line masked
     // first.
-    QemuTest::plain("tairix-test-irq-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-irq-qemu-aarch64", "aarch64-tairix-none"),
     // P11 Chunk B-2 INCREMENT (1) (`plans/PI.md`): the aarch64 device-SPI
     // -> parked-kthread vertical, the proof that the production aarch64
     // device-IRQ subsystem can wake an in-kernel service kthread (the
@@ -10086,7 +10106,7 @@ static TESTS: &[QemuTest] = &[
     // aarch64 tests.
     QemuTest::plain(
         "tairix-test-irq-kthread-qemu-aarch64",
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
     ),
     // Stage W11-B: the keypress vertical over the aarch64 production boot; the
     // runner injects the key through the monitor once the guest says its event
@@ -10094,7 +10114,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-input-virtio-mmio-qemu-aarch64",
         binary: "tairix-test-input-virtio-mmio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -10120,7 +10140,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-accel-virtio-crypto-qemu-aarch64",
         binary: "tairix-test-accel-virtio-crypto-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -10147,7 +10167,7 @@ static TESTS: &[QemuTest] = &[
     QemuTest {
         package: "tairix-test-pointer-button-virtio-mmio-qemu-aarch64",
         binary: "tairix-test-pointer-button-virtio-mmio-qemu-aarch64",
-        target: "aarch64-unknown-none",
+        target: "aarch64-tairix-none",
         profile: Profile::Dev,
         cpus: 1,
         timeout: Duration::from_secs(60),
@@ -10914,7 +10934,7 @@ const CAPTURE_DISK_EXT: &str = "capture-root.img";
 const CAPTURE_AARCH64: QemuTest = QemuTest {
     package: "tairix-test-capture-qemu-aarch64",
     binary: "tairix-test-capture-qemu-aarch64",
-    target: "aarch64-unknown-none",
+    target: "aarch64-tairix-none",
     profile: Profile::Dev,
     cpus: 4,
     timeout: Duration::from_secs(300),
@@ -12791,13 +12811,6 @@ fn witness_lines<'a>(
     serial
         .lines()
         .filter_map(move |line| line.get(line.find(&head)? + head.len()..))
-}
-
-/// The value a witness line's field text carries under `key`.
-fn witness_field<'a>(fields: &'a str, key: &str) -> Option<&'a str> {
-    fields
-        .split_whitespace()
-        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
 }
 
 /// Every `WINDOW_SIZED` record in `serial`, in order.
@@ -20277,37 +20290,45 @@ fn finish_run(
     let peer_verdict = peer.map(super::netpeer::NetPeer::stop_and_join);
     let outcome = outcome?;
     run.keep(outcome.serial())?;
-    let run_result = match t.expect {
-        Expect::Fatal(fields) => fatal_verdict(t.name(), fields, &outcome)
-            .map_err(|e| format!("{e} (full serial: {})", run.serial_log().display())),
-        Expect::Pass => pass_verdict(
+    let passed = |provoked| {
+        pass_verdict(
             t,
             &run,
             &outcome,
+            provoked,
             &screendump_paths,
             audio_capture
                 .as_ref()
                 .map(|(path, card)| (path.as_path(), *card)),
-        ),
+        )
+    };
+    let run_result = match t.expect {
+        Expect::Fatal(fields) => fatal_verdict(t.name(), fields, &outcome)
+            .map_err(|e| format!("{e} (full serial: {})", run.serial_log().display())),
+        Expect::Pass => passed(&[]),
+        Expect::PassProvoking(provoked) => passed(provoked),
     };
     fold_peer_verdict(t.name(), run.serial_log(), run_result, peer_verdict)
 }
 
-/// Judge a run that must pass: its outcome, then the screendump and audio
-/// assertions a pass still owes before it is a verified run.
+/// Judge a run that must pass: its outcome, then what a pass still owes before
+/// it is a verified run, its log, its screendumps and its audio.
 fn pass_verdict(
     t: &QemuTest,
     run: &GuestRun,
     outcome: &Outcome,
+    provoked: &[EventId],
     screendump_paths: &[(PathBuf, ScreendumpAssert)],
     audio_capture: Option<(&Path, SoundCard)>,
 ) -> Result<(), String> {
     let serial = run.passed(outcome)?;
-    // The guest passed, but the run is not verified until its dumps and its
-    // capture agree too.
-    screendump_paths
-        .iter()
-        .try_for_each(|(path, assert)| assert(t, path, serial))
+    transcript::verify(serial, provoked)
+        .map_err(|e| format!("test --qemu ({}) FAILED: {e}", t.name()))
+        .and_then(|()| {
+            screendump_paths
+                .iter()
+                .try_for_each(|(path, assert)| assert(t, path, serial))
+        })
         .and_then(|()| match audio_capture {
             Some((path, card)) => assert_audio_capture(t, path, card),
             None => Ok(()),

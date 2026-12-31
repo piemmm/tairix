@@ -11,7 +11,7 @@
 //! an untrusted file enters.
 //!
 //! The session is **open**, then **select** one entry at a time, then read
-//! its rows in bands no reply of which exceeds [`MAX_FRAME`]; a sprite the
+//! its rows in bands, each a run of whole ones; a sprite the
 //! decoder cannot read is fetched as its exact bytes instead, so an editor
 //! can keep it. The parent side trusts nothing beyond what it checks: every
 //! geometry is held to the editing bounds, a palette to its depth, every
@@ -31,7 +31,7 @@ use tairix_image::{
 use crate::host::{Launcher, ParserSandbox, SandboxError, Unbelieved};
 use crate::imagerender::{
     encode_error, rows_fitting, DecodeVerdict, Document, DocumentFailure, ReplyFailure, ViewFormat,
-    MAX_VIEW_DECODE_PIXELS, MAX_VIEW_PROGRESSIVE_COEFFICIENT_BYTES,
+    MAX_VIEW_DECODE_PIXELS, MAX_VIEW_PROGRESSIVE_COEFFICIENT_BYTES, TRANSFER_RUN,
 };
 use crate::proto::MAX_FRAME;
 use crate::wire::{Reader, Writer};
@@ -898,6 +898,11 @@ fn row_bytes(width: u32, sample_bytes: usize, plane: bool) -> u64 {
     u64::from(width) * (sample_bytes as u64 + u64::from(plane))
 }
 
+/// The most rows of `per_row` bytes one rows reply carries.
+fn rows_per_band(per_row: u64) -> u32 {
+    rows_fitting(TRANSFER_RUN, per_row, ROWS_REPLY_HEADER)
+}
+
 /// `OP_EDIT_ROWS`: rows `first..first + count` of the selected picture.
 fn rows(r: &mut Reader<'_>, session: &mut Option<EditSession>) -> Result<Vec<u8>, EditRefusal> {
     let first = r.u32().map_err(|_| EditRefusal::MalformedRequest)?;
@@ -914,7 +919,7 @@ fn rows(r: &mut Reader<'_>, session: &mut Option<EditSession>) -> Result<Vec<u8>
     let last = first
         .checked_add(count)
         .ok_or(EditRefusal::RowsOutOfRange)?;
-    if count == 0 || last > picture.height() || count > rows_fitting(per_row, ROWS_REPLY_HEADER) {
+    if count == 0 || last > picture.height() || count > rows_per_band(per_row) {
         return Err(EditRefusal::RowsOutOfRange);
     }
     let width = picture.width() as usize;
@@ -1256,7 +1261,7 @@ pub fn read_rows<L: Launcher, S: tairix_log::Sink>(
     let sample_bytes = picture.pixels.sample_bytes();
     let plane = picture.pixels.has_plane();
     let per_row = row_bytes(picture.width, sample_bytes, plane);
-    let band = rows_fitting(per_row, ROWS_REPLY_HEADER);
+    let band = rows_per_band(per_row);
     let colours = match &picture.pixels {
         EditPixels::Indexed { palette, .. } => palette.len(),
         EditPixels::Rgba => 0,

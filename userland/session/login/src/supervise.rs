@@ -31,8 +31,11 @@
 //! [`DbLoad::Absent`] (an installer image, or an unlock that gave up — wire
 //! the fail-closed [`DenyAll`]).
 
+use core::time::Duration;
+
 use crate::auth::{DenyAll, HashOffer, LiveAuthenticator};
 use crate::session::Authenticator;
+use crate::view::InputWait;
 
 use tairix_users::UsersDb;
 
@@ -54,6 +57,22 @@ pub enum DbLoad {
     Absent,
 }
 
+/// How long a boot's first round waits for a display before it shows a text
+/// prompt: many times what a display's driver takes to come up.
+const DISPLAY_GRACE: Duration = Duration::from_millis(500);
+
+/// Give a display that is on its way the time to arrive, unless somebody types
+/// at `input`: `awaited` where one is all a graphical login is short of.
+///
+/// The boot lets go of the screen and of login at once, and a driver that was
+/// waiting for the screen first has to take it over: a prompt drawn meanwhile
+/// would be on it for a blink.
+pub fn await_display(awaited: bool, input: &dyn InputWait) {
+    if awaited {
+        let _ = input.wait(DISPLAY_GRACE, true);
+    }
+}
+
 /// Run console login rounds, reloading the user database before each round
 /// and waiting while it is still pending.
 ///
@@ -65,6 +84,8 @@ pub enum DbLoad {
 /// run queue rather than busy-yielding) so the in-kernel
 /// unlock kthread runs — `login` neither prompts nor reads the console
 /// while pending, so it cannot steal the passphrase bytes.
+/// `settle` is called once, before the first round and after the root has
+/// resolved, for what a boot is still short of then ([`await_display`]).
 /// `run_round` runs one prompt → authenticate → launch round against the
 /// supplied authenticator and returns `true` to open another round or
 /// `false` when the console is dead and the supervisor should return
@@ -81,39 +102,52 @@ pub enum DbLoad {
 /// before the root is mounted pick up the database the instant it becomes
 /// available, instead of caching a stale answer for its whole lifetime
 /// (`plans/PI.md` P11).
-pub fn supervise<L, W, R>(offer: &dyn HashOffer, load_db: L, mut wait: W, mut run_round: R)
-where
+pub fn supervise<L, W, S, R>(
+    offer: &dyn HashOffer,
+    load_db: L,
+    mut wait: W,
+    settle: S,
+    mut run_round: R,
+) where
     L: Fn() -> DbLoad,
     W: FnMut(),
+    S: FnOnce(),
     R: FnMut(&dyn Authenticator, Option<&UsersDb>) -> bool,
 {
     let deny = DenyAll;
+    let mut settle = Some(settle);
     loop {
-        match load_db() {
+        let db = match load_db() {
             // The unlock has not finished: do not prompt (it would race the
             // `ARXFS passphrase:` prompt for the console). Block until it
             // resolves, then re-check — never a busy spin, `wait` parks the
             // task off the run queue.
-            DbLoad::Pending => wait(),
-            DbLoad::Present(db) => {
-                if !run_round(&LiveAuthenticator::new(&load_db, offer), Some(&db)) {
-                    return;
-                }
+            DbLoad::Pending => {
+                wait();
+                continue;
             }
-            DbLoad::Absent => {
-                if !run_round(&deny, None) {
-                    return;
-                }
-            }
+            DbLoad::Present(db) => Some(db),
+            DbLoad::Absent => None,
+        };
+        if let Some(settle) = settle.take() {
+            settle();
+        }
+        let again = match &db {
+            Some(db) => run_round(&LiveAuthenticator::new(&load_db, offer), Some(db)),
+            None => run_round(&deny, None),
+        };
+        if !again {
+            return;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{supervise, DbLoad};
+    use super::{await_display, supervise, DbLoad};
     use crate::auth::HashOffer;
     use crate::session::Credentials;
+    use crate::view::{InputWait, InputWake};
 
     use alloc::vec;
     use core::cell::{Cell, RefCell};
@@ -188,6 +222,7 @@ mod tests {
                 }
             },
             || waits.set(waits.get() + 1),
+            || {},
             |authenticator, _db| {
                 let accepted = authenticator
                     .authenticate(&Credentials {
@@ -206,6 +241,49 @@ mod tests {
         assert_eq!(outcomes.into_inner(), vec![true]);
     }
 
+    /// What a wait was asked for: its bound in milliseconds, and whether it may end
+    /// for a graphical login.
+    #[derive(Default)]
+    struct Waits(RefCell<vec::Vec<(u128, bool)>>);
+
+    impl InputWait for Waits {
+        fn wait(&self, bound: core::time::Duration, may_yield: bool) -> InputWake {
+            self.0.borrow_mut().push((bound.as_millis(), may_yield));
+            InputWake::Elapsed
+        }
+    }
+
+    /// A display's driver that waited for the boot's screen comes up a moment after
+    /// login does, so the first round, and no later one, gives it that moment, once
+    /// the root has resolved. The wait ends for the display, or for somebody typing.
+    #[test]
+    fn a_boot_s_first_round_alone_waits_for_a_display_on_its_way() {
+        for (awaited, asked) in [(true, vec![(500, true)]), (false, vec![])] {
+            let waits = Waits::default();
+            let loads = Cell::new(0u32);
+            let rounds = Cell::new(0u32);
+            supervise(
+                &Offers::default(),
+                || {
+                    loads.set(loads.get() + 1);
+                    if loads.get() == 1 {
+                        DbLoad::Pending
+                    } else {
+                        DbLoad::Present(db())
+                    }
+                },
+                || assert!(waits.0.borrow().is_empty(), "the root comes first"),
+                || await_display(awaited, &waits),
+                |_, _| {
+                    assert_eq!(*waits.0.borrow(), asked);
+                    rounds.set(rounds.get() + 1);
+                    rounds.get() < 3
+                },
+            );
+            assert_eq!(rounds.get(), 3);
+        }
+    }
+
     /// An installer image (or an unlock that gave up) reports `Absent`:
     /// `login` runs its fail-closed deny-all prompt straight away and never
     /// waits.
@@ -218,6 +296,7 @@ mod tests {
             &offers,
             || DbLoad::Absent,
             || waits.set(waits.get() + 1),
+            || {},
             |authenticator, _db| {
                 denied.set(
                     authenticator
@@ -256,6 +335,7 @@ mod tests {
                 }
             },
             || {},
+            || {},
             |authenticator, _db| {
                 let round = calls.get();
                 calls.set(round + 1);
@@ -282,6 +362,7 @@ mod tests {
             &offers,
             || DbLoad::Present(db()),
             || {},
+            || {},
             |_authenticator, database| {
                 seen.borrow_mut()
                     .push(database.map(|db| db.records().len()));
@@ -305,6 +386,7 @@ mod tests {
                 let password: &[u8] = if reset.get() { b"fresh" } else { b"root" };
                 DbLoad::Present(db_with(password))
             },
+            || {},
             || {},
             |authenticator, _db| {
                 let attempt = |password| {
@@ -333,6 +415,7 @@ mod tests {
         supervise(
             &offers,
             || DbLoad::Present(db()),
+            || {},
             || {},
             |authenticator, _db| {
                 let attempt = |password| {
@@ -374,6 +457,7 @@ mod tests {
             &offers,
             || DbLoad::Absent,
             || {},
+            || {},
             |_authenticator, database| {
                 seen.borrow_mut().push(database.is_some());
                 false
@@ -395,6 +479,7 @@ mod tests {
                 loads.set(loads.get() + 1);
                 DbLoad::Absent
             },
+            || {},
             || {},
             |_authenticator, _db| {
                 rounds.set(rounds.get() + 1);

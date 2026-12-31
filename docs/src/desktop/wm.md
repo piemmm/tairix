@@ -294,13 +294,14 @@ allocated fresh and painted whole, since it holds no pixels a partial paint
 could preserve; a heap that will not give one back leaves the desktop exactly
 as it was rather than blanking it.
 
-`Compositor::dissolve_desktop(paint)` brings another layer in over the one on
-screen. `paint` draws the whole of it once, and `arrive_desktop(arrived)` says
+`Compositor::dissolve_desktop(arriving)` brings another layer, already drawn, in over
+the one on screen, and `arrive_desktop(arrived)` says
 how much of it shows; each row of the desktop is then the two layers mixed at
 that weight as it is composed, beneath every shadow, window and frost, so a step
 paints nothing. The layer being left is let go once the other has wholly arrived;
 until then `repaint_left_desktop` repaints it as `repaint_desktop` repaints the
-one arriving. A screen that changes size cuts the dissolve to its end.
+one arriving. A screen that changes size cuts the dissolve to its end, and where either
+layer is not the screen's size the arriving one is simply put up.
 
 Pointer and keyboard input that resolves to no window is reported to the
 desktop layer's owner rather than swallowed: see *Input routing*, below.
@@ -2021,20 +2022,18 @@ identity reserves no slot and its title takes that leading edge on its own.
   `ShellWindowHost` records against the compositor window it just opened.
   The session's `resolve_window_identities` then drains those records — the
   step immediately after the serve pass, because the attested-caller table
-  and the launch records are both borrowed while a request is served — maps
-  each pid to the bundle the desktop launched (`LaunchTable`) and resolves
-  that bundle's own icon through the one chain a taskbar pin uses
-  (`bundle_manifest_path` → `decode_bundle_manifest` → `bundle_icon_source`
-  → the session's single `ArtworkCache` and sandboxed rasteriser). No string
-  an app supplies can choose the icon, and one app's pid cannot yield another
-  app's artwork.
-- **The same identity dresses both surfaces.** That one resolution gives the
-  window its title-bar icon *and* its taskbar entry its icon
-  (`TaskList::set_artwork` through `DesktopShell::set_task_artwork`), so a
-  running application is recognised on the bar by its own icon — pinned or
-  not — and the two surfaces can never name different applications. The
-  bundle's manifest is read once and rasterised per slot, because the slots
-  differ only in pixel side.
+  is borrowed while a request is served — takes the application the kernel
+  attests each process runs, finds the one installed bundle whose manifest
+  declares it (`BundleIndex::path_of`), and resolves that bundle's own icon
+  through the session's single `ArtworkCache` and sandboxed rasteriser. No string
+  an app supplies can choose the icon, and one app's process cannot yield another
+  app's artwork. A window opened before the walk of the installed bundles has
+  ended, or whose icon is still being decoded, is asked about again when that lands.
+- **The same bundle dresses both surfaces.** The icon bar's slot takes its
+  picture from the same index and the same cache (`AppBarService::slots`), so a
+  running application is recognised on the bar by its own icon and the two
+  surfaces can never name different applications. The icon is rasterised per
+  slot, because the slots differ only in pixel side.
 - **Total resolution, and a window always opens.** An unidentified caller (a
   shell-spawned app, a child process) gets no icon at all rather than a
   fabricated badge. An identified bundle whose artwork is missing, refused,
@@ -2045,7 +2044,7 @@ identity reserves no slot and its title takes that leading edge on its own.
   reports the slot side for that window's laid-out title band at the active
   scale, and `Compositor::set_window_identity` takes the identity plus the
   artwork already rasterised at it, dirtying only the title band and dropping
-  only that window's chrome-cache entry; `Taskbar::task_icon_side` reports the
+  only that window's chrome-cache entry; `Taskbar::app_icon_side` reports the
   bar's own slot side the same way. A second window of the same application
   costs a cache lookup for each: the shared `ArtworkCache` serves both without
   re-reading or re-decoding the asset.

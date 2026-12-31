@@ -1,6 +1,6 @@
 //! The device manager's reactive match-and-load loop.
 //!
-//! The `Run` service fetches the kernel-decoded driver catalogue once (the
+//! The `Run` service fetches the kernel-decoded driver catalogue (the
 //! read-only `/System` store is static for the life of the system), then reads the discovered hardware tree, loads a
 //! driver for every node that matches a catalogue bundle, and **blocks**
 //! until the tree changes and re-reads it — the reactive discovery the
@@ -49,7 +49,7 @@ use crate::netcfg::{
     NetworkConfigSource, NetworkInterfaceConfigSource,
 };
 use crate::presence::{BootSettle, Devices, Pending, Presence};
-use crate::store::{fetch_catalogue, CatalogueDriver, DriverStoreCall};
+use crate::store::{fetch_catalogue, Catalogue, CatalogueDriver, DriverStoreCall};
 use crate::wlanbind::{bind_radios, WlanBindState, WlandBind};
 
 /// The kernel-facing hardware-tree operations the reactive loop performs,
@@ -72,6 +72,11 @@ pub trait HwTreeService {
     /// moved, [`Errno::TimedOut`] if the deadline elapsed with neither
     /// moving, or fails closed with the reported [`Errno`].
     fn wait_for_change(&mut self, timeout_ns: u64) -> Result<Woken, Errno>;
+
+    /// Whether the tree has moved since it was last read, so far as is known without
+    /// waiting. Any other move met on the way is the next
+    /// [`wait_for_change`](Self::wait_for_change)'s to answer.
+    fn has_moved(&mut self) -> bool;
 
     /// Report the decoded snapshot header (its generation and node count)
     /// after a read.
@@ -158,7 +163,7 @@ const DEFERRED_RETRY_NS: u64 = 250_000_000;
 /// past the first few the timer is only a guard against a missed one.
 const DEFERRED_RETRY_MAX_NS: u64 = 60_000_000_000;
 
-/// (Re)fetch the catalogue while it has not yet been obtained, then — reading
+/// Fetch the catalogue again while it is not yet the whole store, then — reading
 /// the current tree through `tree` again (reporting and collecting its nodes)
 /// only once it has moved since `read` was taken — unload the drivers of nodes
 /// that left it and match-and-load each node through `store`.
@@ -170,15 +175,17 @@ const DEFERRED_RETRY_MAX_NS: u64 = 60_000_000_000;
 /// changes nothing they act on. The configuration deliveries run on every
 /// reaction.
 ///
-/// The catalogue is retried while `catalogue` is [`None`]: the kernel serves
-/// the store endpoint only once the boot floor has the system volume up, so a
-/// fetch issued before then fails with the endpoint unbound. Nothing bumps
-/// the hardware-tree generation when that endpoint appears, so the retry is
-/// driven by [`run`]'s own bounded deadline
-/// ([`DEFERRED_RETRY_NS`]) rather than by a tree change. Until the
-/// catalogue is obtained, matching runs against an empty candidate set, so
-/// every node is observed and left unbound, then loaded on the
-/// re-evaluation once the store is reachable.
+/// Answers whether drivers are left to load, over the tree read again
+/// ([`match_and_load`]): nothing but the unload and the loads was then done, and
+/// the caller reacts again at once.
+///
+/// The kernel serves the store endpoint only once the boot floor has the system
+/// volume up, so a fetch issued before then fails with the endpoint unbound, and it
+/// answers one issued while it is still reading the store with what it has read.
+/// Once it has read it all it bumps the hardware-tree generation; [`run`]'s own
+/// bounded deadline ([`DEFERRED_RETRY_NS`]) guards the rest. Until the whole
+/// catalogue is obtained, a node is bound only to a driver no other could outrank,
+/// and otherwise observed and left unbound.
 ///
 /// # Errors
 ///
@@ -195,10 +202,11 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
     memory: &mut Memory,
     reply_buf: &mut [u8],
     sink: &dyn Sink,
-) -> Result<(), Errno> {
-    let catalogue_arrived = fetch_missing_catalogue(store, memory, reply_buf, sink);
+) -> Result<bool, Errno> {
+    let catalogue_arrived = fetch_missing_drivers(store, memory, reply_buf, sink);
     let read = &mut memory.read;
     let state = &mut memory.state;
+    let handed = &mut memory.handed;
     if read.stale {
         read.again(tree)?;
         state.generation = read.generation;
@@ -212,44 +220,35 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
     // A node id is never reissued, so a snapshot with the same ids and serving
     // roles, no driver ended, no restart due and nothing left over from the
     // last pass gives the tree passes nothing to do.
-    let restructured = catalogue_arrived
+    let restructured = core::mem::take(&mut memory.loads_left)
+        || catalogue_arrived
         || present != state.observed
         || serving != state.serving
         || state.any_ended(nodes)
         || state.restart_due();
     // A driver settling changes nothing the match acts on, but it is when the
     // device's channels may be read.
-    let channels_moved = restructured
-        || settled != memory.settled
-        || memory.netbind.has_deferred_work()
-        || memory.wlanbind.has_deferred_work()
-        || memory.audiobind.has_deferred_work();
+    let channels_moved = restructured || settled != memory.settled || handed.channels_owed();
     if restructured {
-        // Match against the obtained catalogue, or an empty set while it is
-        // not yet available (every node left unbound until the store binds).
-        let drivers: &[CatalogueDriver] = memory.catalogue.as_deref().unwrap_or(&[]);
-        let mut candidates: Vec<DriverCandidate<'_>> = Vec::new();
-        candidates
-            .try_reserve_exact(drivers.len())
-            .map_err(|_| Errno::OutOfMemory)?;
-        candidates.extend(drivers.iter().map(CatalogueDriver::candidate));
-        // Unload before loading, so a device replaced between two reactions
-        // never has its old and new driver running at once.
-        unload_vanished(
-            &|id| present.binary_search(&id).is_ok(),
-            store,
-            reply_buf,
-            state,
-            sink,
-        );
-        match_and_load(nodes, drivers, &candidates, store, reply_buf, state, sink);
+        let moved = &mut || tree.has_moved();
+        let catalogue = &memory.catalogue;
+        let left = drive(
+            nodes, &present, catalogue, store, reply_buf, state, sink, moved,
+        )?;
+        if left {
+            memory.loads_left = true;
+            read.stale = true;
+            return Ok(true);
+        }
     }
+    // After the loads, during which a service may have started.
+    handed.learn_starts(seams.peers);
     // Deliver the stack-wide `net.*` policy to the network stack once,
     // before binding any channel, so a freshly-bound interface adopts it at
     // construction. Fail-soft: an unreadable store (pre-unlock) or a stack
     // not yet up is retried on the next generation bump.
-    deliver_network_settings(seams.netcfg, &mut memory.netconfig, seams.netstack, sink);
-    audiobind::deliver_audio_baseline(seams.audiocfg, &mut memory.audiobind, seams.audiod, sink);
+    deliver_network_settings(seams.netcfg, &mut handed.netconfig, seams.netstack, sink);
+    audiobind::deliver_audio_baseline(seams.audiocfg, &mut handed.audiobind, seams.audiod, sink);
     if channels_moved {
         // Hand each device's channels to their services, fail-soft (a service
         // not yet up is retried).
@@ -257,41 +256,39 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
         bind_channels(
             nodes,
             &memory.live,
-            &mut memory.netbind,
+            &mut handed.netbind,
             seams.netstack,
             sink,
         );
-        audiobind::bind_new_channels(nodes, &mut memory.audiobind, seams.audiod, sink);
+        audiobind::bind_new_channels(nodes, &mut handed.audiobind, seams.audiod, sink);
     }
     // After the hand-off, so an interface that bound this cycle is configured
     // in the same reaction.
     deliver_interface_configs(
         seams.netifcfg,
-        &mut memory.netifconfig,
-        &memory.netbind,
+        &mut handed.netifconfig,
+        &handed.netbind,
         seams.netstack,
         sink,
     );
     // After the configuration, so a radio is handed to the wireless service
     // under the name the stack now has for it.
-    let names = radio_names(&memory.netbind, &memory.netifconfig);
-    if channels_moved || names != memory.radio_names || memory.wlanbind.has_deferred_work() {
+    let names = radio_names(&handed.netbind, &handed.netifconfig);
+    if channels_moved || names != memory.radio_names || handed.wlanbind.has_deferred_work() {
         memory.radio_names = names;
         bind_radios(
             &memory.live,
             &memory.radio_names,
-            &mut memory.wlanbind,
+            &mut handed.wlanbind,
             seams.wland,
             sink,
         );
     }
     memory.settled = settled;
-    let channels_owed = memory.netbind.has_deferred_work()
-        || memory.wlanbind.has_deferred_work()
-        || memory.audiobind.has_deferred_work();
+    let channels_owed = handed.channels_owed();
     if memory.settle.observe(
         now_ns,
-        memory.catalogue.is_some(),
+        memory.catalogue.whole,
         pending(nodes, state, channels_owed),
         sink,
     ) {
@@ -305,27 +302,74 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
     }
     state.observed = present;
     state.serving = serving;
-    Ok(())
+    Ok(false)
 }
 
-/// Fetch the driver-store catalogue while none is held, answering whether it
-/// arrived.
+/// Unload the drivers of the nodes no longer `present`, then load one of `catalogue`
+/// for each of `nodes` that wants it, answering whether any is left to load
+/// ([`match_and_load`]).
+///
+/// Unloading goes first, so a device replaced between two reactions never has its
+/// old and new driver running at once.
+///
+/// # Errors
+///
+/// [`Errno::OutOfMemory`] when the candidate list cannot be allocated.
+// As `match_and_load`, whose inputs these are.
+#[allow(clippy::too_many_arguments)]
+fn drive<C: DriverStoreCall>(
+    nodes: &[HwNode],
+    present: &[u32],
+    catalogue: &Catalogue,
+    store: &mut C,
+    reply_buf: &mut [u8],
+    state: &mut AutoloadState,
+    sink: &dyn Sink,
+    moved: &mut dyn FnMut() -> bool,
+) -> Result<bool, Errno> {
+    let mut candidates: Vec<DriverCandidate<'_>> = Vec::new();
+    candidates
+        .try_reserve_exact(catalogue.drivers.len())
+        .map_err(|_| Errno::OutOfMemory)?;
+    candidates.extend(catalogue.drivers.iter().map(CatalogueDriver::candidate));
+    unload_vanished(
+        &|id| present.binary_search(&id).is_ok(),
+        store,
+        reply_buf,
+        state,
+        sink,
+    );
+    Ok(match_and_load(
+        nodes,
+        catalogue,
+        &candidates,
+        store,
+        reply_buf,
+        state,
+        sink,
+        moved,
+    ))
+}
+
+/// Fetch the driver-store catalogue while that held is not the whole store,
+/// answering whether there is more in it.
 ///
 /// Fail-soft: no store served yet (an unbound endpoint) or an unreadable store
 /// loads nothing this cycle, and the service keeps observing and asks again on
 /// the next re-evaluation.
-fn fetch_missing_catalogue<C: DriverStoreCall>(
+fn fetch_missing_drivers<C: DriverStoreCall>(
     store: &mut C,
     memory: &mut Memory,
     reply_buf: &mut [u8],
     sink: &dyn Sink,
 ) -> bool {
-    if memory.catalogue.is_some() {
+    if memory.catalogue.whole {
         return false;
     }
     if let Ok(fetched) = fetch_catalogue(store, reply_buf) {
-        memory.catalogue = Some(fetched);
-        true
+        let more = fetched != memory.catalogue;
+        memory.catalogue = fetched;
+        more
     } else {
         log_event(
             sink,
@@ -471,11 +515,11 @@ fn serving_roles(nodes: &[HwNode]) -> Result<Vec<(u32, u8)>, Errno> {
 ///   again only on a wake for a move of the tree itself; a move of the mount
 ///   table or a deadline reacts over the tree as last read.
 ///
-/// The catalogue is fetched lazily and retried while it has not been
-/// obtained: the kernel store service binds its endpoint after the boot tree
-/// settles, so the first fetch may fail and is retried on the re-evaluation
-/// the kernel triggers when it binds (once
-/// obtained, the static read-only store is not re-fetched).
+/// The catalogue is fetched lazily and again until it is the whole store: the kernel
+/// store service binds its endpoint after the boot tree settles, so the first fetch
+/// may fail, and answers with what it has read so far. The re-evaluations it triggers
+/// when it binds and when it has read the store fetch again; the whole of the
+/// static read-only store is not fetched twice.
 ///
 /// Through `tree`'s [`Presence`] it announces the device manager's readiness
 /// once the hardware present at boot has settled ([`BootSettle`]), and asks
@@ -498,8 +542,7 @@ pub fn run<T: HwTreeService + Presence, C: DriverStoreCall>(
     budget: Option<u32>,
 ) -> Result<(), Errno> {
     let mut memory = Memory::new();
-    memory.note_incarnations(seams.peers);
-    react_once(tree, store, &mut seams, &mut memory, reply_buf, sink)?;
+    while react_once(tree, store, &mut seams, &mut memory, reply_buf, sink)? {}
     let mut reactions = 0u32;
     let mut retry_ns = DEFERRED_RETRY_NS;
     loop {
@@ -512,9 +555,9 @@ pub fn run<T: HwTreeService + Presence, C: DriverStoreCall>(
         // nothing for the life of the boot. Each deferral reports concrete
         // work in hand, so a machine with no such device still waits
         // indefinitely rather than polling.
-        let outstanding = memory.catalogue.is_none()
-            || memory.channels_owed()
-            || memory.netconfig.has_deferred_work();
+        let outstanding = !memory.catalogue.whole
+            || memory.handed.channels_owed()
+            || memory.handed.netconfig.has_deferred_work();
         if !outstanding {
             retry_ns = DEFERRED_RETRY_NS;
         }
@@ -536,7 +579,7 @@ pub fn run<T: HwTreeService + Presence, C: DriverStoreCall>(
                 retry_ns = DEFERRED_RETRY_NS;
                 match woken {
                     Woken::Tree => memory.read.stale = true,
-                    Woken::Services => memory.reoffer_restarted(seams.peers),
+                    Woken::Services => memory.handed.reoffer_restarted(seams.peers),
                     // The mount table moved: re-react over the tree as last
                     // read.
                     Woken::Mounts => {}
@@ -551,7 +594,7 @@ pub fn run<T: HwTreeService + Presence, C: DriverStoreCall>(
             }
             Err(err) => return Err(err),
         }
-        react_once(tree, store, &mut seams, &mut memory, reply_buf, sink)?;
+        while react_once(tree, store, &mut seams, &mut memory, reply_buf, sink)? {}
         reactions += 1;
     }
 }
@@ -581,7 +624,8 @@ pub struct Seams<'a> {
 /// implementation reads each service's standing through the System
 /// Information API's ungated service-state query.
 pub trait Peers {
-    /// How many times this boot has started the service named `service`.
+    /// How many times this boot has started the service named `service`: nought where
+    /// it has not yet.
     ///
     /// # Errors
     ///
@@ -611,23 +655,24 @@ impl Peer {
     }
 }
 
+/// Which start of `peer` is running, once it has been started and where that can be
+/// read.
+fn start_of(peer: Peer, peers: &mut dyn Peers) -> Option<u32> {
+    let started = peers.incarnation(peer.service()).ok();
+    started.filter(|&start| start > 0)
+}
+
 /// What the loop remembers from one reaction to the next.
 struct Memory {
-    /// The driver catalogue, once fetched.
-    catalogue: Option<Vec<CatalogueDriver>>,
-    /// Whether the stack-wide `net.*` policy has been delivered.
-    netconfig: NetConfigState,
-    /// Which per-interface configurations have been delivered.
-    netifconfig: NetIfConfigState,
-    /// Which NIC channels the network stack holds, and each device's name.
-    netbind: NetBindState,
-    /// Which radio control channels the wireless service holds.
-    wlanbind: WlanBindState,
-    /// Which sound channels the audio service holds.
-    audiobind: AudioBindState,
+    /// The driver catalogue as last fetched: of no drivers, and not the whole, until
+    /// the store answers.
+    catalogue: Catalogue,
+    handed: Handed,
     /// The per-node bindings and decisions, so a re-match of a changed tree
     /// re-logs only the nodes whose decision changed.
     state: AutoloadState,
+    /// The last pass broke off with drivers left to load.
+    loads_left: bool,
     settle: BootSettle,
     devices: Devices,
     /// The tree as last read, its buffer kept and grown to the tree.
@@ -638,35 +683,75 @@ struct Memory {
     live: BTreeMap<u32, DeviceChannels>,
     /// The name each device's interface had when radios were last handed on.
     radio_names: BTreeMap<u32, [u8; IF_NAME_LEN]>,
-    /// Which start of each [`Peer`] was last seen running, by its order in
-    /// [`Peer::ALL`]; `None` where it could not be read.
-    incarnations: [Option<u32>; Peer::ALL.len()],
 }
 
 impl Memory {
     fn new() -> Self {
         Self {
-            catalogue: None,
-            netconfig: NetConfigState::new(),
-            netifconfig: NetIfConfigState::new(),
-            netbind: NetBindState::new(),
-            wlanbind: WlanBindState::default(),
-            audiobind: AudioBindState::new(),
+            catalogue: Catalogue::default(),
+            handed: Handed::new(),
             state: AutoloadState::default(),
+            loads_left: false,
             settle: BootSettle::default(),
             devices: Devices::default(),
             read: TreeRead::new(),
             settled: Vec::new(),
             live: BTreeMap::new(),
             radio_names: BTreeMap::new(),
-            incarnations: [None; Peer::ALL.len()],
+        }
+    }
+}
+
+/// What each [`Peer`] has been handed, and which start of it holds that.
+struct Handed {
+    /// Whether the stack-wide `net.*` policy has been delivered.
+    netconfig: NetConfigState,
+    /// Which per-interface configurations have been delivered.
+    netifconfig: NetIfConfigState,
+    /// Which NIC channels the network stack holds, and each device's name.
+    netbind: NetBindState,
+    /// Which radio control channels the wireless service holds.
+    wlanbind: WlanBindState,
+    /// Which sound channels the audio service holds.
+    audiobind: AudioBindState,
+    /// The start of each peer by its order in [`Peer::ALL`]; `None` where that is not
+    /// known.
+    starts: [Option<u32>; Peer::ALL.len()],
+}
+
+impl Handed {
+    fn new() -> Self {
+        Self {
+            netconfig: NetConfigState::new(),
+            netifconfig: NetIfConfigState::new(),
+            netbind: NetBindState::new(),
+            wlanbind: WlanBindState::default(),
+            audiobind: AudioBindState::new(),
+            starts: [None; Peer::ALL.len()],
         }
     }
 
-    /// Note which start of each peer runs.
-    fn note_incarnations(&mut self, peers: &mut dyn Peers) {
+    /// Learn which start runs of each peer that holds nothing yet, where that is not
+    /// known. One that already does may have started afresh since, so what is read of
+    /// it only now would not say whether it still holds that.
+    fn learn_starts(&mut self, peers: &mut dyn Peers) {
         for peer in Peer::ALL {
-            self.incarnations[peer as usize] = peers.incarnation(peer.service()).ok();
+            if self.starts[peer as usize].is_none() && !self.holds(peer) {
+                self.starts[peer as usize] = start_of(peer, peers);
+            }
+        }
+    }
+
+    /// Whether `peer` has been handed anything.
+    fn holds(&self, peer: Peer) -> bool {
+        match peer {
+            Peer::Netstack => {
+                self.netbind.nics().next().is_some()
+                    || self.netconfig.is_delivered()
+                    || self.netifconfig.has_delivered()
+            }
+            Peer::Wland => self.wlanbind.records().next().is_some(),
+            Peer::Audiod => self.audiobind.has_delivered(),
         }
     }
 
@@ -676,8 +761,8 @@ impl Memory {
     /// offered again, as a restart would be.
     fn reoffer_restarted(&mut self, peers: &mut dyn Peers) {
         for peer in Peer::ALL {
-            let running = peers.incarnation(peer.service()).ok();
-            let known = core::mem::replace(&mut self.incarnations[peer as usize], running);
+            let running = start_of(peer, peers);
+            let known = core::mem::replace(&mut self.starts[peer as usize], running);
             if running.is_none() || running != known {
                 self.reoffer_to(peer);
             }
@@ -708,6 +793,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::frame_catalogue;
     use crate::testsink::RecordingSink;
 
     use alloc::vec;
@@ -715,10 +801,10 @@ mod tests {
 
     use tairix_abi::blkio::FaultDomainState;
     use tairix_abi::driver_store::{
-        encode_catalogue_reply, encode_load_reply, encode_unload_reply, StoreRequest,
+        encode_catalogue_reply, encode_load_reply, encode_unload_reply, CatalogueItem, StoreRequest,
     };
     use tairix_abi::hwtree::{HwDeviceClass, HwMatchKey, HW_NODE_ROOT};
-    use tairix_abi::DriverBindKey;
+    use tairix_abi::{DriverBindKey, EXACT_BIND_PRIORITY};
 
     /// Encode `[HwTreeHeader][HwNode; n]` exactly as the kernel store does.
     fn encode(generation: u64, nodes: &[HwNode]) -> Vec<u8> {
@@ -755,6 +841,8 @@ mod tests {
         settled: usize,
         /// Every sound asked for, in order.
         cues: Vec<SoundEvent>,
+        /// The tree has moved each time it is asked about, up to this many.
+        moves: usize,
     }
 
     impl ScriptedTree {
@@ -770,6 +858,7 @@ mod tests {
                 tick: 0,
                 settled: 0,
                 cues: Vec::new(),
+                moves: 0,
             }
         }
     }
@@ -807,6 +896,12 @@ mod tests {
             self.waited_under.push(timeout_ns);
             self.clock += self.tick;
             Ok(Woken::Tree)
+        }
+
+        fn has_moved(&mut self) -> bool {
+            let moved = self.moves > 0;
+            self.moves -= usize::from(moved);
+            moved
         }
 
         fn on_header(&mut self, _header: &HwTreeHeader) {}
@@ -867,14 +962,7 @@ mod tests {
     impl DriverStoreCall for ScriptedStore {
         fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
             match StoreRequest::decode(request)? {
-                StoreRequest::Catalogue => {
-                    let entries: Vec<(u32, &[DriverBindKey])> = self
-                        .catalogue
-                        .iter()
-                        .map(|(id, keys)| (*id, keys.as_slice()))
-                        .collect();
-                    encode_catalogue_reply(reply, &entries)
-                }
+                StoreRequest::Catalogue => frame_catalogue(reply, &self.catalogue),
                 StoreRequest::Load { bundle_id, node_id } => {
                     self.ops.push(StoreOp::Load { bundle_id, node_id });
                     // A distinct, non-zero handle per load: every load spawns
@@ -1071,6 +1159,67 @@ mod tests {
             sink.ids().contains(&events::NODE_BOUND.0),
             "{:?}",
             sink.ids()
+        );
+    }
+
+    /// What a driver just loaded reveals is driven before what was only next in line,
+    /// and the hardware has not settled while a driver is left to load.
+    ///
+    /// Regression: a pass loaded every driver of the tree as it was when it began, so
+    /// a keyboard's bus waited behind a graphics driver to be so much as looked for.
+    #[test]
+    fn what_a_driver_reveals_is_driven_before_what_was_next_in_line() {
+        let [bus, kbd, other] = [0xB0, 0x1234, 0x0757].map(HwMatchKey::virtio);
+        let node = |id, class, key| {
+            let mut node = HwNode::new(id, 1, class);
+            node.push_match_key(key).expect("key fits");
+            node.set_settled(true);
+            node.set_driven(true);
+            node
+        };
+        let found = [
+            HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root),
+            node(2, HwDeviceClass::Display, other),
+            node(3, HwDeviceClass::Other, other),
+            node(4, HwDeviceClass::Bus, bus),
+            node(5, HwDeviceClass::Input, kbd),
+        ];
+        let first_reaction = |snapshots: Vec<Vec<u8>>| {
+            let mut tree = ScriptedTree::new(snapshots);
+            tree.moves = 1;
+            let catalogue = [(1, bus), (2, kbd), (3, other)];
+            let mut store = ScriptedStore::new(
+                catalogue
+                    .map(|(id, key)| (id, vec![DriverBindKey::new(5, key)]))
+                    .to_vec(),
+            );
+            let done = run(
+                &mut tree,
+                &mut store,
+                Seams {
+                    netstack: &mut NoNetstack,
+                    wland: &mut NoWland,
+                    audiod: &mut NoAudiod,
+                    audiocfg: &mut NoAudioBaseline,
+                    netcfg: &mut NoConfig,
+                    netifcfg: &mut NoIfConfig,
+                    peers: &mut SamePeers,
+                },
+                &RecordingSink::new(),
+                &mut [0u8; 4096],
+                Some(0),
+            );
+            (done, store.loads(), tree.settled)
+        };
+        let before = encode(1, &found[..4]);
+        assert_eq!(
+            first_reaction(vec![before.clone(), encode(2, &found)]),
+            (Ok(()), vec![(1, 4), (2, 5), (3, 3), (3, 2)], 1)
+        );
+        assert_eq!(
+            first_reaction(vec![before]),
+            (Err(Errno::NotFound), vec![(1, 4)], 0),
+            "broken off, over a tree that is then gone"
         );
     }
 
@@ -1933,6 +2082,10 @@ mod tests {
             })
         }
 
+        fn has_moved(&mut self) -> bool {
+            false
+        }
+
         fn on_header(&mut self, _header: &HwTreeHeader) {}
 
         fn on_node(&mut self, _node: &HwNode) {}
@@ -2039,8 +2192,11 @@ mod tests {
     }
 
     /// A network stack counting the channels handed to it.
+    #[derive(Default)]
     struct CountsBinds {
         binds: RefCell<Vec<u32>>,
+        /// Offers it is not up for yet.
+        absent: usize,
     }
 
     impl NetstackBind for CountsBinds {
@@ -2055,6 +2211,10 @@ mod tests {
             _node_location: u64,
             channel: u32,
         ) -> Result<tairix_abi::net_ipc::BoundDriver, Errno> {
+            if self.absent > 0 {
+                self.absent -= 1;
+                return Err(Errno::NotFound);
+            }
             self.binds.borrow_mut().push(channel);
             Ok(tairix_abi::net_ipc::BoundDriver {
                 mac: [2, 0, 0, 0, 0, 1],
@@ -2150,9 +2310,7 @@ mod tests {
             woken: vec![Woken::Mounts, Woken::Services],
         };
         let mut store = ScriptedStore::new(Vec::new());
-        let mut netstack = CountsBinds {
-            binds: RefCell::new(Vec::new()),
-        };
+        let mut netstack = CountsBinds::default();
         let sink = RecordingSink::new();
         let mut reply_buf = vec![0u8; 64 * 1024];
         run(
@@ -2205,9 +2363,7 @@ mod tests {
             woken: vec![Woken::Services],
         };
         let mut store = ScriptedStore::new(Vec::new());
-        let mut netstack = CountsBinds {
-            binds: RefCell::new(Vec::new()),
-        };
+        let mut netstack = CountsBinds::default();
         let mut wland = CountsDevices::default();
         let sink = RecordingSink::new();
         let mut reply_buf = vec![0u8; 64 * 1024];
@@ -2255,6 +2411,168 @@ mod tests {
         assert_eq!(radios.len(), 1);
     }
 
+    /// Peers whose start is answered as `answers` has it, each peer's own looks counted
+    /// and the last answer standing.
+    struct Answers<'a> {
+        answers: &'a [Result<u32, Errno>],
+        looks: BTreeMap<Vec<u8>, usize>,
+    }
+
+    impl Peers for Answers<'_> {
+        fn incarnation(&mut self, service: &str) -> Result<u32, Errno> {
+            let looks = self.looks.entry(service.as_bytes().to_vec()).or_default();
+            let answer = self.answers[(*looks).min(self.answers.len() - 1)];
+            *looks += 1;
+            answer
+        }
+    }
+
+    /// What the stack was handed of [`settled_radio`], and how often the wireless service
+    /// was handed its half, over the moves `woken`: the stack absent for its first
+    /// `absent` offers, and each peer's start as `answers` has it.
+    fn handed_over(
+        woken: &[Woken],
+        absent: usize,
+        answers: &[Result<u32, Errno>],
+    ) -> (Vec<u32>, usize) {
+        let mut tree = FixedSnapshotTree {
+            snapshot: settled_radio(),
+            reads: 0,
+            woken: woken.to_vec(),
+        };
+        let mut netstack = CountsBinds {
+            absent,
+            ..CountsBinds::default()
+        };
+        let mut wland = CountsDevices::default();
+        run(
+            &mut tree,
+            &mut ScriptedStore::new(Vec::new()),
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut wland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut Answers {
+                    answers,
+                    looks: BTreeMap::new(),
+                },
+            },
+            &RecordingSink::new(),
+            &mut vec![0u8; 64 * 1024],
+            u32::try_from(woken.len()).ok(),
+        )
+        .expect("every reaction runs");
+        (netstack.binds.into_inner(), wland.binds.len())
+    }
+
+    /// The device manager starts before the services it hands channels to and before the
+    /// one that says which start of each runs, so at first nobody can say, or a service
+    /// has yet to start. What it learns by the time it hands one anything is no restart.
+    ///
+    /// Regression: every service was offered everything a second time once any had moved,
+    /// and an audio service with two devices refused itself the port of the second.
+    #[test]
+    fn a_peer_first_known_when_it_is_handed_its_channels_is_not_offered_them_again() {
+        let moves = [Woken::Tree, Woken::Services, Woken::Services];
+        for unknown in [Err(Errno::NotFound), Ok(0)] {
+            assert_eq!(
+                handed_over(&moves, 1, &[unknown, Ok(1)]),
+                (vec![4], 1),
+                "{unknown:?}"
+            );
+        }
+        assert_eq!(
+            handed_over(&moves, 1, &[Err(Errno::NotFound), Ok(1), Ok(2)]),
+            (vec![4, 4], 2),
+            "a restart since then is one"
+        );
+    }
+
+    /// A store each of whose loads takes long enough for the services to start.
+    struct SlowStore<'a> {
+        store: ScriptedStore,
+        services_up: &'a core::cell::Cell<bool>,
+    }
+
+    impl DriverStoreCall for SlowStore<'_> {
+        fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+            if matches!(StoreRequest::decode(request)?, StoreRequest::Load { .. }) {
+                self.services_up.set(true);
+            }
+            self.store.call(request, reply)
+        }
+    }
+
+    /// Every peer in its first start once the services are up, and nobody to say so
+    /// before.
+    struct UpWithTheServices<'a>(&'a core::cell::Cell<bool>);
+
+    impl Peers for UpWithTheServices<'_> {
+        fn incarnation(&mut self, _service: &str) -> Result<u32, Errno> {
+            if self.0.get() {
+                Ok(1)
+            } else {
+                Err(Errno::NotFound)
+            }
+        }
+    }
+
+    /// Which start of a peer runs is asked right before it is handed anything: a pass
+    /// may load drivers for longer than the services take to start.
+    #[test]
+    fn a_peer_that_starts_while_drivers_load_is_known_when_it_is_handed_its_channels() {
+        let root = HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root);
+        let [nic, frames] = settled_nic(3, 4, 0xABCD);
+        let key = HwMatchKey::virtio(0xB0);
+        let mut bus = HwNode::new(5, 1, HwDeviceClass::Bus);
+        bus.push_match_key(key).expect("room");
+        bus.set_settled(true);
+        let mut tree = FixedSnapshotTree {
+            snapshot: encode(1, &[root, nic, frames, bus]),
+            reads: 0,
+            woken: vec![Woken::Services],
+        };
+        let services_up = core::cell::Cell::new(false);
+        let mut store = SlowStore {
+            store: ScriptedStore::new(vec![(7, vec![DriverBindKey::new(5, key)])]),
+            services_up: &services_up,
+        };
+        let mut netstack = CountsBinds::default();
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut UpWithTheServices(&services_up),
+            },
+            &RecordingSink::new(),
+            &mut vec![0u8; 64 * 1024],
+            Some(1),
+        )
+        .expect("both reactions run");
+        assert_eq!(store.store.loads(), vec![(7, 5)]);
+        assert_eq!(*netstack.binds.borrow(), vec![4], "once");
+    }
+
+    /// A service handed its channels while nobody could say which start of it runs may
+    /// have started afresh by the time somebody can, so it is offered them again: once.
+    #[test]
+    fn a_peer_handed_its_channels_unknown_is_offered_them_again_once_it_is_known() {
+        let moves = [Woken::Mounts, Woken::Services, Woken::Services];
+        assert_eq!(
+            handed_over(&moves, 0, &[Err(Errno::NotFound), Ok(1)]),
+            (vec![4, 4], 2)
+        );
+    }
+
     /// Records the radios handed to the wireless service.
     #[derive(Default)]
     struct CountsDevices {
@@ -2300,9 +2618,7 @@ mod tests {
         let settled = encode(2, &[root, radio, frames, control]);
         let mut tree = ScriptedTree::new(vec![coming_up, settled]);
         let mut store = ScriptedStore::new(Vec::new());
-        let mut netstack = CountsBinds {
-            binds: RefCell::new(Vec::new()),
-        };
+        let mut netstack = CountsBinds::default();
         let mut wland = CountsDevices::default();
         let sink = RecordingSink::new();
         let mut reply_buf = vec![0u8; 64 * 1024];
@@ -2354,9 +2670,7 @@ mod tests {
             woken: vec![Woken::Mounts],
         };
         let mut store = ScriptedStore::new(Vec::new());
-        let mut netstack = CountsBinds {
-            binds: RefCell::new(Vec::new()),
-        };
+        let mut netstack = CountsBinds::default();
         let mut wland = CountsDevices::default();
         let sink = RecordingSink::new();
         let mut reply_buf = vec![0u8; 64 * 1024];
@@ -2423,6 +2737,10 @@ mod tests {
             Err(Errno::TimedOut)
         }
 
+        fn has_moved(&mut self) -> bool {
+            false
+        }
+
         fn on_header(&mut self, _header: &HwTreeHeader) {}
 
         fn on_node(&mut self, _node: &HwNode) {}
@@ -2446,14 +2764,7 @@ mod tests {
                     // no in-band reply to frame.
                     Err(Errno::NotFound)
                 }
-                StoreRequest::Catalogue => {
-                    let entries: Vec<(u32, &[DriverBindKey])> = self
-                        .catalogue
-                        .iter()
-                        .map(|(id, keys)| (*id, keys.as_slice()))
-                        .collect();
-                    encode_catalogue_reply(reply, &entries)
-                }
+                StoreRequest::Catalogue => frame_catalogue(reply, &self.catalogue),
                 StoreRequest::Load { bundle_id, node_id } => {
                     self.loads.borrow_mut().push((bundle_id, node_id));
                     let seq = self.loads.borrow().len() as u64;
@@ -2525,6 +2836,151 @@ mod tests {
             sink.ids().contains(&events::NODE_BOUND.0),
             "{:?}",
             sink.ids()
+        );
+    }
+
+    /// A catalogue that comes once the devices are known is loaded from to its end, though
+    /// a pass breaks off for a tree that then holds just what it did.
+    #[test]
+    fn a_late_catalogue_is_loaded_from_to_its_end() {
+        let [bus, other] = [0xB0, 0x0757].map(HwMatchKey::virtio);
+        let node = |id, class, key| {
+            let mut node = HwNode::new(id, 1, class);
+            node.push_match_key(key).expect("key fits");
+            node.set_settled(true);
+            node.set_driven(true);
+            node
+        };
+        let nodes = [
+            HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root),
+            node(2, HwDeviceClass::Display, other),
+            node(3, HwDeviceClass::Bus, bus),
+        ];
+        let mut tree = ScriptedTree::new((1..=3).map(|read| encode(read, &nodes)).collect());
+        tree.moves = 1;
+        let mut store = DeferredCatalogue {
+            refusals: 1,
+            catalogue: vec![(7, vec![bind(5, bus)]), (8, vec![bind(5, other)])],
+            loads: RefCell::new(Vec::new()),
+        };
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
+            &RecordingSink::new(),
+            &mut [0u8; 4096],
+            Some(1),
+        )
+        .expect("the tree is read each time");
+        assert_eq!(store.loads.borrow().as_slice(), &[(7, 3), (8, 2)]);
+        assert_eq!((tree.moves, tree.next), (0, 3), "broken off once");
+    }
+
+    /// A driver of a [`StoreBeingRead`], with whether its folder is one of those read
+    /// first.
+    type FoundDriver = (u32, bool, DriverBindKey);
+
+    /// A store still being read, answering each fetch with the drivers it has found by
+    /// then and whether they are all of them.
+    struct StoreBeingRead {
+        read: Vec<(Vec<FoundDriver>, bool)>,
+        loads: Vec<(u32, u32)>,
+    }
+
+    impl DriverStoreCall for StoreBeingRead {
+        fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+            match StoreRequest::decode(request)? {
+                StoreRequest::Catalogue => {
+                    let (drivers, whole) = self.read.remove(0);
+                    let items: Vec<CatalogueItem<'_>> = drivers
+                        .iter()
+                        .map(|(bundle_id, first, key)| CatalogueItem {
+                            bundle_id: *bundle_id,
+                            first: *first,
+                            bind_keys: core::slice::from_ref(key),
+                        })
+                        .collect();
+                    encode_catalogue_reply(reply, &items, whole)
+                }
+                StoreRequest::Load { bundle_id, node_id } => {
+                    self.loads.push((bundle_id, node_id));
+                    encode_load_reply(reply, 0x1000 + self.loads.len() as u64)
+                }
+                StoreRequest::Unload { .. } | StoreRequest::ReadConfig { .. } => {
+                    Err(Errno::NotFound)
+                }
+            }
+        }
+    }
+
+    /// What a boot goes on from is driven while the store is still being read, the rest
+    /// once it has been, and only then has the hardware settled; a store read whole is
+    /// asked no more.
+    #[test]
+    fn a_store_still_being_read_is_asked_again_until_it_has_been() {
+        let [bus, other] = [0xB0, 0x0757].map(HwMatchKey::virtio);
+        let node = |id, class, key| {
+            let mut node = HwNode::new(id, 1, class);
+            node.push_match_key(key).expect("key fits");
+            node.set_settled(true);
+            node.set_driven(true);
+            node
+        };
+        let nodes = [
+            HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root),
+            node(2, HwDeviceClass::Display, other),
+            node(3, HwDeviceClass::Bus, bus),
+        ];
+        let mut tree = ScriptedTree::new((1..=4).map(|read| encode(read, &nodes)).collect());
+        let bus_driver = (7, true, bind(EXACT_BIND_PRIORITY, bus));
+        let other_driver = (8, false, bind(EXACT_BIND_PRIORITY, other));
+        let mut store = StoreBeingRead {
+            read: vec![
+                (vec![bus_driver], false),
+                (vec![bus_driver, other_driver], false),
+                (vec![bus_driver, other_driver], true),
+            ],
+            loads: Vec::new(),
+        };
+        let sink = RecordingSink::new();
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
+            &sink,
+            &mut [0u8; 4096],
+            Some(3),
+        )
+        .expect("the store is asked no more than it has answers");
+        assert_eq!(store.loads, [(7, 3), (8, 2)]);
+        assert_eq!(
+            tree.waited_under,
+            [DEFERRED_RETRY_NS, DEFERRED_RETRY_NS, u64::MAX]
+        );
+        assert_eq!(
+            sink.ids(),
+            [
+                events::NODE_UNBOUND.0,
+                events::NODE_BOUND.0,
+                events::NODE_BOUND.0,
+                events::DEVICES_SETTLED.0
+            ]
         );
     }
 
@@ -2708,6 +3164,10 @@ mod tests {
                 return Err(Errno::WouldBlock);
             }
             Err(Errno::TimedOut)
+        }
+
+        fn has_moved(&mut self) -> bool {
+            false
         }
 
         fn on_header(&mut self, _header: &HwTreeHeader) {}

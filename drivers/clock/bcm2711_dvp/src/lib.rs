@@ -19,7 +19,7 @@ mod tests;
 
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
-    RegisterBlock,
+    RegisterBlock, EXACT_BIND_PRIORITY,
 };
 use tairix_clock::{Applied, ClockHardware, Halt, Policy};
 
@@ -44,13 +44,10 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// Device-tree `compatible` string of the DVP block, as the binding spells it.
 pub const DVP_COMPATIBLE: &[u8] = b"brcm,brcm2711-dvp";
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(DVP_COMPATIBLE),
 )];
 

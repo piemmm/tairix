@@ -19,7 +19,7 @@ pub mod bringup;
 pub mod interface;
 pub mod requests;
 
-use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey};
+use tairix_abi::{CapabilityId, DriverBindKey, HwMatchKey, CLASS_BIND_PRIORITY};
 
 /// The interface codes a HID interface states: class `0x03`, sub-class none
 /// or boot, protocol none, keyboard or mouse. A protocol code means something
@@ -29,18 +29,32 @@ const HID_INTERFACES: [u32; 6] = [
     0x03_00_00, 0x03_00_01, 0x03_00_02, 0x03_01_00, 0x03_01_01, 0x03_01_02,
 ];
 
-/// A class match, so a vendor-specific HID driver naming an exact device
-/// outranks it.
-const BIND_PRIORITY: u16 = 5;
-
 /// Every HID interface, any vendor and product.
 pub const BIND_KEYS: &[DriverBindKey] = &[
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, HID_INTERFACES[0])),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, HID_INTERFACES[1])),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, HID_INTERFACES[2])),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, HID_INTERFACES[3])),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, HID_INTERFACES[4])),
-    DriverBindKey::new(BIND_PRIORITY, HwMatchKey::usb(0, 0, HID_INTERFACES[5])),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, HID_INTERFACES[0]),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, HID_INTERFACES[1]),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, HID_INTERFACES[2]),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, HID_INTERFACES[3]),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, HID_INTERFACES[4]),
+    ),
+    DriverBindKey::new(
+        CLASS_BIND_PRIORITY,
+        HwMatchKey::usb(0, 0, HID_INTERFACES[5]),
+    ),
 ];
 
 /// The capability set the driver runs under, and the one its manifest

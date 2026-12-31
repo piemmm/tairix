@@ -52,6 +52,7 @@ use tairix_abi::driver::rtc::{
 use tairix_abi::time::{CivilTime, Duration64, Time64};
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
+    EXACT_BIND_PRIORITY,
 };
 use tairix_partids::pc::CMOS_RTC_COMPATIBLE;
 
@@ -63,10 +64,6 @@ mod tests;
 /// handle when binding the driver, and this constant is the on-the-wire
 /// signal that the load-time gate cleared. The bytes spell `"CMOS"`.
 const REGISTER_HANDLE_MARKER: u64 = 0x434D_4F53_0000_0001;
-
-/// The bind priority [`BIND_KEYS`] carries. An exact `compatible`-string
-/// match ranks above a generic class-wildcard driver.
-const BIND_PRIORITY: u16 = 10;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the port-I/O trap its port pair is reached through, which `CAP_MMIO_MAP`
@@ -81,7 +78,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// bundle's signed manifest and the autoload match are built from, so the
 /// match data can never drift from the driver.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    BIND_PRIORITY,
+    EXACT_BIND_PRIORITY,
     compatible_key!(CMOS_RTC_COMPATIBLE),
 )];
 

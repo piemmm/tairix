@@ -759,9 +759,9 @@ fn later(at: Duration64, secs: u64) -> Duration64 {
     Duration64::from_nanos(at.saturating_total_nanos() + more.saturating_total_nanos())
 }
 
-/// A request the network was not there for is made again about a second after
-/// the network moves, by whichever half of the service then stands, and never
-/// before a machine's first is due.
+/// A request the network was not there for is made about a second after the
+/// network moves, a machine's first as much as one that could not leave, by
+/// whichever half of the service then stands.
 #[test]
 fn a_request_that_could_not_leave_is_made_again_when_the_network_moves() {
     for replaced in [false, true] {
@@ -775,9 +775,9 @@ fn a_request_that_could_not_leave_is_made_again_when_the_network_moves() {
             configured(),
             RecordingSink::default(),
         );
-        let due = svc.next_deadline().expect("the first query is scheduled");
         svc.network_moved(7);
-        assert_eq!(svc.next_deadline(), Some(due), "its delay stands");
+        let due = svc.next_deadline().expect("the first query is scheduled");
+        assert!(due < later(Duration64::ZERO, 2), "{due:?}");
 
         *clock.monotonic.borrow_mut() = due;
         assert!(matches!(svc.poll(due, 1), Step::NotSent(_)));

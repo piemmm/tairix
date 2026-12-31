@@ -88,7 +88,7 @@ mod program {
     use tairix_rt::LogSink;
     use tairix_theme::{Appearance, ThemeRegistry};
     use tairix_tz::{CivilClock, ZoneInfo};
-    use tairix_window::app;
+    use tairix_window::app::{self, ReadAhead};
 
     /// Wait-set token for "the seat has input waiting".
     const SEAT_TOKEN: u64 = 0;
@@ -548,9 +548,14 @@ mod program {
     }
 
     /// The login screen drawn by `composer`, paced by `refresh`, asking through
-    /// `courier`: its ribbon raised and painted across every online CPU, and
-    /// its pointer drawn.
-    fn login_screen(composer: Composer, refresh: Option<RefreshRate>, courier: ToWorker) -> Screen {
+    /// `courier` and telling the time by `clock`: its ribbon raised and painted
+    /// across every online CPU.
+    fn login_screen(
+        composer: Composer,
+        refresh: Option<RefreshRate>,
+        courier: ToWorker,
+        clock: CivilClock<'static>,
+    ) -> Screen {
         // The ribbon is a night sky, so the column is drawn in the dark theme
         // whichever appearance the desktop defaults to: a dark ink on it
         // would be unreadable.
@@ -561,7 +566,7 @@ mod program {
             composer,
             themes.active().clone(),
             Scale::ONE,
-            (identity(), civil()),
+            (identity(), clock),
             tiles(),
             courier,
             alloc::boxed::Box::new(app::pool_across(
@@ -577,14 +582,6 @@ mod program {
                 Level::Info,
                 "greeter: the ribbon could not be drawn, so the flat desktop colour stands in",
             );
-        }
-        match pointer_image(Scale::ONE) {
-            Some(image) => screen.set_pointer(image),
-            None => record(
-                POINTER_UNAVAILABLE,
-                Level::Info,
-                "greeter: the pointer cursor could not be drawn",
-            ),
         }
         screen
     }
@@ -613,6 +610,8 @@ mod program {
                 "the display's output could not be waited on",
             );
         }
+        let clock = ReadAhead::begin(APP_NAME, "the time zones", civil);
+        let pointer = ReadAhead::begin(APP_NAME, "the pointer", || pointer_image(Scale::ONE));
         let (ring, OutputMode { mode, refresh }) = match first_output(set) {
             Ok(first) => first,
             Err(code) => return code,
@@ -658,7 +657,16 @@ mod program {
             );
         }
 
-        let mut screen = login_screen(composer, refresh, ToWorker(Arc::clone(&worker)));
+        let courier = ToWorker(Arc::clone(&worker));
+        let mut screen = login_screen(composer, refresh, courier, clock.finish());
+        match pointer.finish() {
+            Some(image) => screen.set_pointer(image),
+            None => record(
+                POINTER_UNAVAILABLE,
+                Level::Info,
+                "greeter: the pointer cursor could not be drawn",
+            ),
+        }
         // The opening frame is full black, with the chrome already up behind
         // it, so the screen appears out of the black the seat was handed over
         // cleared to rather than snapping onto it; the park loop below runs the

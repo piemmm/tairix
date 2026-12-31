@@ -1,7 +1,7 @@
 //! Build script for the aarch64 direct-physical-map QEMU vertical
 //! (`plans/OPEN-DEFECTS.md` D56).
 //!
-//! Two jobs on the freestanding `aarch64-unknown-none` target:
+//! Two jobs on the freestanding `aarch64-tairix-none` target:
 //!
 //! 1. Hand the aarch64 `virt` linker script to `rustc` — the single
 //!    per-board linker script the architecture port owns.

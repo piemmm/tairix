@@ -22,6 +22,7 @@ use tairix_abi::driver::net_ring::{
 use tairix_abi::driver::BufferClass;
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::system_account::NETSTACK_UID;
+use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::DriverError;
 use tairix_abi::Errno;
 use tairix_abi::{CapabilitySummary, Origin, ProcId, TrustDomain, PROC_ID_LEN};
@@ -288,6 +289,61 @@ impl Net for SheddingNet {
             ..ServiceReport::default()
         })
     }
+}
+
+/// A device whose interrupt does not tell of its link: it is to be looked at every
+/// `every_ns`, and says how often it has been.
+struct UntoldNet {
+    every_ns: u64,
+    looks: u32,
+}
+
+impl Net for UntoldNet {
+    fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
+        LoopbackNet::new().device_facts()
+    }
+
+    fn service(&mut self, _rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
+        Ok(ServiceReport::default())
+    }
+
+    fn link_look_ns(&self) -> Option<u64> {
+        Some(self.every_ns)
+    }
+
+    fn look_at_link(&mut self) -> Result<(), DriverError> {
+        self.looks += 1;
+        // It has its link, and from now on is only to be kept an eye on.
+        self.every_ns = 1_000;
+        Err(DriverError::DeviceFault)
+    }
+}
+
+/// A device's link is looked at when the device says it is time to, however often
+/// the loop turns meanwhile, and a look that faults is followed by the next; for one
+/// whose interrupt tells of its link the clock is not so much as read.
+#[test]
+fn a_link_nothing_tells_of_is_looked_at_when_it_is_time() {
+    let mut server = NetChannelServer::new(UntoldNet {
+        every_ns: 100,
+        looks: 0,
+    });
+    let mut turn = |now_ns: u64| {
+        let watch = server.watch_link(|| now_ns);
+        (watch.looked, watch.wait_ns, server.net().looks)
+    };
+    assert_eq!(turn(5), (false, 100, 0));
+    assert_eq!(turn(65), (false, 40, 0));
+    assert_eq!(turn(107), (true, 1_000, 1));
+    assert_eq!(turn(108), (false, 999, 1));
+    assert_eq!(turn(1_107), (true, 1_000, 2));
+
+    let told = NetChannelServer::new(LoopbackNet::new()).watch_link(|| panic!("no clock"));
+    let never = super::LinkWatch {
+        looked: false,
+        wait_ns: NO_TIMEOUT_NS,
+    };
+    assert_eq!(told, never);
 }
 
 /// The server keeps the newest link and pre-filter count a service reported,

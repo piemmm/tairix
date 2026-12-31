@@ -34,7 +34,9 @@
 
 use tairix_abi::cpufreq::CpuFreqLimits;
 use tairix_abi::driver::mailbox::MailboxChannel;
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, EXACT_BIND_PRIORITY,
+};
 use tairix_clock::{Applied, ClockHardware, Halt, Policy};
 use tairix_rt::sync::Mutex;
 use tairix_vcmailbox::{
@@ -49,14 +51,12 @@ mod tests;
 /// re-issues its own. The bytes spell `"RPCF"`.
 const REGISTER_HANDLE_MARKER: u64 = 0x5250_4346_0000_0001;
 
-/// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.
-const BIND_PRIORITY: u16 = 10;
-
 /// The driver's canonical bind table — the single source both the installed
 /// bundle's signed manifest and the autoload match are built from. The device
 /// is the mailbox service's own definition of it, so this driver binds
 /// exactly the device its requests are admitted for.
-pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(BIND_PRIORITY, FIRMWARE_CLOCKS_KEY)];
+pub const BIND_KEYS: &[DriverBindKey] =
+    &[DriverBindKey::new(EXACT_BIND_PRIORITY, FIRMWARE_CLOCKS_KEY)];
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the mailbox its clocks are reached through, the frequency mechanism role,

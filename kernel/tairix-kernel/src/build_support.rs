@@ -39,7 +39,7 @@
 const FREESTANDING_TARGETS: &[(&str, &str)] = &[
     ("x86_64-tairix-none", "../arch/x86_64/linker.ld"),
     (
-        "aarch64-unknown-none",
+        "aarch64-tairix-none",
         "../arch/aarch64/link/aarch64-rpi4.ld",
     ),
     // The riscv64 production image targets the QEMU `virt` / SiFive
@@ -78,7 +78,7 @@ pub fn linker_script_for<'a>(
         .map(|(_, script)| *script);
     match board {
         None | Some("rpi4") => Ok(default),
-        Some("virt") if target == "aarch64-unknown-none" => {
+        Some("virt") if target == "aarch64-tairix-none" => {
             Ok(Some("../arch/aarch64/link/aarch64-virt.ld"))
         }
         Some(other) => Err(UnknownBoard {
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn aarch64_freestanding_selects_the_rpi4_linker_script() {
         assert_eq!(
-            linker_script_for("aarch64-unknown-none", None),
+            linker_script_for("aarch64-tairix-none", None),
             Ok(Some("../arch/aarch64/link/aarch64-rpi4.ld"))
         );
         assert!(is_freestanding("none", "aarch64"));
@@ -563,12 +563,12 @@ mod tests {
         // The interactive `cargo xtask run` form: same production crate,
         // QEMU `virt` load layout.
         assert_eq!(
-            linker_script_for("aarch64-unknown-none", Some("virt")),
+            linker_script_for("aarch64-tairix-none", Some("virt")),
             Ok(Some("../arch/aarch64/link/aarch64-virt.ld"))
         );
         // The explicit default board spelling matches the default.
         assert_eq!(
-            linker_script_for("aarch64-unknown-none", Some("rpi4")),
+            linker_script_for("aarch64-tairix-none", Some("rpi4")),
             Ok(Some("../arch/aarch64/link/aarch64-rpi4.ld"))
         );
     }
@@ -577,7 +577,7 @@ mod tests {
     fn unknown_or_mistargeted_boards_fail_closed() {
         // A typo'd board, or `virt` on a target with a single board, is a
         // build defect reported loudly — never a silently defaulted script.
-        assert!(linker_script_for("aarch64-unknown-none", Some("virt2")).is_err());
+        assert!(linker_script_for("aarch64-tairix-none", Some("virt2")).is_err());
         assert!(linker_script_for("x86_64-tairix-none", Some("virt")).is_err());
         assert!(linker_script_for("riscv64gc-unknown-none-elf", Some("virt")).is_err());
     }

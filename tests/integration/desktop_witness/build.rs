@@ -1,5 +1,6 @@
-//! Generates the announcements of the desktop session, the login screen and the
-//! audio service from their own definitions, so a guest kernel links none.
+//! Generates the announcements of the desktop session, the login service, its
+//! screen and the audio service from their own definitions, so a guest kernel
+//! links none.
 
 use std::env;
 use std::fs;
@@ -9,6 +10,7 @@ use tairix_audio::route::Room;
 use tairix_audiod::events::ROOM_CHANGED;
 use tairix_desktop_session::{MENU_SHOWN, NOTICES_LEFT, WINDOW_SHOWN};
 use tairix_greeter_service::events::SCREEN_READY;
+use tairix_login::events::TEXT_ROUND_SUPERSEDED;
 
 fn main() {
     let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR set by cargo");
@@ -22,6 +24,8 @@ fn main() {
          pub const NOTICES_LEFT: u32 = {left};\n\
          /// The login screen's record of its first frame on screen.\n\
          pub const LOGIN_SCREEN_UP: u32 = {login};\n\
+         /// The login service's record of a text prompt giving way to that screen.\n\
+         pub const TEXT_PROMPT_LEFT: u32 = {prompt};\n\
          /// The audio service's record of the seat's room changing.\n\
          pub const ROOM_CHANGED: u32 = {room};\n\
          /// What that record calls a room nobody holds.\n\
@@ -30,6 +34,7 @@ fn main() {
         menu = MENU_SHOWN.0,
         left = NOTICES_LEFT.0,
         login = SCREEN_READY.0,
+        prompt = TEXT_ROUND_SUPERSEDED.0,
         room = ROOM_CHANGED.0,
         unclaimed = Room::Unclaimed.as_str(),
     );

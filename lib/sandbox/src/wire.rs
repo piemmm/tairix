@@ -211,6 +211,27 @@ impl<R: Room> Writer<R> {
         self.raw(value);
     }
 
+    /// Append a length-prefixed byte string of `len` bytes that `fill` writes where they
+    /// lie, zero until it does.
+    ///
+    /// # Errors
+    ///
+    /// What `fill` refused with, the payload then holding what it had written.
+    pub fn bytes_with<E>(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.raw(&bytes_prefix(len));
+        if self.refused || !R::make(&mut self.out, len) {
+            self.refused = true;
+            return Ok(());
+        }
+        let at = self.out.len();
+        self.out.resize(at + len, 0);
+        fill(&mut self.out[at..])
+    }
+
     /// Append a length-prefixed UTF-8 string.
     pub fn str(&mut self, value: &str) {
         self.bytes(value.as_bytes());
@@ -410,6 +431,31 @@ mod tests {
         let mut reused = Writer::refusable_in(vec![1; 8]);
         reused.u8(2);
         assert_eq!(reused.finish(), Some(vec![2]), "kept room, nothing it held");
+    }
+
+    /// Bytes written where they lie are framed as ones appended are, and a refusal is
+    /// answered as it was given.
+    #[test]
+    fn bytes_filled_in_place_are_framed_as_appended_ones_are() {
+        let mut appended = Writer::new();
+        appended.u8(1);
+        appended.bytes(&[0, 7, 0]);
+        let mut filled = Writer::new();
+        filled.u8(1);
+        let outcome = filled.bytes_with(3, |bytes| {
+            assert_eq!(bytes, [0; 3]);
+            bytes[1] = 7;
+            Ok::<_, ()>(())
+        });
+        assert_eq!((outcome, filled.finish()), (Ok(()), appended.finish()));
+
+        assert_eq!(Writer::new().bytes_with(3, |_| Err("no")), Err("no"));
+        let refused = tairix_fuzzseed::meter::refusing_above(64, || {
+            let mut w = Writer::refusable();
+            w.bytes_with(65, |_| -> Result<(), ()> { panic!("no room to fill") })
+                .map(|()| w.finish())
+        });
+        assert_eq!(refused, Ok(None));
     }
 
     #[test]

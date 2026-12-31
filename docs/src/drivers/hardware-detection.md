@@ -49,7 +49,9 @@ Drivers declare their canonical bind tables as a `pub const BIND_KEYS`
 in the driver crate (e.g. `tairix_drv_bus_pcie_brcm::BIND_KEYS`,
 `tairix_drv_bus_usb::BIND_KEYS`, `tairix_drv_input_usb_hid::BIND_KEYS`) —
 the single source of truth the signed-manifest bind table is authored
-from (`AGENTS.md` §18.3). A `compatible` key in one is written
+from (`AGENTS.md` §18.3). A key that names its part itself carries
+`EXACT_BIND_PRIORITY`, one that names a class of devices `CLASS_BIND_PRIORITY`
+below it, both `tairix_abi`'s. A `compatible` key in one is written
 `tairix_abi::compatible_key!(b"…")`, made in const evaluation, so a string
 too long for a key fails the build rather than a run.
 
@@ -214,6 +216,41 @@ removal find a whole subtree in one ascending pass. A refused seed, or no
 memory to take it, leaves the inventory empty so nothing autoloads, and is
 logged as `4209` `BOOT_TREE_REFUSED` carrying the `errno`.
 
+### The order drivers load in
+
+A load is a read, a check and a start, and the next waits for it, so what a pass loads
+first decides how soon a machine can be used. A bus goes first (`Urgency::Bus`): the
+devices behind it are not in the tree until it is driven, and some take their own time
+to come up. An input device goes next, since a boot waits for its keyboard. Everything
+else follows in the tree's order, but for displays and GPUs, which go last: the boot has
+the firmware's screen until their driver is up, and it is the longest of any to load. A
+supplier goes as soon as the most urgent node its links hold back, through other
+suppliers or not.
+
+A driver just loaded may reveal a device more urgent than those still in line. So before
+each load after a pass's first, but for a bus's, the tree is looked at again, and one
+that has moved ends the pass: the next takes the whole tree as it now stands. Each pass
+loads at least one driver, so a tree that never stops moving still loads them all.
+
+### A store still being read
+
+Reading the store takes longer than anything the device manager does, so it does not wait
+for the end of it. The kernel reads the folders of the classes a boot goes on from first,
+a bus and an input device (`driver_store::is_first_folder`), before it answers anybody
+and before any program is read from the disk (`AppStore::read_first`). The rest it reads
+behind the first program in line, the device manager itself, and before every other
+(`AppStore::read_next`), a bundle at a time between requests; a driver asked for meanwhile
+goes before them all. A catalogue says whether it is of the whole store; once it would
+be, the kernel advances the tree's generation, so whoever has part of it asks again.
+
+What matches best in part of a store might be bettered by a driver still to be read. So
+the catalogue adds `FIRST_FOLDER_RANK` to the priority of each key of a first folder's
+driver that names its part exactly. No manifest may declare a priority that high, and a
+bundle that does is left out of the store. Until the whole catalogue is there only a
+match of that rank is acted on. Any other node is left undecided: nothing is loaded for
+it or for whatever its driver would supply, and it is not said to have none. The rank
+stays in the whole catalogue, so a node gets the same driver whenever it is matched.
+
 ### Presence: removable, settled, hot
 
 Each node carries five presence bits, and only one is the emitter's to state:
@@ -275,7 +312,7 @@ not loaded again, holds no consumer and is not waited on.
 
 The device manager is a `ready=notify` service, so init counts it started only
 once it says so, and the machine's startup sound waits on that
-(`plans/SOUND.md` SND22). It says so when the catalogue is in hand, every node
+(`plans/SOUND.md` SND22). It says so when the whole catalogue is in hand, every node
 it loaded a driver for has settled, every node held for a supplier is bound,
 and no device channel is still owed to a service (`13026` `DEVICES_SETTLED`).
 Each thing is waited on for at most `SETTLE_BUDGET_NS` (five seconds) and then
@@ -362,17 +399,14 @@ for a settled node and the diagnostic log is never re-flooded with identical
 lines (`AGENTS.md` §20 / §2.16). An unbound node is thus *logged*, not
 re-logged.
 
-That late-bound catalogue arrival is the loop's own guarantee, not a
-consequence of a tree change. The kernel serves the store endpoint only once
-the boot floor has the system volume up, and **nothing bumps the hardware-tree
-generation when it does**, so a fetch issued before then (logged `13005`
-`DRIVER_STORE_UNAVAILABLE`) has no wake source behind it. While the fetch is
-outstanding the loop therefore waits under a bounded deadline
-(`tairix_devmgr::service`'s `DEFERRED_RETRY_NS`) and retries; once the
-catalogue is in hand the wait is indefinite again, so the steady state takes
-no wakes. Waiting indefinitely for a bump that never comes is what parked the
-device manager for the rest of the boot on a platform whose tree is
-enumerated once and never changes — a device tree with no hotplug — and
+That late-bound catalogue arrival is the loop's own guarantee. The kernel serves the
+store endpoint only once the boot floor has the system volume up, so a fetch issued before
+then fails (logged `13005` `DRIVER_STORE_UNAVAILABLE`). It advances the tree's generation
+when it begins to serve and again when it has read the whole store, but while the whole
+is not in hand the loop also waits under a bounded deadline (`tairix_devmgr::service`'s
+`DEFERRED_RETRY_NS`) and asks again; after that the wait is indefinite, so the steady
+state takes no wakes. A loop that waited for a generation that never came parked the
+device manager for the rest of the boot on a platform whose tree is enumerated once, and
 autoloaded nothing (`plans/OPEN-DEFECTS.md` D76).
 
 The `NODE_UNBOUND` decision about a node no bus enumerated is additionally

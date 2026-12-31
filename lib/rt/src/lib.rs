@@ -972,7 +972,8 @@ pub fn seat_give(seat_id: u64, pid: i64) -> i64 {
 /// verified before it is started (`SyscallNumber::SPAWN_PREPARE`), returning
 /// `0` once a [`spawn`] of it would wait for no disk, or `-errno`.
 ///
-/// The disk is read only while others leave it alone, so the call may take as
+/// The disk is read only while others leave it alone, and not while the boot is still
+/// finding what it goes on from, so the call may take as
 /// long as they keep it: made on a thread of its own by a program with anything
 /// else to do. A refusal costs nothing but the head start, `OutOfMemory` among
 /// them, where there is no room to keep the program. Requires `CAP_PROC_SPAWN`.
@@ -4223,19 +4224,23 @@ impl Drop for PrivatePort {
     }
 }
 
-/// Bind the first drawn id that is neither zero nor reserved. Only a clash
-/// draws again, within a bounded budget; any other refusal is the answer.
+/// Bind the first drawn id that is nobody's: not zero, reserved, nor named for a
+/// process. Only a clash draws again, within a bounded budget; any other refusal is
+/// the answer.
 fn draw_private_port(
     mut draw: impl FnMut() -> Result<u64, Errno>,
     mut bind: impl FnMut(u64) -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
-    // The id space is 64 bits wide and the live set is a handful of ports,
-    // so a clash is vanishingly unlikely; the budget covers it without ever
+    // Each draw is somebody's with a chance of about one in seven thousand, and
+    // clashes with a live port hardly ever, so the budget covers both without
     // becoming a retry-until-it-works loop.
     const ATTEMPTS: usize = 8;
     for _ in 0..ATTEMPTS {
         let id = draw()?;
-        if id == 0 || tairix_abi::ipc::is_reserved_endpoint(id) {
+        if id == 0
+            || tairix_abi::ipc::is_reserved_endpoint(id)
+            || tairix_abi::ipc::port_namesake(id).is_some()
+        {
             continue;
         }
         match bind(id) {
@@ -11613,7 +11618,8 @@ mod tests {
 
     #[test]
     fn only_a_clash_draws_another_private_port_id() {
-        let mut ids = [0, 7, 9, 11].into_iter();
+        let named = tairix_abi::ipc::ProcessPorts::WindowEvent.port(5, 0);
+        let mut ids = [0, named, 7, 9, 11].into_iter();
         let mut tried = alloc::vec::Vec::new();
         let bound = draw_private_port(
             || Ok(ids.next().unwrap_or(13)),
@@ -11627,7 +11633,11 @@ mod tests {
             },
         );
         assert_eq!(bound, Ok(9));
-        assert_eq!(tried, [7, 9], "zero is skipped and a clash draws again");
+        assert_eq!(
+            tried,
+            [7, 9],
+            "zero and another process's are skipped, and a clash draws again"
+        );
 
         let mut attempts = 0;
         assert_eq!(

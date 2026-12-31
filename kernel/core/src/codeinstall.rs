@@ -20,7 +20,7 @@ use tairix_kernel_sec::{ProcessId, TaskCapabilities};
 use tairix_kernel_syscall::{CallerContext, SyscallResult};
 use tairix_log::Sink;
 
-use crate::aspace::{fold_region_pages, AddressSpaceRegistry, SnapshotRetire};
+use crate::aspace::{AddressSpaceRegistry, SnapshotRetire};
 use crate::bootinfo::KernelArch;
 use crate::live_producer::live_errno;
 use crate::procspace::ProcessSpace;
@@ -239,12 +239,11 @@ where
     let pages = frames.len() as u64;
     let replaced = target.space.with(|live| -> Result<_, Errno> {
         live.map_code(at, frames).map_err(live_errno)?;
-        let absorbed = {
-            let mut aspaces = handlers.aspaces.write();
-            fold_region_pages(at, pages, |page| {
-                aspaces.note_faulted_page(target.process, page, live.translate_page(page))
-            })
-        };
+        let absorbed =
+            handlers
+                .aspaces
+                .write()
+                .note_region_pages(target.process, at, pages, |page| live.translate_page(page));
         Ok(if absorbed {
             None
         } else {
