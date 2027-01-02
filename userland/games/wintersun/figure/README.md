@@ -58,7 +58,9 @@ bone's own unforeshortened length, and could not: measured against the shipped
 walk, a thigh's drawn end missed its knee by a third of the figure's height.
 The last ring of a spanning part is carried wholly by the far joint, which is
 what makes the seam exact; the rings before it take the blend, which is what
-makes the bend smooth.
+makes the bend smooth. Two parts that meet at a joint are cut along one mitre,
+so neither parts from the other on the outside of a bend, and run along it by the
+same points, so no sliver is left between them.
 
 **A posture cannot be illegal.** Every joint documents a rotation limit per
 axis, and `Posture::set` refuses a rotation outside it — so a clip that would
@@ -185,7 +187,10 @@ closed strip down the part, filled at the tone its own surface normal takes
 from the light. A cylinder then reads as a cylinder. The tone is rounded to a
 fixed ladder, so the whole figure stays drawable in a small, exactly-known set
 of colours — which is what lets the art harness check the palette by equality
-and count separable regions rather than search for them.
+and count separable regions rather than search for them. A surface's strips are
+filled as the one shape they make, and two surfaces that meet lie on a bed of the
+pixels that lie wholly within them both, so nothing behind a figure shows through
+a pixel two of them share.
 
 Strips are stored in the scan converter's own sub-pixel units: half the
 memory a pair of reals would take, and exactly what the painter hands it. The

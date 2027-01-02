@@ -469,18 +469,8 @@ fn a_later_state_edge_replaces_the_one_it_supersedes() {
 fn state_edges_of_different_kinds_are_each_owed() {
     let mut held = HoldBack::new();
     let edges = [
-        WindowEvent::Focus {
-            window_id: WINDOW,
-            focused: true,
-        },
         resized(WINDOW, 100),
-        WindowEvent::RedrawRequested { window_id: WINDOW },
         WindowEvent::CloseRequested { window_id: WINDOW },
-        WindowEvent::Minimized { window_id: WINDOW },
-        WindowEvent::Shown {
-            window_id: WINDOW,
-            shown: false,
-        },
         WindowEvent::FramePresented {
             window_id: WINDOW,
             serial: 1,
@@ -502,27 +492,70 @@ fn state_edges_of_different_kinds_are_each_owed() {
     assert_eq!(held.depth(MAILBOX, Some(WINDOW)), edges.len());
 }
 
-/// A desktop covered and uncovered while a window's mailbox was full is owed
-/// as where it ended: shown.
+/// The keyboard's going lets go of every key held, so it is read behind each pressed
+/// before it and never withdrawn by the keyboard's coming back; and a window that wins and
+/// loses it again and again is owed one of each at most.
 #[test]
-fn a_held_shown_edge_is_owed_as_it_last_stood() {
-    let mut held = HoldBack::new();
-    for shown in [false, true] {
-        let _ = hold(
-            &mut held,
-            WindowEvent::Shown {
-                window_id: WINDOW,
-                shown,
-            },
-        );
+fn the_keyboard_s_going_is_read_behind_the_keys_it_lets_go_of() {
+    let focus = |focused| WindowEvent::Focus {
+        window_id: WINDOW,
+        focused,
+    };
+    let (gone, back, key) = (focus(false), focus(true), typed(WINDOW));
+    for (told, owed) in [
+        (vec![back, key, gone], vec![key, gone]),
+        (vec![back, key, gone, back], vec![key, gone, back]),
+        (vec![back, key, gone, back, gone], vec![key, gone]),
+        (vec![gone, back, key, back], vec![gone, key, back]),
+        (vec![gone, key, gone], vec![key, gone]),
+    ] {
+        let mut held = HoldBack::new();
+        for event in &told {
+            let _ = hold(&mut held, *event);
+        }
+        assert_eq!(drain_events(&mut held), owed, "{told:?}");
     }
-    assert_eq!(
-        drain_events(&mut held),
-        vec![WindowEvent::Shown {
-            window_id: WINDOW,
-            shown: true,
-        }]
-    );
+}
+
+/// A window hidden and shown again and again while its mailbox was full is owed what
+/// it is now, read last, however it was hidden; and the release of its pixels it was last
+/// told of, with the redraw asked for since behind it.
+#[test]
+fn what_a_window_is_told_of_its_being_seen_ends_as_it_stands() {
+    let minimized = WindowEvent::Minimized { window_id: WINDOW };
+    let shown = |shown| WindowEvent::Shown {
+        window_id: WINDOW,
+        shown,
+    };
+    let released = WindowEvent::ContentReleased { window_id: WINDOW };
+    let redraw = WindowEvent::RedrawRequested { window_id: WINDOW };
+    for (told, owed) in [
+        (vec![shown(false), shown(true)], vec![shown(true)]),
+        (vec![minimized, shown(true)], vec![shown(true)]),
+        (vec![minimized, shown(true), minimized], vec![minimized]),
+        (
+            vec![shown(false), typed(WINDOW), minimized],
+            vec![typed(WINDOW), minimized],
+        ),
+        (
+            vec![
+                redraw,
+                shown(true),
+                minimized,
+                released,
+                redraw,
+                shown(true),
+            ],
+            vec![released, redraw, shown(true)],
+        ),
+        (vec![released, redraw, released], vec![released]),
+    ] {
+        let mut held = HoldBack::new();
+        for event in &told {
+            let _ = hold(&mut held, *event);
+        }
+        assert_eq!(drain_events(&mut held), owed, "{told:?}");
+    }
 }
 
 /// A window behind on its events as it wins and loses the screen again and again is

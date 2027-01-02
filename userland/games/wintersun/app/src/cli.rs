@@ -1,8 +1,9 @@
 //! The `wintersun` command line (`plans/APPS.md`).
 //!
-//! Closed: the game takes no operands, one option names the world to open,
-//! and one asks for the reference scene in place of a world. Anything outside
-//! the grammar is a usage error, never a guess.
+//! Closed: the game takes no operands, one option names the world to open, one
+//! asks for the reference scene in place of a world, and one for how long that
+//! scene takes to draw. Anything outside the grammar is a usage error, never a
+//! guess.
 
 use core::fmt::Write as _;
 
@@ -12,10 +13,14 @@ use tairix_inline::ArrayString;
 
 /// The usage banner a usage error is reported with, and what the short-help
 /// switches print when the bundle's own Help tree cannot be read.
-pub const USAGE: &str = "usage: wintersun [-h | -? | --help | --reference-scene | --seed SEED]";
+pub const USAGE: &str =
+    "usage: wintersun [-h | -? | --help | --reference-scene | --time | --seed SEED]";
 
 /// The option asking for the reference scene.
 pub const REFERENCE_SCENE: &str = "--reference-scene";
+
+/// The option asking how long each engine takes over the reference scene.
+pub const TIME: &str = "--time";
 
 /// The option naming the seed of the world to open.
 pub const SEED: &str = "--seed";
@@ -36,6 +41,8 @@ pub enum Launch {
     Play(Option<u64>),
     /// The reference scene (`crate::reference`), held still.
     ReferenceScene,
+    /// Each engine timed over it (`crate::timing`), in no window.
+    Time,
     /// The command's own short help.
     Help,
 }
@@ -53,15 +60,16 @@ pub enum CliError {
 /// switch wins where it is reached, a repeated option's last value stands,
 /// and `--` ends the options. A seed is a decimal `u64`, given as `--seed N`
 /// or `--seed=N`. The reference scene is one fixed realm, so naming a seed
-/// for it is refused rather than ignored. The game takes no operands.
+/// for it, held still or timed, is refused rather than ignored, as is asking for
+/// both. The game takes no operands.
 ///
 /// # Errors
 ///
 /// [`CliError::Usage`] for an option outside the grammar reached before any
-/// help switch, a seed that is not a decimal `u64`, a seed with the
-/// reference scene, or an operand.
+/// help switch, a seed that is not a decimal `u64`, two of a seed, the reference
+/// scene and its timing, or an operand.
 pub fn parse(args: &[&str]) -> Result<Launch, CliError> {
-    let mut reference = false;
+    let (mut reference, mut time) = (false, false);
     let mut seed = None;
     let mut rest = args.iter();
     while let Some(&arg) = rest.next() {
@@ -70,6 +78,7 @@ pub fn parse(args: &[&str]) -> Result<Launch, CliError> {
         }
         match arg {
             REFERENCE_SCENE => reference = true,
+            TIME => time = true,
             SEED => seed = Some(decimal(rest.next().copied())?),
             "--" => {
                 if rest.next().is_some() {
@@ -83,10 +92,11 @@ pub fn parse(args: &[&str]) -> Result<Launch, CliError> {
             },
         }
     }
-    match (reference, seed) {
-        (true, Some(_)) => Err(CliError::Usage),
-        (true, None) => Ok(Launch::ReferenceScene),
-        (false, seed) => Ok(Launch::Play(seed)),
+    match (reference, time, seed) {
+        (false, false, seed) => Ok(Launch::Play(seed)),
+        (true, false, None) => Ok(Launch::ReferenceScene),
+        (false, true, None) => Ok(Launch::Time),
+        _ => Err(CliError::Usage),
     }
 }
 

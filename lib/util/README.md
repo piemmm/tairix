@@ -34,6 +34,8 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
   waiting, one in flight, one answer landed, latest-wins, the displaced
   request handed back; `JobQueue`: every request answered, in turn).
 * `divisor` — the greatest common divisor of two unsigned integers (`gcd`).
+* `earth` — the Earth's air: its radius, what it scatters and how it thins,
+  and the ozone in it, for whatever works a sky out.
 * `endian` — little-endian integers read from a byte slice (`le_u16`,
   `le_u32`, `le_i32`), refused where the slice ends first.
 * `fallible` — reserving a data-sized buffer before filling it (`filled`,
@@ -68,6 +70,7 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
   its `f32` twin), `Phasor`, a sine swept along a row a turn at a time, and
   `Turn`, the angle-addition rotation it turns by, the
   half-precision conversions `to_half`, `from_half` and `quantized_to_half`,
+  the branch-free `half_within`, `signed_byte` and `unsigned_byte`,
   the packed texel's unsigned 11- and 10-bit floats and shared exponents
   (`to_small_float`, `from_small_float`, `to_shared_exponent`,
   `from_shared_exponent`), and `float_of` and `float_bits`, a half, single or double read from its bits

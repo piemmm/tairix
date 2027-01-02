@@ -430,7 +430,7 @@ impl Transport for MmioTransport {
         self.window.read_u32(regs::CONFIG_GENERATION).unwrap_or(0)
     }
 
-    fn ack_interrupt(&mut self) {
+    fn ack_interrupt(&mut self) -> bool {
         // Read which bits the device raised and write exactly those back
         // to `InterruptACK`, de-asserting the device's interrupt line
         // (virtio 1.1 §4.2.2). Without this the device holds the line
@@ -445,6 +445,7 @@ impl Transport for MmioTransport {
         if status != 0 {
             let _ = self.window.write_u32(regs::INTERRUPT_ACK, status);
         }
+        status != 0
     }
 }
 
@@ -821,7 +822,7 @@ mod tests {
         // The device raised a used-buffer notification (bit 0).
         dev.dev().write_u32(regs::INTERRUPT_STATUS, 0b01).unwrap();
         let mut t = dev.transport();
-        t.ack_interrupt();
+        assert!(t.ack_interrupt(), "the device had raised it");
         // The driver acknowledged exactly the bits the device set, so the
         // device de-asserts its line (virtio 1.1 §4.2.2).
         assert_eq!(dev.dev().read_u32(regs::INTERRUPT_ACK).unwrap(), 0b01);
@@ -837,7 +838,7 @@ mod tests {
             .write_u32(regs::INTERRUPT_ACK, 0xDEAD_BEEF)
             .unwrap();
         let mut t = dev.transport();
-        t.ack_interrupt();
+        assert!(!t.ack_interrupt(), "another device's");
         assert_eq!(
             dev.dev().read_u32(regs::INTERRUPT_ACK).unwrap(),
             0xDEAD_BEEF

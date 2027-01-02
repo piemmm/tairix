@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use super::{
     drawn_seed_record, parse, CliError, Launch, HELP_SWITCHES, PRODUCER, REFERENCE_SCENE, SEED,
-    SEED_RECORD_BYTES, USAGE,
+    SEED_RECORD_BYTES, TIME, USAGE,
 };
 
 #[test]
@@ -55,14 +55,19 @@ fn a_seed_is_decimal_digits_and_nothing_else() {
 
 #[test]
 fn the_reference_scene_is_one_realm_and_takes_no_seed() {
-    assert_eq!(
-        parse(&["--reference-scene", "--seed", "3"]),
-        Err(CliError::Usage)
-    );
-    assert_eq!(
-        parse(&["--seed=3", "--reference-scene"]),
-        Err(CliError::Usage)
-    );
+    for option in [REFERENCE_SCENE, TIME] {
+        assert_eq!(parse(&[option, "--seed", "3"]), Err(CliError::Usage));
+        assert_eq!(parse(&["--seed=3", option]), Err(CliError::Usage));
+    }
+}
+
+/// Timing the scene opens no window to hold it in, so the two are not asked for at once.
+#[test]
+fn the_reference_scene_is_timed_or_held_still() {
+    assert_eq!(parse(&[TIME]), Ok(Launch::Time));
+    assert_eq!(parse(&[TIME, TIME, "--"]), Ok(Launch::Time));
+    assert_eq!(parse(&[TIME, REFERENCE_SCENE]), Err(CliError::Usage));
+    assert_eq!(parse(&[REFERENCE_SCENE, TIME]), Err(CliError::Usage));
 }
 
 #[test]
@@ -109,7 +114,7 @@ fn the_usage_banner_names_every_switch() {
     let words: Vec<&str> = USAGE
         .split(|c: char| c.is_whitespace() || "[|]".contains(c))
         .collect();
-    for switch in HELP_SWITCHES.iter().chain([&REFERENCE_SCENE, &SEED]) {
+    for switch in HELP_SWITCHES.iter().chain([&REFERENCE_SCENE, &TIME, &SEED]) {
         assert!(words.contains(switch), "the usage banner omits {switch}");
     }
 }
@@ -168,6 +173,7 @@ fn every_locale_documents_the_parser_switches() {
     let keys = [
         format!("`{}`", HELP_SWITCHES.join(", ")),
         format!("`{REFERENCE_SCENE}`"),
+        format!("`{TIME}`"),
         format!("`{SEED} SEED, {SEED}=SEED`"),
     ];
     for locale in tairix_help::REQUIRED_LOCALES {

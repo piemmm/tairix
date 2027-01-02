@@ -64,6 +64,19 @@ struct Alive {
     cpu: Lines,
     /// Those of the work that was in hand beside it and is no longer.
     ended: Vec<Arc<Lines>>,
+    /// Those the CPU had written since the caches it started on were invalidated.
+    unseen: Vec<(Line, Line)>,
+}
+
+/// What a piece of work that has run to its end met.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Met {
+    /// A line it reached was reached by something beside it, the CPU among it,
+    /// either writing it.
+    pub(super) beside: bool,
+    /// A line it read was written by the CPU after the caches it started on were
+    /// last invalidated.
+    pub(super) stale: bool,
 }
 
 /// The work in hand.
@@ -76,13 +89,15 @@ pub(super) struct Beside {
 }
 
 impl Beside {
-    /// Work is given on `queue`.
-    pub(super) fn give(&mut self, queue: Queue) {
+    /// Work is given on `queue`, the CPU having written the lines `unseen` since the
+    /// caches were invalidated.
+    pub(super) fn give(&mut self, queue: Queue, unseen: Vec<(Line, Line)>) {
         self.alive.push(Alive {
             queue,
             ran: None,
             cpu: Lines::default(),
             ended: Vec::new(),
+            unseen,
         });
     }
 
@@ -112,11 +127,10 @@ impl Beside {
     }
 
     /// The oldest work not yet run of `queue` has run as far as it goes for now,
-    /// wholly where it `ends`, answering whether anything beside it, the CPU
-    /// among it, reached a line it did, either writing it.
-    pub(super) fn run(&mut self, queue: Queue, ends: bool) -> bool {
+    /// wholly where it `ends`: what it met.
+    pub(super) fn run(&mut self, queue: Queue, ends: bool) -> Met {
         if !ends {
-            return false;
+            return Met::default();
         }
         let lines = Arc::new(core::mem::take(&mut self.running[queue as usize]));
         let Some(at) = self
@@ -124,15 +138,18 @@ impl Beside {
             .iter()
             .position(|work| work.queue == queue && work.ran.is_none())
         else {
-            return false;
+            return Met::default();
         };
         let met = self.alive.iter().enumerate().any(|(other, work)| {
             other != at && work.ran.as_ref().is_some_and(|ran| ran.meets(&lines))
         });
         let work = &mut self.alive[at];
-        let met = met || work.cpu.meets(&lines) || work.ended.iter().any(|held| held.meets(&lines));
+        let beside =
+            met || work.cpu.meets(&lines) || work.ended.iter().any(|held| held.meets(&lines));
+        let read = |&(first, last): &(Line, Line)| lines.read.range(first..=last).next().is_some();
+        let stale = work.unseen.iter().any(read);
         work.ran = Some(lines);
-        met
+        Met { beside, stale }
     }
 
     /// The driver gives the work of `queue` waiting for it more memory: what
@@ -179,6 +196,37 @@ mod tests {
         ((1, at), (1, at))
     }
 
+    /// What a piece of work with nothing beside it meets.
+    const ALONE: Met = Met {
+        beside: false,
+        stale: false,
+    };
+
+    /// Work reads what the CPU wrote only through caches invalidated since: a line it
+    /// reads of those written after is stale, one it writes or never reaches is not.
+    #[test]
+    fn work_is_stale_where_it_reads_a_line_written_since_its_caches_were_fresh() {
+        for (reads, writes, stale) in [
+            (&[7][..], &[][..], true),
+            (&[3, 5, 9], &[], true),
+            (&[3, 4, 10], &[7], false),
+            (&[], &[5, 6, 7], false),
+        ] {
+            let mut beside = Beside::default();
+            beside.give(Renderer, alloc::vec![((1, 5), (1, 9)), line(20)]);
+            for (lines, written) in [(reads, false), (writes, true)] {
+                for &at in lines {
+                    beside.note(Renderer, line(at), written);
+                }
+            }
+            let met = Met {
+                beside: false,
+                stale,
+            };
+            assert_eq!(beside.run(Renderer, true), met, "{reads:?} {writes:?}");
+        }
+    }
+
     /// Two pieces of work meet at a line either writes, however many others they
     /// reach, and not at one both only read or in another domain.
     #[test]
@@ -190,14 +238,14 @@ mod tests {
             (false, false, false),
         ] {
             let mut beside = Beside::default();
-            beside.give(Renderer);
-            beside.give(Binner);
+            beside.give(Renderer, Vec::new());
+            beside.give(Binner, Vec::new());
             beside.note(Renderer, ((1, 3), (1, 40)), false);
             beside.note(Renderer, line(7), one);
-            assert!(!beside.run(Renderer, true), "alone yet");
+            assert_eq!(beside.run(Renderer, true), ALONE, "alone yet");
             beside.note(Binner, line(7), other);
             beside.note(Binner, ((2, 0), (2, 40)), true);
-            assert_eq!(beside.run(Binner, true), meets, "{one} {other}");
+            assert_eq!(beside.run(Binner, true).beside, meets, "{one} {other}");
         }
     }
 
@@ -207,19 +255,19 @@ mod tests {
     fn work_taken_is_beside_what_was_in_hand_with_it_alone() {
         for before in [true, false] {
             let mut beside = Beside::default();
-            beside.give(Renderer);
+            beside.give(Renderer, Vec::new());
             if before {
-                beside.give(Binner);
+                beside.give(Binner, Vec::new());
             }
             beside.note(Renderer, line(7), true);
-            assert!(!beside.run(Renderer, true));
+            assert_eq!(beside.run(Renderer, true), ALONE);
             beside.take(Renderer);
             assert!(!beside.holds(Renderer));
             if !before {
-                beside.give(Binner);
+                beside.give(Binner, Vec::new());
             }
             beside.note(Binner, line(7), false);
-            assert_eq!(beside.run(Binner, true), before);
+            assert_eq!(beside.run(Binner, true).beside, before);
         }
     }
 
@@ -236,12 +284,16 @@ mod tests {
             (false, true, false, false),
         ] {
             let mut beside = Beside::default();
-            beside.give(Renderer);
-            beside.give(Binner);
+            beside.give(Renderer, Vec::new());
+            beside.give(Binner, Vec::new());
             beside.note(Binner, line(if early { 7 } else { 1 }), true);
-            assert!(!beside.run(Binner, false), "it waits");
+            assert_eq!(beside.run(Binner, false), ALONE, "it waits");
             beside.note(Renderer, line(7), false);
-            assert!(!beside.run(Renderer, true), "beside what has not ended");
+            assert_eq!(
+                beside.run(Renderer, true),
+                ALONE,
+                "beside what has not ended"
+            );
             if taken_first {
                 beside.take(Renderer);
             }
@@ -253,7 +305,7 @@ mod tests {
             }
             beside.note(Binner, line(if late { 7 } else { 2 }), true);
             beside.note(Binner, line(9), true);
-            assert_eq!(beside.run(Binner, true), late && !taken_first);
+            assert_eq!(beside.run(Binner, true).beside, late && !taken_first);
         }
     }
 
@@ -262,15 +314,18 @@ mod tests {
     #[test]
     fn a_waiting_queue_s_lines_are_its_own() {
         let mut beside = Beside::default();
-        beside.give(Binner);
-        beside.give(Dispatcher);
+        beside.give(Binner, Vec::new());
+        beside.give(Dispatcher, Vec::new());
         beside.note(Binner, line(7), true);
-        assert!(!beside.run(Binner, false), "not to its end");
+        assert_eq!(beside.run(Binner, false), ALONE, "not to its end");
         beside.note(Dispatcher, line(8), true);
-        assert!(!beside.run(Dispatcher, true));
+        assert_eq!(beside.run(Dispatcher, true), ALONE);
         assert!(!beside.cpu(line(7), false), "it has not run to its end");
         assert!(beside.cpu(line(8), false), "the other's own");
         beside.note(Binner, line(9), true);
-        assert!(beside.run(Binner, true), "the CPU read a line it wrote");
+        assert!(
+            beside.run(Binner, true).beside,
+            "the CPU read a line it wrote"
+        );
     }
 }

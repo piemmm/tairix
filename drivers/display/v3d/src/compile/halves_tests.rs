@@ -2,13 +2,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::round_in_place;
+use crate::compile::fixtures::temp;
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Src};
 use crate::compile::select::{TempInfo, Value};
 use crate::qpu::{AddOp, Cond, MulOp, Pack, Push, SmallImm, Unpack};
-
-fn temp(t: u32) -> Src {
-    Src::Loc(Loc::Temp(t))
-}
 
 fn imm(value: u32) -> Src {
     Src::Imm(SmallImm::of_value(value).expect("a small immediate"))

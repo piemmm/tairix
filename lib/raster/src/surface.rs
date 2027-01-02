@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 
 use tairix_bezier::Affine;
 use tairix_colour::{Hue, Rgb};
+use tairix_inline::ArrayVec;
 use tairix_parallel::JobRunner;
 use tairix_reclaim::CachedBytes;
 use tairix_util::{fallible, mathf};
@@ -2079,6 +2080,42 @@ pub trait Canvas {
         occlusion: &Occlusion<'_>,
         scratch: &mut ScanScratch,
     );
+
+    /// Fill the pixels of `within` that lie wholly inside `outlines` between
+    /// them, however those overlap and whichever way each goes round, where every
+    /// one of `occlusions` lets it show, and no part of any other: what two
+    /// shapes that meet are painted on, so that nothing behind them shows through
+    /// a pixel they share.
+    fn fill_interior_subpixel(
+        &mut self,
+        outlines: &[&[(i32, i32)]],
+        within: Region,
+        color: Color,
+        occlusions: &[Occlusion<'_>],
+        scratch: &mut ScanScratch,
+    );
+
+    /// Fill `pieces`, which lie beside one another, as the one shape they make:
+    /// each pixel takes each one's colour by the share of it that one covers,
+    /// and shows what is behind by what none does, where filled in turn it would
+    /// show some through every pixel two of them share.
+    fn fill_pieces_subpixel<const N: usize>(
+        &mut self,
+        pieces: [Piece<'_>; N],
+        scratch: &mut [ScanScratch; N],
+    ) where
+        Self: Sized;
+}
+
+/// A piece of a shape [`Canvas::fill_pieces_subpixel`] fills.
+#[derive(Copy, Clone, Debug)]
+pub struct Piece<'a> {
+    /// Its closed outline, in [`SUBPIXEL`] units.
+    pub outline: &'a [(i32, i32)],
+    /// What it is filled with.
+    pub color: Color,
+    /// What it is hidden behind, if anything.
+    pub occlusion: Option<Occlusion<'a>>,
 }
 
 impl Canvas for Surface {
@@ -2114,6 +2151,25 @@ impl Canvas for Surface {
     ) {
         fill_occluded(self, polygon, color, occlusion, scratch);
     }
+
+    fn fill_interior_subpixel(
+        &mut self,
+        outlines: &[&[(i32, i32)]],
+        within: Region,
+        color: Color,
+        occlusions: &[Occlusion<'_>],
+        scratch: &mut ScanScratch,
+    ) {
+        fill_interior(self, outlines, within, color, occlusions, scratch);
+    }
+
+    fn fill_pieces_subpixel<const N: usize>(
+        &mut self,
+        pieces: [Piece<'_>; N],
+        scratch: &mut [ScanScratch; N],
+    ) {
+        fill_pieces(self, pieces, scratch);
+    }
 }
 
 impl Canvas for RowBand<'_> {
@@ -2148,6 +2204,25 @@ impl Canvas for RowBand<'_> {
         scratch: &mut ScanScratch,
     ) {
         fill_occluded(self, polygon, color, occlusion, scratch);
+    }
+
+    fn fill_interior_subpixel(
+        &mut self,
+        outlines: &[&[(i32, i32)]],
+        within: Region,
+        color: Color,
+        occlusions: &[Occlusion<'_>],
+        scratch: &mut ScanScratch,
+    ) {
+        fill_interior(self, outlines, within, color, occlusions, scratch);
+    }
+
+    fn fill_pieces_subpixel<const N: usize>(
+        &mut self,
+        pieces: [Piece<'_>; N],
+        scratch: &mut [ScanScratch; N],
+    ) {
+        fill_pieces(self, pieces, scratch);
     }
 }
 
@@ -2261,6 +2336,164 @@ fn fill_occluded<R: Rows + ?Sized>(
     }
 }
 
+/// The one body of [`Canvas::fill_interior_subpixel`], whole surface or band.
+fn fill_interior<R: Rows + ?Sized>(
+    target: &mut R,
+    outlines: &[&[(i32, i32)]],
+    within: Region,
+    color: Color,
+    occlusions: &[Occlusion<'_>],
+    scratch: &mut ScanScratch,
+) {
+    let Some(mut fill) = ScanFill::new(outlines, SampleSpace::device(), FillRule::NonZero, scratch)
+    else {
+        return;
+    };
+    fill.narrow(within);
+    let source = color.premultiply();
+    scan_row_fills(
+        target,
+        &mut fill,
+        ScanFill::whole_row,
+        |y, first, fill, reached, row| {
+            let whole = fill.alphas().get(reached).unwrap_or_default();
+            for ((x, &whole), dst) in (first..).zip(whole).zip(row) {
+                let shows = |behind: &Occlusion<'_>| behind.shows(x, y);
+                if whole == u8::MAX && occlusions.iter().all(shows) {
+                    *dst = source.over(*dst);
+                }
+            }
+        },
+    );
+}
+
+/// A piece being filled: its scan, the rows it can cover, its ink, what hides it, and
+/// the entries of the row being filled that it reaches.
+struct Scanned<'s, 'a> {
+    fill: ScanFill<'s>,
+    rows: Range<u32>,
+    ink: Pixel,
+    occlusion: Option<Occlusion<'a>>,
+    reached: Range<usize>,
+}
+
+impl Scanned<'_, '_> {
+    /// The share of the pixel at `place`, entry `at` of its row, that it covers and
+    /// shows in.
+    fn share(&self, at: usize, place: (u32, u32)) -> u8 {
+        if !self.reached.contains(&at) {
+            return 0;
+        }
+        let covered = self.fill.alphas().get(at).copied().unwrap_or(0);
+        let hidden = |behind: Occlusion<'_>| !behind.shows(place.0, place.1);
+        if covered == 0 || self.occlusion.is_some_and(hidden) {
+            0
+        } else {
+            covered
+        }
+    }
+}
+
+/// What the pieces `scanned` lay on the pixel at `place`, entry `at` of its row, each its
+/// colour by its share: `None` where none does.
+fn shared(scanned: &[Scanned<'_, '_>], at: usize, place: (u32, u32)) -> Option<Pixel> {
+    let mut sums = [0u32; 4];
+    let (mut total, mut sharing) = (0, 0);
+    for piece in scanned {
+        let ink = piece.ink;
+        match piece.share(at, place) {
+            0 => {}
+            u8::MAX => return Some(ink),
+            share => {
+                for (sum, channel) in sums.iter_mut().zip([ink.r, ink.g, ink.b, ink.a]) {
+                    *sum += u32::from(channel) * u32::from(share);
+                }
+                total += u32::from(share);
+                sharing += 1;
+            }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    // Each share is rounded on its own, so those that fill the pixel between them may come
+    // to a code less than all of it for each, or to more.
+    let whole = if total + sharing > 255 { total } else { 255 };
+    let [red, green, blue, alpha] =
+        sums.map(|sum| u8::try_from((sum + whole / 2) / whole).unwrap_or(u8::MAX));
+    Some(Pixel {
+        r: red,
+        g: green,
+        b: blue,
+        a: alpha,
+    })
+}
+
+/// The one body of [`Canvas::fill_pieces_subpixel`], whole surface or band: every piece's
+/// coverage of a row worked out, then each of its pixels laid once.
+fn fill_pieces<R: Rows + ?Sized, const N: usize>(
+    target: &mut R,
+    pieces: [Piece<'_>; N],
+    scratch: &mut [ScanScratch; N],
+) {
+    let mut scanned = ArrayVec::<Scanned<'_, '_>, N>::new();
+    let (mut left, mut right, mut top, mut bottom) = (u32::MAX, 0, u32::MAX, 0);
+    for (piece, scratch) in pieces.into_iter().zip(scratch) {
+        let Some((fill, (x0, x1, y0, y1))) = ScanFill::new(
+            slice::from_ref(&piece.outline),
+            SampleSpace::device(),
+            FillRule::EvenOdd,
+            scratch,
+        )
+        .and_then(|fill| {
+            fill.bounds(target.space_rect())
+                .map(|bounds| (fill, bounds))
+        }) else {
+            continue;
+        };
+        (left, right) = (left.min(x0), right.max(x1));
+        (top, bottom) = (top.min(y0), bottom.max(y1));
+        let _ = scanned.try_push(Scanned {
+            fill,
+            rows: y0..y1,
+            ink: piece.color.premultiply(),
+            occlusion: piece.occlusion,
+            reached: 0..0,
+        });
+    }
+    let width = right.saturating_sub(left);
+    let fits = usize::try_from(width)
+        .is_ok_and(|pixels| scanned.iter_mut().all(|piece| piece.fill.prepare(pixels)));
+    if scanned.is_empty() || !fits {
+        return;
+    }
+    for py in target.admitted_rows(top, bottom - top) {
+        let Some((first, row)) = target.row_span_mut(py, left, width) else {
+            continue;
+        };
+        let (mut start, mut end) = (usize::MAX, 0);
+        for piece in &mut scanned {
+            piece.reached = if piece.rows.contains(&py) {
+                piece.fill.coverage_row(py, first, row.len())
+            } else {
+                0..0
+            };
+            if !piece.reached.is_empty() {
+                start = start.min(piece.reached.start);
+                end = end.max(piece.reached.end);
+            }
+        }
+        let Some(row) = row.get_mut(start..end) else {
+            continue;
+        };
+        for ((at, px), dst) in (start..).zip((first..).skip(start)).zip(row) {
+            if let Some(ink) = shared(&scanned, at, (px, py)) {
+                *dst = ink.over(*dst);
+            }
+        }
+    }
+}
+
 /// The one body of the masked wash, whole surface or band: `color`'s alpha
 /// scaled by each pixel's coverage and `mask`'s strength there, composited
 /// through the row's own dither bias.
@@ -2286,18 +2519,23 @@ fn wash_placed<R: Rows + ?Sized>(
     ) else {
         return;
     };
-    scan_row_fills(target, &mut fill, |py, first, fill, reached, row| {
-        let Some((covered, weights)) = fill.weighed(reached) else {
-            return;
-        };
-        // A mask that leaves an entry unwritten paints nothing there.
-        weights.fill(0);
-        mask(py, first, weights);
-        for (weight, &coverage) in weights.iter_mut().zip(covered) {
-            *weight = scale8(color.a, scale8(coverage, *weight));
-        }
-        wash_weighted(row, color, weights, DitherRow::at(py), first);
-    });
+    scan_row_fills(
+        target,
+        &mut fill,
+        ScanFill::coverage_row,
+        |py, first, fill, reached, row| {
+            let Some((covered, weights)) = fill.weighed(reached) else {
+                return;
+            };
+            // A mask that leaves an entry unwritten paints nothing there.
+            weights.fill(0);
+            mask(py, first, weights);
+            for (weight, &coverage) in weights.iter_mut().zip(covered) {
+                *weight = scale8(color.a, scale8(coverage, *weight));
+            }
+            wash_weighted(row, color, weights, DitherRow::at(py), first);
+        },
+    );
 }
 
 /// Composite the premultiplied pixel `source` reports for each covered
@@ -2361,27 +2599,33 @@ fn scan_row_spans<R: Rows + ?Sized>(
     fill: &mut ScanFill<'_>,
     mut lay: impl FnMut(u32, u32, &[u8], &mut [Pixel]),
 ) {
-    scan_row_fills(target, fill, |py, first, fill, reached, row| {
-        if let Some(covered) = fill.alphas().get(reached) {
-            lay(py, first, covered, row);
-        }
-    });
+    scan_row_fills(
+        target,
+        fill,
+        ScanFill::coverage_row,
+        |py, first, fill, reached, row| {
+            if let Some(covered) = fill.alphas().get(reached) {
+                lay(py, first, covered, row);
+            }
+        },
+    );
 }
 
-/// Walk every row `fill` covers, handing `lay` the row, the drawing column
-/// its first covered pixel is at, the fill itself with the entries of its
-/// row that coverage reached, and the pixels beneath them, paired by
-/// position.
+/// Walk every row `fill` covers, each worked out by `convert`, handing `lay` the
+/// row, the drawing column its first covered pixel is at, the fill itself with
+/// the entries of its row that coverage reached, and the pixels beneath them,
+/// paired by position.
 ///
 /// The whole of the scan-converted compositing plumbing — the clipped
 /// bounds, the one row of coverage, and the advance past columns the clip
 /// window cut. A fill whose one row of coverage the allocator refuses paints
 /// nothing, exactly as one the clip window admits nothing of does — the entry
 /// points report no outcome, and an undrawn shape beats a dead process.
-fn scan_row_fills<R: Rows + ?Sized>(
+fn scan_row_fills<'s, R: Rows + ?Sized>(
     target: &mut R,
-    fill: &mut ScanFill<'_>,
-    mut lay: impl FnMut(u32, u32, &mut ScanFill<'_>, Range<usize>, &mut [Pixel]),
+    fill: &mut ScanFill<'s>,
+    convert: impl Fn(&mut ScanFill<'s>, u32, u32, usize) -> Range<usize>,
+    mut lay: impl FnMut(u32, u32, &mut ScanFill<'s>, Range<usize>, &mut [Pixel]),
 ) {
     let Some((x_start, x_end, y_start, y_end)) = fill.bounds(target.space_rect()) else {
         return;
@@ -2399,7 +2643,7 @@ fn scan_row_fills<R: Rows + ?Sized>(
         };
         // Coverage is worked out only across the columns the row admits, which
         // the clip window may have narrowed from the shape's own extent.
-        let reached = fill.coverage_row(py, first, row.len());
+        let reached = convert(fill, py, first, row.len());
         let (Some(row), Ok(offset)) = (row.get_mut(reached.clone()), u32::try_from(reached.start))
         else {
             continue;

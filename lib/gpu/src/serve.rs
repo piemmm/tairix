@@ -2,12 +2,17 @@
 //! channel for every client process.
 //!
 //! A request is received on the serve loop and run on one of the runtime's
-//! workers, which answers it, so no client's slow request — a context made,
-//! memory made, a pipeline lowered — holds back another's. A wait is held on
+//! workers, which answers it, each client's in turn with every other's. One
+//! client has only its share of the workers, as has what a client can make take
+//! long — memory or an image zeroed, a module checked, a pipeline compiled — and
+//! each client a share of that, so it holds back neither that client's other
+//! requests nor another's; what copies or carries a great many bytes is several
+//! requests. A wait is held on
 //! the loop with room kept for its answer, so answering it never needs
 //! memory, and answered when its value lands, its context ends, its timeline
 //! goes, or its timeout passes. A client's exit, watched from its `Open`,
-//! lets go of everything it held, its contexts destroyed by a worker. The
+//! lets go of everything it held, its requests not begun refused and its
+//! contexts destroyed by a worker. The
 //! loop's own wait is bounded by the soonest of those timeouts and the
 //! device's soonest job deadline: the watchdog.
 //!
@@ -20,18 +25,19 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_abi::gpu::{
     encode_reply, GpuOp, GpuRequest, GpuStatus, GpuUsage, RegionSpan, GPU_ATTACHED_MAX,
-    GPU_MAX_REPLY, GPU_REGION_MAX, GPU_REGION_MIN, MAX_CLIENT_ATTACHMENTS, MAX_CLIENT_CONTEXTS,
-    MAX_CLIENT_EXPORTS,
+    GPU_COPY_MAX, GPU_MAX_REPLY, GPU_REGION_MAX, GPU_REGION_MIN, MAX_CLIENT_ATTACHMENTS,
+    MAX_CLIENT_CONTEXTS, MAX_CLIENT_EXPORTS,
 };
 use tairix_abi::reply::encode_status_reply;
 use tairix_abi::{Errno, ProcId};
 use tairix_collections::{IndexedHeap, Key};
 use tairix_inline::ArrayVec;
 use tairix_rt::sync::{Condvar, Mutex};
-use tairix_spirv::{Admitted, Module, SpecValue, MAX_BINDINGS, MAX_SPECIALIZED};
+use tairix_spirv::{Admitted, Module, SpecValue, MAX_BINDINGS, MAX_MODULE_BYTES, MAX_SPECIALIZED};
 
 use crate::binding::{Named, SetRequest};
 use crate::command::{Command, Recorded};
@@ -41,16 +47,18 @@ use crate::memory::Charge;
 use crate::model::{
     context_limit, BindSetLayoutKey, ContextKey, ImageKey, Request, TimelineKey, Watch,
 };
+use crate::pieced::Pieced;
 use crate::render::OwnedRender;
+use crate::requests::{Begun, Requests};
 use crate::software::Spawn;
-use crate::wire::ops::{self, ContextId, ExportToken};
+use crate::wire::ops::{self, ContextId, ExportToken, NAMED_BYTES};
 use crate::wire::{
     put_error, put_info, put_submit_error, take_commands, take_name, Arrival, Body, Reader, Wire,
-    Writer,
+    Writer, LAYOUT_BINDING_BYTES,
 };
 use crate::{
-    Error, ImageDesc, LayoutBinding, SubmitError, MAX_SUBMISSION_BUFFERS, MAX_SUBMISSION_COMMANDS,
-    MAX_SUBMISSION_POINTS,
+    DeviceInfo, Error, ImageDesc, LayoutBinding, SubmitError, MAX_SUBMISSION_BUFFERS,
+    MAX_SUBMISSION_COMMANDS, MAX_SUBMISSION_POINTS,
 };
 
 /// What the runtime asks of the channel it serves: its answers, its clients'
@@ -88,32 +96,37 @@ pub(crate) trait Region: Send + Sync {
     /// The region's byte length, fixed once it is mapped. Read without
     /// waiting on a copy holding the region.
     fn len(&self) -> usize;
-    /// Copy `out.len()` bytes at `at` out of the region.
-    fn read(&self, at: usize, out: &mut [u8]);
-    /// Copy `data` into the region at `at`.
-    fn write(&self, at: usize, data: &[u8]);
-    /// Lend `len` bytes at `at` to `copy`, which reads them.
+    /// Lend `len` bytes at `at` to `copy`, which reads them in order, a piece
+    /// at a time, told where among them each lies.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfRange`] past the region's end, and `copy`'s.
-    fn lend(
-        &self,
-        at: usize,
-        len: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
-    ) -> Result<(), Error>;
-    /// Lend `len` bytes at `at` to `copy`, which writes them.
+    fn lend(&self, at: usize, len: usize, copy: &mut Read<'_>) -> Result<(), Error>;
+    /// Lend `len` bytes at `at` to `copy`, which writes them so.
     ///
     /// # Errors
     ///
     /// As [`Self::lend`].
-    fn lend_mut(
-        &self,
-        at: usize,
-        len: usize,
-        copy: &mut dyn FnMut(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<(), Error>;
+    fn lend_mut(&self, at: usize, len: usize, copy: &mut Written<'_>) -> Result<(), Error>;
+}
+
+/// What reads lent bytes, and what writes them.
+pub(crate) type Read<'c> = dyn FnMut(usize, &[u8]) -> Result<(), Error> + 'c;
+pub(crate) type Written<'c> = dyn FnMut(usize, &mut [u8]) -> Result<(), Error> + 'c;
+
+impl<T: AsMut<[u8]> + Send> Region for Pieced<T> {
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    fn lend(&self, at: usize, len: usize, copy: &mut Read<'_>) -> Result<(), Error> {
+        Self::lend(self, at, len, copy)
+    }
+
+    fn lend_mut(&self, at: usize, len: usize, copy: &mut Written<'_>) -> Result<(), Error> {
+        Self::lend_mut(self, at, len, copy)
+    }
 }
 
 /// A client with its region open.
@@ -174,6 +187,8 @@ struct Waiter {
 /// What a submission's uploads left for it to run.
 #[derive(Default)]
 struct Staged {
+    /// What its client numbers it: what an earlier one left unsubmitted is none of it.
+    submission: u32,
     buffers: Vec<Vec<Command>>,
     open: Vec<Command>,
     counted: usize,
@@ -189,6 +204,19 @@ struct Held {
 }
 
 impl Held {
+    /// What is staged for `submission`, and what was for another, to let go of without the
+    /// runtime's lock.
+    fn staged_for(&mut self, submission: u32) -> (&mut Staged, Option<Staged>) {
+        let earlier = (self.staged.submission != submission).then(|| {
+            let fresh = Staged {
+                submission,
+                ..Staged::default()
+            };
+            core::mem::replace(&mut self.staged, fresh)
+        });
+        (&mut self.staged, earlier)
+    }
+
     /// Move each wait `settled` answers into `answers`, keeping the rest: the
     /// soonest timeout among those kept.
     fn settle(
@@ -245,10 +273,15 @@ struct Job {
 /// What a worker runs.
 #[allow(
     clippy::large_enum_variant,
-    reason = "a request carries its body inline, so queuing one allocates nothing, and requests are what the queue holds"
+    reason = "a request carries its body inline, so queuing one allocates nothing, and requests are most of what workers run"
 )]
 enum Task {
-    Request(Job),
+    Request(Begun, Job),
+    Own(Own),
+}
+
+/// The runtime's own work, no client's request.
+enum Own {
     /// The contexts a client left as it exited or closed, destroyed off the
     /// loop, and the `Close` to answer once they are, where it closed.
     Teardown {
@@ -259,10 +292,55 @@ enum Task {
     Usage(u64),
 }
 
+/// Whether what `op` takes grows with what its client asks past what one request
+/// carries or copies ([`GPU_COPY_MAX`]), or with the work it has running: memory and
+/// images are zeroed, by the device behind that work where the CPU does not reach them,
+/// a module checked and a pipeline's programs compiled. Of a device that makes a context's
+/// things `in_turn`, whatever it makes may wait behind those.
+const fn takes_long(op: GpuOp, in_turn: bool) -> bool {
+    match op {
+        GpuOp::Allocate
+        | GpuOp::CreateImage
+        | GpuOp::CreateShaderModule
+        | GpuOp::CreateComputePipeline
+        | GpuOp::CreateRenderPipeline => true,
+        GpuOp::CreateContext
+        | GpuOp::MapClient
+        | GpuOp::ImageRequirements
+        | GpuOp::CreateView
+        | GpuOp::CreateBufferView
+        | GpuOp::CreateSampler
+        | GpuOp::CreateBindSet => in_turn,
+        _ => false,
+    }
+}
+
+/// What waits for a worker.
 #[derive(Default)]
 struct Work {
-    tasks: VecDeque<Task>,
+    /// The runtime's own, which goes first: it gives back what a client left.
+    own: VecDeque<Own>,
+    requests: Requests<Job>,
+    /// How many workers wait for a task: with none, waking one is a call to the kernel for
+    /// nothing, as each looks again before it waits.
+    parked: usize,
     closed: bool,
+}
+
+impl Work {
+    /// The next task for a worker, begun.
+    fn next(&mut self) -> Option<Task> {
+        if let Some(own) = self.own.pop_front() {
+            return Some(Task::Own(own));
+        }
+        let (begun, job) = self.requests.begin()?;
+        Some(Task::Request(begun, job))
+    }
+
+    /// Whether a worker would find a task.
+    fn ready(&self) -> bool {
+        !self.own.is_empty() || self.requests.ready()
+    }
 }
 
 /// What the model told the runtime of meanwhile.
@@ -359,12 +437,15 @@ impl Server {
     /// Start `count` workers on `threads`, answering how many started; with
     /// none, each request runs on the loop's own thread.
     pub(crate) fn start_workers(self: &Arc<Self>, threads: &dyn Spawn, count: usize) -> usize {
-        (0..count)
+        self.work.lock().requests.share(count);
+        let started = (0..count)
             .take_while(|_| {
                 let server = Arc::clone(self);
                 threads.spawn(alloc::boxed::Box::new(move || server.work_loop()))
             })
-            .count()
+            .count();
+        self.work.lock().requests.share(started);
+        started
     }
 
     /// Stop the workers once the requests queued are run.
@@ -375,47 +456,65 @@ impl Server {
     }
 
     fn work_loop(&self) {
+        let mut on = None;
         loop {
             let task = {
                 let mut work = self.work.lock();
-                loop {
-                    if let Some(task) = work.tasks.pop_front() {
+                let ended = on.take();
+                if let Some(begun) = ended {
+                    work.requests.done(begun);
+                }
+                let task = loop {
+                    if let Some(task) = work.next() {
                         break task;
                     }
                     if work.closed {
                         return;
                     }
+                    work.parked += 1;
                     work = self.queued.wait(work);
+                    work.parked -= 1;
+                };
+                // The end of one request may let two be begun, where its client and what
+                // takes long both had their share.
+                if ended.is_some() && work.parked > 0 && work.ready() {
+                    self.queued.notify_one();
                 }
+                task
             };
-            self.run_task(task);
+            match task {
+                Task::Request(begun, job) => {
+                    on = Some(begun);
+                    self.execute(&job);
+                }
+                Task::Own(own) => self.run_own(own),
+            }
         }
     }
 
-    fn run_task(&self, task: Task) {
-        match task {
-            Task::Request(job) => self.execute(&job),
-            Task::Teardown { contexts, closed } => self.tear_down(contexts, closed),
-            Task::Usage(ticket) => self
+    fn run_own(&self, own: Own) {
+        match own {
+            Own::Teardown { contexts, closed } => self.tear_down(contexts, closed),
+            Own::Usage(ticket) => self
                 .channel
                 .tell(ticket, self.host.usage().ok_or(Errno::NotSupported)),
         }
     }
 
-    /// Queue `task` for the workers: handed back where the queue has no room
-    /// for it.
-    #[allow(
-        clippy::result_large_err,
-        reason = "handed back only where the queue has no room, where a box would cost every call"
-    )]
-    fn queue(&self, task: Task) -> Result<(), Task> {
-        let mut work = self.work.lock();
-        if work.tasks.try_reserve(1).is_err() {
-            return Err(task);
+    /// Queue what the runtime does of its own for the workers: handed back where the queue
+    /// has no room for it.
+    fn queue(&self, own: Own) -> Result<(), Own> {
+        let parked = {
+            let mut work = self.work.lock();
+            if work.own.try_reserve(1).is_err() {
+                return Err(own);
+            }
+            work.own.push_back(own);
+            work.parked > 0
+        };
+        if parked {
+            self.queued.notify_one();
         }
-        work.tasks.push_back(task);
-        drop(work);
-        self.queued.notify_one();
         Ok(())
     }
 
@@ -458,10 +557,18 @@ impl Server {
         if workers == 0 {
             return self.execute(&job);
         }
-        // Never run here instead: the loop never waits on the device.
-        if self.queue(Task::Request(job)).is_err() {
+        let long = takes_long(job.op, self.host.makes_in_turn());
+        let (queued, parked) = {
+            let mut work = self.work.lock();
+            let queued = work.requests.push(caller, long, job).is_ok();
+            (queued, work.parked > 0)
+        };
+        if !queued {
+            // Never run here instead: the loop never waits on the device.
             self.refuse(ticket, request.op, Errno::OutOfMemory);
             self.finished(caller);
+        } else if parked {
+            self.queued.notify_one();
         }
     }
 
@@ -469,9 +576,9 @@ impl Server {
     /// with `workers` started, as its clocks may be another process's to tell.
     pub(crate) fn tell(&self, ticket: u64, workers: usize) {
         if workers == 0 {
-            return self.run_task(Task::Usage(ticket));
+            return self.run_own(Own::Usage(ticket));
         }
-        if self.queue(Task::Usage(ticket)).is_err() {
+        if self.queue(Own::Usage(ticket)).is_err() {
             self.channel.tell(ticket, Err(Errno::OutOfMemory));
         }
     }
@@ -570,23 +677,17 @@ impl Server {
     }
 
     /// End `client`'s session: it exited, or closed with the `Close` sent as
-    /// `closed`. Its calls are refused from now on; once those in service are
-    /// answered, its waits are answered as destroyed, its export tokens
-    /// dropped and its contexts destroyed — by a worker, with `workers`
-    /// started — and then its `Close`, so all it held is gone by the answer.
-    /// A `Close` while it ends is refused `Busy`.
+    /// `closed`. Its calls are refused from now on, those no worker has begun
+    /// among them; once the rest are answered, its waits are answered as
+    /// destroyed, its export tokens dropped and its contexts destroyed — by a
+    /// worker, with `workers` started — and then its `Close`, so all it held is
+    /// gone by the answer. A `Close` while it ends is refused `Busy`.
     pub(crate) fn client_exited(&self, client: ProcId, closed: Option<u64>, workers: usize) {
-        let ended = {
+        {
             let mut state = self.state.lock();
-            let Ok(at) = state
-                .clients
-                .binary_search_by_key(&client, |held| held.proc)
-            else {
+            let Some(record) = client_of_mut(&mut state, client) else {
                 drop(state);
                 return self.tear_down(Vec::new(), closed);
-            };
-            let Some(record) = state.clients.get_mut(at) else {
-                return;
             };
             if let Session::Ending(_) = record.session {
                 drop(state);
@@ -596,6 +697,26 @@ impl Server {
                 return;
             }
             record.session = Session::Ending(closed);
+        }
+        let mut withdrawn = 0;
+        let left = self.work.lock().requests.leave(client);
+        for job in left {
+            self.refuse(job.ticket, job.op, Errno::NotFound);
+            withdrawn += 1;
+        }
+        let ended = {
+            let mut state = self.state.lock();
+            let Ok(at) = state
+                .clients
+                .binary_search_by_key(&client, |held| held.proc)
+            else {
+                // The last a worker was on ended it meanwhile.
+                return;
+            };
+            let Some(record) = state.clients.get_mut(at) else {
+                return;
+            };
+            record.in_service -= withdrawn;
             if record.in_service > 0 {
                 return;
             }
@@ -605,14 +726,14 @@ impl Server {
         // Nothing to destroy is run here, and an exit is never refused: with
         // no room to queue it, it runs here too.
         let ours = workers == 0 || contexts.is_empty();
-        let teardown = Task::Teardown { contexts, closed };
+        let teardown = Own::Teardown { contexts, closed };
         let unqueued = if ours {
             Err(teardown)
         } else {
             self.queue(teardown)
         };
         if let Err(teardown) = unqueued {
-            self.run_task(teardown);
+            self.run_own(teardown);
         }
     }
 
@@ -967,13 +1088,10 @@ impl Server {
                 let access: ops::HostAccess = decode(body)?;
                 let key = self.context(caller, access.context)?;
                 let region = self.client_region(caller).ok_or(Error::Stale)?;
-                let range = access
-                    .span
-                    .within(region.len())
-                    .map_err(|_| Error::OutOfRange)?;
-                region.lend(range.start, range.len(), &mut |bytes| {
-                    self.host
-                        .write(key, access.allocation, access.offset, bytes)
+                let range = lying(crossing(access.span)?, &*region)?;
+                region.lend(range.start, range.len(), &mut |at, bytes| {
+                    let offset = past(access.offset, at)?;
+                    self.host.write(key, access.allocation, offset, bytes)
                 })?;
                 none()
             }
@@ -981,12 +1099,10 @@ impl Server {
                 let access: ops::HostAccess = decode(body)?;
                 let key = self.context(caller, access.context)?;
                 let region = self.client_region(caller).ok_or(Error::Stale)?;
-                let range = access
-                    .span
-                    .within(region.len())
-                    .map_err(|_| Error::OutOfRange)?;
-                region.lend_mut(range.start, range.len(), &mut |bytes| {
-                    self.host.read(key, access.allocation, access.offset, bytes)
+                let range = lying(crossing(access.span)?, &*region)?;
+                region.lend_mut(range.start, range.len(), &mut |at, bytes| {
+                    let offset = past(access.offset, at)?;
+                    self.host.read(key, access.allocation, offset, bytes)
                 })?;
                 none()
             }
@@ -1085,7 +1201,11 @@ impl Server {
             }
             GpuOp::Discard => {
                 let ops::OfContext { context } = decode(body)?;
-                let staged = self.take_staged(caller, context)?;
+                let staged = {
+                    let mut state = self.state.lock();
+                    let held = held_mut(&mut state, caller, context).ok_or(Error::Stale)?;
+                    core::mem::take(&mut held.staged)
+                };
                 drop(staged);
                 none()
             }
@@ -1105,7 +1225,7 @@ impl Server {
                     span,
                 } = decode(body)?;
                 let key = self.context(caller, context)?;
-                let bytes = self.read_region(caller, span)?;
+                let bytes = self.read_region(caller, span, set_bytes(self.host.info()))?;
                 done(&ops::Made::of(self.create_bind_set(key, layout, &bytes)?))?
             }
             GpuOp::ImageRequirements => {
@@ -1170,7 +1290,7 @@ impl Server {
             GpuOp::CreateBindSetLayout => {
                 let ops::Described { context, span } = decode(body)?;
                 let key = self.context(caller, context)?;
-                let bytes = self.read_region(caller, span)?;
+                let bytes = self.read_region(caller, span, LAYOUT_BYTES)?;
                 let mut reader = Reader::new(&bytes);
                 let bindings: Vec<LayoutBinding> = reader.list(MAX_BINDINGS, Wire::take)?;
                 reader.finish()?;
@@ -1185,7 +1305,7 @@ impl Server {
                     span,
                 } = decode(body)?;
                 let key = self.context(caller, context)?;
-                let bytes = self.read_region(caller, span)?;
+                let bytes = self.read_region(caller, span, sets_bytes(self.host.info()))?;
                 let mut reader = Reader::new(&bytes);
                 let most = self.host.info().limits.max_bind_sets as usize;
                 let sets: Vec<BindSetLayoutKey> = reader.list(most, Wire::take)?;
@@ -1199,7 +1319,7 @@ impl Server {
             GpuOp::CreateShaderModule => {
                 let ops::Described { context, span } = decode(body)?;
                 let key = self.context(caller, context)?;
-                let bytes = self.read_region(caller, span)?;
+                let bytes = self.read_region(caller, span, MAX_MODULE_BYTES)?;
                 // Admitted again where it arrives: the client's admission is
                 // not the device's.
                 let module = Module::decode(&bytes).map_err(|_| Error::Malformed)?;
@@ -1217,7 +1337,7 @@ impl Server {
                     span,
                 } = decode(body)?;
                 let key = self.context(caller, context)?;
-                let bytes = self.read_region(caller, span)?;
+                let bytes = self.read_region(caller, span, GPU_REGION_MAX)?;
                 let mut reader = Reader::new(&bytes);
                 let entry = take_name(&mut reader)?;
                 let specialization: Vec<SpecValue> = reader.list(MAX_SPECIALIZED, Wire::take)?;
@@ -1231,7 +1351,7 @@ impl Server {
             GpuOp::CreateRenderPipeline => {
                 let ops::Described { context, span } = decode(body)?;
                 let key = self.context(caller, context)?;
-                let bytes = self.read_region(caller, span)?;
+                let bytes = self.read_region(caller, span, GPU_REGION_MAX)?;
                 let mut reader = Reader::new(&bytes);
                 let owned = OwnedRender::take(&mut reader)?;
                 reader.finish()?;
@@ -1310,14 +1430,17 @@ impl Server {
                 if at.checked_add(len).is_none_or(|end| end > extent) {
                     return Err(Error::OutOfRange);
                 }
+                if len > GPU_COPY_MAX {
+                    return Err(Error::TooLarge);
+                }
                 let (allocation, offset) = (transfer.allocation, transfer.offset);
                 if job.op == GpuOp::ReadInto {
-                    region.lend_mut(at, len, &mut |bytes| {
-                        self.host.read(key, allocation, offset, bytes)
+                    region.lend_mut(at, len, &mut |at, bytes| {
+                        self.host.read(key, allocation, past(offset, at)?, bytes)
                     })?;
                 } else {
-                    region.lend(at, len, &mut |bytes| {
-                        self.host.write(key, allocation, offset, bytes)
+                    region.lend(at, len, &mut |at, bytes| {
+                        self.host.write(key, allocation, past(offset, at)?, bytes)
                     })?;
                 }
                 none()
@@ -1410,23 +1533,34 @@ impl Server {
             .ok_or(Error::Stale)
     }
 
-    /// A copy of the bytes `span` names in `caller`'s region.
-    fn read_region(&self, caller: ProcId, span: RegionSpan) -> Result<Vec<u8>, Error> {
+    /// A copy of the bytes `caller` put in `span` of its region, refused past `most`: as
+    /// many as one request carries, or as describe what it asks for.
+    fn read_region(&self, caller: ProcId, span: RegionSpan, most: usize) -> Result<Vec<u8>, Error> {
+        if span.len as usize > most {
+            return Err(Error::TooLarge);
+        }
         let region = self.client_region(caller).ok_or(Error::Stale)?;
-        let range = span.within(region.len()).map_err(|_| Error::OutOfRange)?;
+        let range = lying(span, &*region)?;
         let mut bytes = tairix_util::fallible::zeroed(range.len()).ok_or(Error::OutOfMemory)?;
-        region.read(range.start, &mut bytes);
+        region.lend(range.start, range.len(), &mut |at, from| {
+            let to = bytes.get_mut(at..at + from.len());
+            to.ok_or(Error::OutOfRange)?.copy_from_slice(from);
+            Ok(())
+        })?;
         Ok(bytes)
     }
 
     fn write_region(&self, caller: ProcId, span: RegionSpan, bytes: &[u8]) -> Result<(), Error> {
         let region = self.client_region(caller).ok_or(Error::Stale)?;
-        let range = span.within(region.len()).map_err(|_| Error::OutOfRange)?;
+        let range = lying(span, &*region)?;
         if bytes.len() > range.len() {
             return Err(Error::TooLarge);
         }
-        region.write(range.start, bytes);
-        Ok(())
+        region.lend_mut(range.start, bytes.len(), &mut |at, to| {
+            let from = bytes.get(at..at + to.len()).ok_or(Error::OutOfRange)?;
+            to.copy_from_slice(from);
+            Ok(())
+        })
     }
 
     fn create_context(&self, caller: ProcId, limit: Option<u64>) -> Result<ContextId, Error> {
@@ -1596,12 +1730,15 @@ impl Server {
 
     fn upload(&self, caller: ProcId, upload: &ops::Upload) -> Result<(), Error> {
         let key = self.context(caller, upload.context)?;
-        let bytes = self.read_region(caller, upload.span)?;
-        let room = {
+        let bytes = self.read_region(caller, upload.span, GPU_COPY_MAX)?;
+        let (room, earlier) = {
             let mut state = self.state.lock();
             let held = held_mut(&mut state, caller, upload.context).ok_or(Error::Stale)?;
-            MAX_SUBMISSION_COMMANDS.saturating_sub(held.staged.counted)
+            let (staged, earlier) = held.staged_for(upload.submission);
+            let room = MAX_SUBMISSION_COMMANDS.saturating_sub(staged.counted);
+            (room, earlier)
         };
+        drop(earlier);
         // What the commands keep queued until submitted is charged to the
         // context, as the bytes they arrived as.
         let charge = self.host.charge(key, bytes.len() as u64)?;
@@ -1617,6 +1754,10 @@ impl Server {
         let mut state = self.state.lock();
         let held = held_mut(&mut state, caller, upload.context).ok_or(Error::Stale)?;
         let staged = &mut held.staged;
+        if staged.submission != upload.submission {
+            // Another of its client's began meanwhile.
+            return Err(Error::Stale);
+        }
         let total = staged
             .counted
             .checked_add(counted)
@@ -1655,10 +1796,16 @@ impl Server {
         Ok(())
     }
 
-    fn take_staged(&self, caller: ProcId, id: ContextId) -> Result<Staged, Error> {
-        let mut state = self.state.lock();
-        let held = held_mut(&mut state, caller, id).ok_or(Error::Stale)?;
-        Ok(core::mem::take(&mut held.staged))
+    /// What is staged in the context `id` names for `submission`, taken.
+    fn take_staged(&self, caller: ProcId, id: ContextId, submission: u32) -> Result<Staged, Error> {
+        let (staged, earlier) = {
+            let mut state = self.state.lock();
+            let held = held_mut(&mut state, caller, id).ok_or(Error::Stale)?;
+            let (staged, earlier) = held.staged_for(submission);
+            (core::mem::take(staged), earlier)
+        };
+        drop(earlier);
+        Ok(staged)
     }
 
     fn submit(
@@ -1668,8 +1815,8 @@ impl Server {
     ) -> Result<Result<ops::Fence, SubmitError>, Error> {
         let key = self.context(caller, submit.context)?;
         // The uploads are spent whatever the answer.
-        let staged = self.take_staged(caller, submit.context)?;
-        let bytes = self.read_region(caller, submit.span)?;
+        let staged = self.take_staged(caller, submit.context, submit.submission)?;
+        let bytes = self.read_region(caller, submit.span, POINTS_BYTES)?;
         let mut reader = Reader::new(&bytes);
         let point = |reader: &mut Reader<'_>| Ok((TimelineKey::take(reader)?, u64::take(reader)?));
         let waits = reader.list(MAX_SUBMISSION_POINTS, point)?;
@@ -1779,6 +1926,47 @@ const fn attach_refusal(errno: Errno) -> Error {
         Errno::OutOfMemory => Error::OutOfMemory,
         _ => Error::OutOfRange,
     }
+}
+
+/// The most bytes a list of at most `most` takes, each of `bytes` at most: a count, and them.
+const fn list_bytes(most: usize, bytes: usize) -> usize {
+    size_of::<u32>().saturating_add(most.saturating_mul(bytes))
+}
+
+/// The most bytes that describe a bind set's layout, and the work a submission waits on and
+/// signals.
+const LAYOUT_BYTES: usize = list_bytes(MAX_BINDINGS, LAYOUT_BINDING_BYTES);
+const POINTS_BYTES: usize = 2 * list_bytes(MAX_SUBMISSION_POINTS, 2 * size_of::<u64>());
+
+/// The most bytes that describe a pipeline's layout on the device `info` describes.
+fn sets_bytes(info: &DeviceInfo) -> usize {
+    list_bytes(info.limits.max_bind_sets as usize, size_of::<u64>())
+}
+
+/// The most that describe a bind set there: each binding's number and count, and each
+/// descriptor's resource.
+fn set_bytes(info: &DeviceInfo) -> usize {
+    let descriptors = info.limits.max_bind_set_descriptors as usize;
+    list_bytes(MAX_BINDINGS, 2 * size_of::<u32>())
+        .saturating_add(list_bytes(descriptors, NAMED_BYTES))
+}
+
+/// `span`, where one request may copy as much ([`GPU_COPY_MAX`]).
+fn crossing(span: RegionSpan) -> Result<RegionSpan, Error> {
+    if span.len as usize > GPU_COPY_MAX {
+        return Err(Error::TooLarge);
+    }
+    Ok(span)
+}
+
+/// Where in `region` `span` lies.
+fn lying(span: RegionSpan, region: &dyn Region) -> Result<Range<usize>, Error> {
+    span.within(region.len()).map_err(|_| Error::OutOfRange)
+}
+
+/// `at` bytes past `offset`.
+fn past(offset: u64, at: usize) -> Result<u64, Error> {
+    offset.checked_add(at as u64).ok_or(Error::OutOfRange)
 }
 
 /// A body read whole.

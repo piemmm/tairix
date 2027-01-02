@@ -19,7 +19,7 @@ mod desc;
 pub(crate) mod ops;
 
 pub(crate) use commands::{put_command, put_first_draws, put_more_draws, take_commands, Arrival};
-pub(crate) use desc::{put_info, take_info};
+pub(crate) use desc::{put_info, take_info, LAYOUT_BINDING_BYTES};
 
 /// A frame's body, written in place: as long as any request or reply carries,
 /// and taking no memory to write.

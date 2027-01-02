@@ -18,49 +18,18 @@ use tairix_gpu::addressing::{
 };
 use tairix_gpu::{AddressMode, CompareOp, Extent3d, ImageDimension};
 use tairix_inline::ArrayVec;
-use tairix_util::mathf::{self, from_half, from_shared_exponent, from_small_float, single};
+use tairix_util::mathf::{
+    self, from_half, from_shared_exponent, from_small_float, single, to_half,
+};
 
 use super::{quads, Fault, Lanes, Reach, N};
 use crate::cl::MemoryFormat;
 use crate::layout::{Chain, TexelBytes};
+use crate::lookup::{self, Coordinate, Issue, Registers, Shape, Third};
 use crate::texture::{
-    Border, SamplerState, Swizzle, TextureState, TextureType, Wrap, DEPTH24_SHIFT, LOOKUP_OP,
-    OFFSET_BITS, P0_RETURNED, P1_FLAGS, P1_PER_PIXEL, P1_UNNORMALIZED, P1_WORDS32, P2_AUTOLOD_OFF,
-    P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY, P2_OFFSETS, P2_OP,
+    Border, SamplerState, Swizzle, TextureState, TextureType, Wrap, DEPTH24_SHIFT, OFFSET_BITS,
+    P0_RETURNED, P1_PER_PIXEL, P1_UNNORMALIZED, P1_WORDS32,
 };
-
-/// A register a lookup's coordinates and parameters are written to before
-/// the write that issues it.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(super) enum Coordinate {
-    /// `t`.
-    T,
-    /// `r`.
-    R,
-    /// The array index.
-    I,
-    /// The level a sample or fetch reads, or what moves the one a sample's
-    /// quad gives it.
-    B,
-    /// The depth reference.
-    Dref,
-    /// Each lane's own offsets.
-    Offsets,
-}
-
-/// The write that issues a lookup, its `s` coordinate.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(super) enum Issue {
-    /// `tmus`: a sample at the level its quad's coordinates give, that
-    /// level's query, or a gather.
-    Regular,
-    /// `tmuslod`: a sample at the level `tmub` holds.
-    Level,
-    /// `tmuscm`: a cube's sample, at either, its level's query or its gather.
-    Cube,
-    /// `tmusf`: a fetch, or a texel written.
-    Fetch,
-}
 
 /// A word some of a batch's lanes wrote to the TMU.
 #[derive(Copy, Clone, Debug)]
@@ -116,6 +85,22 @@ impl Pending {
         self.coordinates.iter().flatten().count() + self.data.len()
     }
 
+    /// The registers written.
+    fn given(&self) -> Registers {
+        const ALL: [Coordinate; variant_count::<Coordinate>()] = [
+            Coordinate::T,
+            Coordinate::R,
+            Coordinate::I,
+            Coordinate::B,
+            Coordinate::Dref,
+            Coordinate::Offsets,
+        ];
+        let written = ALL.into_iter().filter(|&of| self.coordinate(of).is_some());
+        written.fold(Registers::default(), |given, of| {
+            given.with(of).unwrap_or(given)
+        })
+    }
+
     /// Whether nothing is written.
     pub(super) fn is_empty(&self) -> bool {
         self.config.is_empty() && self.queued() == 0
@@ -133,20 +118,14 @@ impl Pending {
     }
 }
 
-/// The bits of P2 no lookup the model runs sets: eight-bit offsets, a
-/// sample's number, derivatives and the pad above a level's query.
-const P2_UNMODELLED: u32 = 0xfe00_001d;
-
-/// What P1 and P2 hold where a lookup writes neither: the per-pixel mask,
-/// no sampler, 16-bit returns, and a lookup of no offsets.
+/// What P1 holds where a lookup writes none: the per-pixel mask, no sampler, and
+/// 16-bit returns.
 const P1_DEFAULT: u32 = P1_PER_PIXEL.mask();
-const P2_DEFAULT: u32 = P2_OP.put(LOOKUP_OP);
+
+/// The bits of a lookup's second configuration word below its sampler state's address.
+const P1_FLAGS: u32 = P1_WORDS32.mask() | P1_UNNORMALIZED.mask() | P1_PER_PIXEL.mask();
 
 /// The configuration of one lookup, as its three words hold it.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each is a bit of a configuration word the TMU reads apart"
-)]
 struct Config {
     state: u32,
     returned: u32,
@@ -154,30 +133,19 @@ struct Config {
     per_pixel: bool,
     unnormalized: bool,
     words32: bool,
-    autolod_off: bool,
-    gather: Option<usize>,
-    offsets: [i64; 3],
-    /// Whether it answers the level a sample would read, not a sample.
-    query: bool,
+    third: Third,
 }
 
 impl Config {
     /// The configuration `words` hold, `None` for a bit no lookup the model
     /// runs sets.
     fn of(words: &[u32]) -> Option<Self> {
-        let (p0, p1, p2) = match *words {
-            [p0] => (p0, P1_DEFAULT, P2_DEFAULT),
-            [p0, p1] => (p0, p1, P2_DEFAULT),
-            [p0, p1, p2] => (p0, p1, p2),
+        let (p0, p1, third) = match *words {
+            [p0] => (p0, P1_DEFAULT, Third::default()),
+            [p0, p1] => (p0, p1, Third::default()),
+            [p0, p1, p2] => (p0, p1, Third::of(p2)?),
             _ => return None,
         };
-        if p2 & P2_UNMODELLED != 0 || P2_OP.get(p2) != LOOKUP_OP {
-            return None;
-        }
-        let gather = P2_GATHER.get(p2) != 0;
-        if !gather && P2_COMPONENT.get(p2) != 0 {
-            return None;
-        }
         Some(Self {
             state: p0 & !P0_RETURNED.mask(),
             returned: P0_RETURNED.get(p0),
@@ -185,10 +153,7 @@ impl Config {
             per_pixel: P1_PER_PIXEL.get(p1) != 0,
             unnormalized: P1_UNNORMALIZED.get(p1) != 0,
             words32: P1_WORDS32.get(p1) != 0,
-            autolod_off: P2_AUTOLOD_OFF.get(p2) != 0,
-            gather: gather.then(|| P2_COMPONENT.get(p2) as usize),
-            offsets: P2_OFFSETS.map(|field| signed4(field.get(p2))),
-            query: P2_LEVEL_QUERY.get(p2) != 0,
+            third,
         })
     }
 }
@@ -443,26 +408,6 @@ fn swizzled(value: Value, swizzle: [Swizzle; 4]) -> [u32; 4] {
     })
 }
 
-/// A lookup's shape, by the coordinates it is given.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Shape {
-    Row,
-    Plane,
-    Volume,
-    Cube,
-}
-
-impl Shape {
-    /// The axes within a layer.
-    const fn axes(self) -> usize {
-        match self {
-            Self::Row => 1,
-            Self::Plane | Self::Cube => 2,
-            Self::Volume => 3,
-        }
-    }
-}
-
 /// An address mode as a wrap code names it.
 const fn mode(wrap: Wrap) -> AddressMode {
     match wrap {
@@ -622,11 +567,12 @@ struct Given {
     offsets: Option<u32>,
 }
 
-/// Why a lane's lookup cannot run: what it reaches is not memory, or it is
-/// something the model holds undefined.
+/// Why a lane's lookup cannot run: what it reaches is not memory, or not what
+/// its texture or sampler holds; or what it is made by was not written.
 enum Stop {
     Memory,
-    Undefined,
+    Past,
+    Unwritten,
 }
 
 impl Given {
@@ -648,7 +594,8 @@ impl Stop {
     const fn at(self, ip: usize) -> Fault {
         match self {
             Self::Memory => Fault::Memory(ip),
-            Self::Undefined => Fault::Lookup(ip),
+            Self::Past => Fault::Texel(ip),
+            Self::Unwritten => Fault::Lookup(ip),
         }
     }
 }
@@ -668,11 +615,11 @@ impl Lookup {
         let offsets = match given.offsets {
             Some(word) if word >> (3 * OFFSET_BITS) == 0 => [0, 1, 2]
                 .map(|axis| signed4((word >> (axis * OFFSET_BITS)) & ((1 << OFFSET_BITS) - 1))),
-            Some(_) => return Err(Stop::Undefined),
-            None => self.config.offsets,
+            Some(_) => return Err(Stop::Past),
+            None => self.config.third.offsets.map(signed4),
         };
         if offsets[self.shape.axes()..].iter().any(|&o| o != 0) {
-            return Err(Stop::Undefined);
+            return Err(Stop::Past);
         }
         Ok(offsets)
     }
@@ -698,7 +645,7 @@ impl Lookup {
         u32::try_from(level)
             .ok()
             .filter(|&level| level <= state.max_level)
-            .ok_or(Stop::Undefined)
+            .ok_or(Stop::Past)
     }
 
     /// The layer and texel an integer coordinate shifted by `offsets` names at
@@ -709,7 +656,7 @@ impl Lookup {
         level: u32,
         offsets: [i64; 3],
     ) -> Result<(u32, [u32; 3]), Stop> {
-        let size = self.bound.size(level).ok_or(Stop::Undefined)?;
+        let size = self.bound.size(level).ok_or(Stop::Past)?;
         let words = [given.s, given.t, given.r];
         let mut at = [0u32; 3];
         for (axis, slot) in at.iter_mut().enumerate().take(self.shape.axes()) {
@@ -717,11 +664,11 @@ impl Lookup {
             *slot = u32::try_from(index)
                 .ok()
                 .filter(|&index| index < size[axis])
-                .ok_or(Stop::Undefined)?;
+                .ok_or(Stop::Past)?;
         }
         let layer = if self.arrayed { given.i } else { 0 };
         if layer >= self.bound.state.depth || (self.shape == Shape::Volume && layer != 0) {
-            return Err(Stop::Undefined);
+            return Err(Stop::Past);
         }
         Ok((layer, at))
     }
@@ -730,10 +677,7 @@ impl Lookup {
     fn write<M: Reach>(&self, memory: &mut M, given: &Given, data: &[u32]) -> Result<(), Stop> {
         let level = self.fetch_level(given)?;
         let (layer, at) = self.texel_at(given, level, [0; 3])?;
-        let address = self
-            .bound
-            .address(level, layer, at)
-            .ok_or(Stop::Undefined)?;
+        let address = self.bound.address(level, layer, at).ok_or(Stop::Past)?;
         let bytes = self.bound.texel.get();
         if bytes < 4 {
             let texel = data.first().ok_or(Stop::Memory)?.to_le_bytes();
@@ -749,7 +693,7 @@ impl Lookup {
     }
 
     /// The comparison a sample makes, and its reference, where it is given
-    /// one: the sampler's, of a depth; `Undefined` for a reference without a
+    /// one: the sampler's, of a depth; `Past` for a reference without a
     /// depth to compare, a comparison without a reference, or a fixed-point
     /// depth's reference outside `0..=1`, which a program holds there
     /// itself.
@@ -767,12 +711,12 @@ impl Lookup {
             Some(bits) if depth => {
                 let reference = f64::from(f32::from_bits(bits));
                 if normalized_depth(ty) && !(0.0..=1.0).contains(&reference) {
-                    return Err(Stop::Undefined);
+                    return Err(Stop::Past);
                 }
                 Ok(Some((sampler.compare, reference)))
             }
             None if sampler.compare == CompareOp::Never => Ok(None),
-            _ => Err(Stop::Undefined),
+            _ => Err(Stop::Past),
         }
     }
 
@@ -799,14 +743,14 @@ impl Lookup {
                 let pass = op.passes(reference, f64::from(v[0]));
                 Value::Float([if pass { 1.0 } else { 0.0 }, 0.0, 0.0, 1.0])
             }
-            (Some(_), Value::Int(_)) => return Err(Stop::Undefined),
+            (Some(_), Value::Int(_)) => return Err(Stop::Past),
             (None, value) => value,
         })
     }
 
     /// Whether each lane's level is the one its quad's coordinates give it.
     fn implicit(&self, issue: Issue) -> bool {
-        matches!(issue, Issue::Regular | Issue::Cube) && !self.config.autolod_off
+        matches!(issue, Issue::Regular | Issue::Cube) && !self.config.third.level_off
     }
 
     /// What lane `lane`'s sample covers, by the level `tmub` gives it or, where
@@ -817,12 +761,12 @@ impl Lookup {
         lane: usize,
         implicit: bool,
     ) -> Result<Covers, Stop> {
-        let held = |lane: usize| lanes[lane].as_ref().ok_or(Stop::Undefined);
+        let held = |lane: usize| lanes[lane].as_ref().ok_or(Stop::Unwritten);
         let given = held(lane)?;
         let b = given.b.map(|word| f64::from(f32::from_bits(word)));
         if !implicit {
             return Ok(Covers {
-                footprint: Footprint::at(b.ok_or(Stop::Undefined)?),
+                footprint: Footprint::at(b.ok_or(Stop::Unwritten)?),
                 bias: 0.0,
                 rates: [[0.0; 3]; 2],
             });
@@ -840,11 +784,11 @@ impl Lookup {
                 rates
             }
         });
-        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
+        let sampler = self.sampler.as_ref().ok_or(Stop::Past)?;
         let first = self
             .bound
             .size(self.bound.state.base_level)
-            .ok_or(Stop::Undefined)?;
+            .ok_or(Stop::Past)?;
         Ok(Covers {
             footprint: Footprint::of(within, first, sampler.probes()),
             bias: b.unwrap_or(0.0),
@@ -862,12 +806,12 @@ impl Lookup {
             return if state.base_level == state.max_level {
                 Ok((0.0, 0.0))
             } else {
-                Err(Stop::Undefined)
+                Err(Stop::Past)
             };
         }
-        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
+        let sampler = self.sampler.as_ref().ok_or(Stop::Past)?;
         if sampler.min_lod > sampler.max_lod {
-            return Err(Stop::Undefined);
+            return Err(Stop::Past);
         }
         Ok(level_of_detail(
             covers.footprint.level,
@@ -879,7 +823,7 @@ impl Lookup {
     /// The levels past the first seen a sample of level of detail `lambda`
     /// reads.
     fn levels(&self, lambda: f64) -> Result<Levels, Stop> {
-        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
+        let sampler = self.sampler.as_ref().ok_or(Stop::Past)?;
         let state = &self.bound.state;
         let linear = !sampler.mip_nearest && !self.config.unnormalized;
         let seen = state.max_level - state.base_level + 1;
@@ -902,7 +846,7 @@ impl Lookup {
         given: &Given,
         covers: &Covers,
     ) -> Result<[u32; 4], Stop> {
-        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
+        let sampler = self.sampler.as_ref().ok_or(Stop::Past)?;
         let compare = self.compare(sampler, given)?;
         let taps = (sampler, compare);
         let (_, lambda) = self.lambda(covers)?;
@@ -975,7 +919,7 @@ impl Lookup {
         nearest: bool,
     ) -> Result<Value, Stop> {
         let sampler = taps.0;
-        let size = self.bound.size(level).ok_or(Stop::Undefined)?;
+        let size = self.bound.size(level).ok_or(Stop::Past)?;
         let axes = self.shape.axes();
         let scaled = |axis: usize| {
             if self.config.unnormalized {
@@ -1030,9 +974,9 @@ impl Lookup {
         ([x, y, z], cube): ([f64; 3], u32),
         level: u32,
     ) -> Result<(u32, u32, u32, f64, f64), Stop> {
-        let side = self.bound.size(level).ok_or(Stop::Undefined)?[0];
+        let side = self.bound.size(level).ok_or(Stop::Past)?[0];
         let (face, across, down) = cube_face(x, y, z);
-        let first = cube.checked_mul(6).ok_or(Stop::Undefined)?;
+        let first = cube.checked_mul(6).ok_or(Stop::Past)?;
         Ok((
             first,
             face,
@@ -1084,8 +1028,8 @@ impl Lookup {
     /// A gather of the first level seen: one channel of each texel of the
     /// footprint, in raster order, or each texel's comparison.
     fn gather<M: Reach>(&self, memory: &mut M, given: &Given) -> Result<[u32; 4], Stop> {
-        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
-        let component = self.config.gather.ok_or(Stop::Undefined)?;
+        let sampler = self.sampler.as_ref().ok_or(Stop::Past)?;
+        let component = usize::from(self.config.third.gathers.ok_or(Stop::Unwritten)?);
         let compare = self.compare(sampler, given)?;
         let taps = (sampler, compare);
         let level = self.bound.state.base_level;
@@ -1114,7 +1058,7 @@ impl Lookup {
             }
             return Ok(footprint);
         }
-        let size = self.bound.size(level).ok_or(Stop::Undefined)?;
+        let size = self.bound.size(level).ok_or(Stop::Past)?;
         let offsets = self.offsets(given)?;
         let point = given.point();
         let layer = self.layer(given);
@@ -1133,11 +1077,11 @@ impl Lookup {
     }
 }
 
-/// `value`'s channels, weighted into `sum`; `Undefined` for integers, which
+/// `value`'s channels, weighted into `sum`; `Past` for integers, which
 /// no filter blends.
 fn accumulate(sum: &mut [f64; 4], value: Value, weight: f64) -> Result<(), Stop> {
     let Value::Float(channels) = value else {
-        return Err(Stop::Undefined);
+        return Err(Stop::Past);
     };
     for (total, channel) in sum.iter_mut().zip(channels) {
         *total += weight * f64::from(channel);
@@ -1148,7 +1092,7 @@ fn accumulate(sum: &mut [f64; 4], value: Value, weight: f64) -> Result<(), Stop>
 /// `low` moved `toward` the way to `high`, channel by channel.
 fn mix(low: Value, high: Value, toward: f64) -> Result<Value, Stop> {
     let (Value::Float(low), Value::Float(high)) = (low, high) else {
-        return Err(Stop::Undefined);
+        return Err(Stop::Past);
     };
     Ok(Value::Float(core::array::from_fn(|c| {
         let from = f64::from(low[c]);
@@ -1192,12 +1136,12 @@ pub(super) fn issue<M: Reach>(
             lookup.write(memory, given, &data).map(|()| [leftover; 4])
         } else if issue == Issue::Fetch {
             lookup.fetch(memory, given)
-        } else if config.gather.is_some() {
+        } else if config.third.gathers.is_some() {
             lookup.gather(memory, given)
         } else {
             let covers = lookup.covers(&lanes, lane, implicit);
             covers.and_then(|covers| {
-                if config.query {
+                if config.third.query {
                     lookup.query(&covers)
                 } else {
                     lookup.sample(memory, given, &covers)
@@ -1206,9 +1150,17 @@ pub(super) fn issue<M: Reach>(
         };
         *result = ran.map_err(|stop| stop.at(ip))?;
     }
+    let half = |word: u32| u32::from(to_half(f32::from_bits(word)));
     let mut out = ArrayVec::new();
-    for channel in (0..4).filter(|&c| config.returned >> c & 1 == 1) {
-        let words: Lanes = core::array::from_fn(|lane| results[lane][channel]);
+    for at in (0..4).filter(|&at| config.returned >> at & 1 == 1) {
+        let words: Lanes = core::array::from_fn(|lane| {
+            let of = &results[lane];
+            if config.words32 {
+                of[at]
+            } else {
+                half(of[2 * at]) | half(of[2 * at + 1]) << 16
+            }
+        });
         out.try_push(words).map_err(|_| Fault::Lookup(ip))?;
     }
     Ok(out)
@@ -1232,8 +1184,7 @@ fn given(pending: &Pending, s: Written, lane: usize) -> Option<Given> {
     })
 }
 
-/// The lookup `pending` and `issue` describe, its states read from `memory`:
-/// `Fault::Lookup` for one Mesa's reading of the 4.2 does not describe.
+/// The lookup `pending` and `issue` describe, its states read from `memory`.
 fn prepare<M: Reach>(
     memory: &mut M,
     pending: &Pending,
@@ -1242,78 +1193,50 @@ fn prepare<M: Reach>(
 ) -> Result<Lookup, Fault> {
     let undefined = Fault::Lookup(ip);
     let config = Config::of(&pending.config).ok_or(undefined)?;
-    let has = |register: Coordinate| pending.coordinate(register).is_some();
-    let (t, r, i) = (has(Coordinate::T), has(Coordinate::R), has(Coordinate::I));
-    let shape = match (issue, t, r) {
-        (Issue::Cube, true, true) => Shape::Cube,
-        (Issue::Cube, ..) | (_, false, true) => return Err(undefined),
-        (_, false, false) => Shape::Row,
-        (_, true, false) => Shape::Plane,
-        (_, true, true) => Shape::Volume,
-    };
+    let given = pending.given();
     let writes = !pending.data.is_empty();
     let reads = !writes;
-    let b = has(Coordinate::B);
-    let dref = has(Coordinate::Dref);
-    let offsets = has(Coordinate::Offsets);
-    let gather = config.gather.is_some();
-    let with_sampler = issue != Issue::Fetch;
-    // A level found from a quad is found for every lane of it.
-    let quads = !config.per_pixel;
-    let allowed = match issue {
-        Issue::Fetch => {
-            !gather && !dref && !config.autolod_off && !config.query && !(writes && (b || offsets))
-        }
-        Issue::Level => reads && !gather && !config.query && b,
-        Issue::Regular | Issue::Cube if config.query => {
-            let sampled = !(gather || config.autolod_off || i || b || dref || offsets);
-            reads && quads && sampled && config.offsets == [0; 3] && config.returned & !0b11 == 0
-        }
-        Issue::Regular | Issue::Cube if !config.autolod_off => {
-            reads && quads && !gather && !(shape == Shape::Cube && offsets)
-        }
-        Issue::Regular => reads && gather && !b && shape == Shape::Plane,
-        Issue::Cube => reads && (gather != b) && !offsets,
+    let asked = lookup::Lookup {
+        issue,
+        given,
+        writes,
+        returned: u8::try_from(config.returned).map_err(|_| undefined)?,
+        halves: !config.words32,
+        // A level found from a quad is found for every lane of it.
+        quads: !config.per_pixel,
+        sampler: config.sampler != 0,
+        third: config.third,
     };
-    let unnormalized = !config.unnormalized
-        || (issue == Issue::Level
-            && matches!(shape, Shape::Row | Shape::Plane)
-            && !i
-            && !dref
-            && !offsets
-            && config.offsets == [0; 3]);
-    let returns = if writes {
-        config.returned == 0
-    } else {
-        config.returned != 0 && config.words32
-    };
-    let offset_once = !(offsets && config.offsets != [0; 3]);
-    let cube_offsets = shape == Shape::Cube && config.offsets != [0; 3];
-    if !allowed
-        || !unnormalized
-        || !returns
-        || !offset_once
-        || cube_offsets
-        || (shape == Shape::Volume && i)
-        || (!with_sampler && config.sampler != 0)
-    {
+    let shape = asked.shape().ok_or(undefined)?;
+    let arrayed = given.has(Coordinate::I);
+    let counts = issue == Issue::Level
+        && matches!(shape, Shape::Row | Shape::Plane)
+        && !arrayed
+        && !given.has(Coordinate::Dref)
+        && !given.has(Coordinate::Offsets)
+        && config.third.offsets == [0; 3];
+    if config.unnormalized && !counts {
         return Err(undefined);
     }
+    let past = Fault::Texel(ip);
     let state = words(memory, config.state).ok_or(Fault::Memory(ip))?;
-    let state = TextureState::unpack(state).ok_or(undefined)?;
+    let state = TextureState::unpack(state).ok_or(past)?;
     if writes && state.srgb {
-        return Err(undefined);
+        return Err(past);
     }
-    let bound = Bound::new(state, shape, issue == Issue::Fetch).ok_or(undefined)?;
+    let bound = Bound::new(state, shape, issue == Issue::Fetch).ok_or(past)?;
+    if !config.words32 && reads && bound.form.is_integer() {
+        return Err(past);
+    }
     if writes && pending.data.len() != bound.texel.get().div_ceil(4) as usize {
-        return Err(undefined);
+        return Err(past);
     }
-    let sampler = if with_sampler {
+    let sampler = if asked.sampler {
         let words = words(memory, config.sampler).ok_or(Fault::Memory(ip))?;
-        let sampler = SamplerState::unpack(words).ok_or(undefined)?;
+        let sampler = SamplerState::unpack(words).ok_or(past)?;
         let clamped = |wrap: Wrap| matches!(wrap, Wrap::Clamp | Wrap::Border);
         if config.unnormalized && !sampler.wrap[..shape.axes()].iter().all(|&w| clamped(w)) {
-            return Err(undefined);
+            return Err(past);
         }
         Some(sampler)
     } else {
@@ -1324,7 +1247,7 @@ fn prepare<M: Reach>(
         bound,
         sampler,
         shape,
-        arrayed: i,
+        arrayed,
     })
 }
 

@@ -17,14 +17,15 @@ use super::blend::{opening, Blending, ALPHA, MAX_BLENDED};
 use super::image::implicit;
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::math::MAGNITUDE;
-use super::select::{narrow, Held, Kept, Sel};
+use super::select::{narrow, Kept, Sel};
+use super::survey::Held;
 use super::{imm, push, Refusal, Unsupported};
 use crate::cl::MAX_TARGETS;
 use crate::program::{
     FragmentForm, FragmentSetting, Pixel, Tests, TileAccess, Varying, CENTRE_W, CENTROID_W,
     MAX_VARYINGS, RASTER_DEPTH,
 };
-use crate::qpu::{AddOp, Magic, MulOp, Push, Update};
+use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
 
 /// What `shader`, entered at `point`, runs as in a pipeline fixing
 /// `setting`: its outputs cut to those the tile buffer takes first, with all
@@ -247,7 +248,12 @@ impl Sel<'_> {
         let inputs = self.point.inputs();
         let held = narrow(inputs, varying.location, varying.component.into());
         let half = held == Some(Component::Float);
-        match *self.private.get(word as usize).ok_or(Refusal::Malformed)? {
+        match *self
+            .survey
+            .private
+            .get(word as usize)
+            .ok_or(Refusal::Malformed)?
+        {
             Held::Temp(into) if !half => self.interpolated(into, how, w).map(drop),
             held => {
                 let into = self.temp()?;
@@ -339,8 +345,17 @@ impl Sel<'_> {
                 | Fixed::FragDepth => return Err(Refusal::Malformed),
             }
             for (word, at) in (0..port.words as usize).zip(port.first..) {
-                let held = *self.private.get(at as usize).ok_or(Refusal::Malformed)?;
+                let held = *self
+                    .survey
+                    .private
+                    .get(at as usize)
+                    .ok_or(Refusal::Malformed)?;
                 self.give(held, values.get(word).copied().unwrap_or(zero))?;
+                if let (Fixed::FragCoord, Held::Temp(t), Some(placed)) =
+                    (which, held, self.placed.get_mut(word))
+                {
+                    *placed = Some(t);
+                }
             }
         }
         Ok(())
@@ -349,13 +364,25 @@ impl Sel<'_> {
     /// The running lanes discarded: covering nothing, so that neither the
     /// tile buffer nor a write to memory takes anything of them.
     pub(super) fn discard(&mut self) -> Result<(), Refusal> {
+        let cond = if self.divergent {
+            self.activity()?;
+            Cond::IfA
+        } else {
+            Cond::Always
+        };
+        self.uncover(cond)
+    }
+
+    /// The same of the lanes `cond` holds in.
+    pub(super) fn uncover(&mut self, cond: Cond) -> Result<(), Refusal> {
         let nothing = Some(Src::Imm(imm(0)?));
-        self.guarded(MInst::alu(
+        let narrowed = MInst::alu(
             Op::Add(AddOp::SetMsf),
             Some(Loc::Magic(Magic::Nop)),
             nothing,
             None,
-        ))
+        );
+        self.emit(MInst { cond, ..narrowed })
     }
 
     /// Each component's derivative across its lane's quad.

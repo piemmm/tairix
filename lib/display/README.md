@@ -42,6 +42,10 @@ and the client can never drift apart.
   light leaving it asleep for the next wake to ask again. The desktop's
   screensaver and the login screen both sleep their display through it,
   so which refusal means what has one definition.
+- **Asking again** (`Retry`): when a presenter asks a display again whose
+  device did not answer, or was behind: a frame later at first, and less
+  and less often, down to once a second. The login screen asks for its
+  frames and its wake by it, and the desktop's screensaver for its wake.
 - **Surface engine** (`Framebuffer` / `FramebufferConfig`): the generic
   linear-framebuffer scan-out engine the framebuffer service's `Run`
   binary hosts behind the `Display` trait (and the framebuffer QEMU

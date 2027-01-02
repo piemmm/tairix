@@ -14,17 +14,19 @@
 //! what the program made in every one of them: a lane the hardware never
 //! started, or gave nothing, may hold another context's. The walk also holds
 //! the uniform stream to one position on every path and never past its end,
-//! holds the TMU's queues to their depth, and finds every path ending at the
-//! thread's end.
+//! holds the TMU's queues to a thread's share of them, and finds every path
+//! ending at the thread's end.
 
 mod walk;
 
 use alloc::vec::Vec;
+use core::iter;
 
 use tairix_inline::ArrayVec;
 use tairix_spirv::Stage;
 
 use crate::cl::MAX_TARGETS;
+use crate::lookup::{Coordinate, Issue};
 use crate::program::{
     fills_batches, invocations, Binding, Form, Program, RecordKind, Setting, Threads, TileAccess,
     Uniform, CENTRE_W, CENTROID_W, MAX_INSTRUCTIONS, MAX_RECORDS, MAX_UNIFORMS, MAX_VARYINGS,
@@ -41,6 +43,9 @@ use crate::texture::ACCESS_BLOCK_BYTES;
 pub struct Layout<'a> {
     /// The bindings the pipeline's layout holds.
     pub bindings: &'a [Binding],
+    /// The words a texel written through each of those takes, none of one that
+    /// holds no image written: past its end, none.
+    pub stores: &'a [u8],
     /// The most workgroup memory a workgroup may take, in bytes.
     pub max_workgroup_bytes: u32,
     /// The most scratch a thread may take, in bytes.
@@ -77,7 +82,8 @@ pub enum Refusal {
     Uniforms(usize),
     /// A uniform entry naming what the dispatch or draw does not supply.
     Entry(usize),
-    /// The TMU's output queue overflowed, read empty, or left holding words.
+    /// More writes toward one access than a thread's share of the TMU's input
+    /// queue, or its output queue overflowed, read empty, or left holding words.
     Queue(usize),
     /// A path leaving the program other than at its end, or paths meeting in
     /// different states of a thread switch.
@@ -96,8 +102,9 @@ pub enum Refusal {
     Crossing(usize),
     /// The tile buffer reached before the program's last switch, which one
     /// started past it never makes, or other than as its pipeline has it in
-    /// turn; a path ending with an access unmade; or, once it is read, anything
-    /// but each lane's own arithmetic.
+    /// turn; a path ending with an access unmade; the lanes' coverage gone by
+    /// once it is reached, or as it is; or, once it is read, anything but each
+    /// lane's own arithmetic.
     Tile(usize),
     /// A binding, workgroup or scratch the layout does not allow, or a program
     /// of another stage's form than the pipeline's.
@@ -151,6 +158,8 @@ struct Rules {
     reads_tile: bool,
     /// The lanes of its batches the hardware starts.
     started: Started,
+    /// The words a texel written through each of its records takes.
+    stores: Vec<u8>,
 }
 
 /// Which lanes of a batch the hardware starts, and for whom.
@@ -210,6 +219,7 @@ impl Rules {
             tile: ArrayVec::new(),
             reads_tile: false,
             started: Started::Some,
+            stores: Vec::new(),
         };
         match (setting, form) {
             (Setting::Compute(size), Form::Compute(form)) if form.workgroup_size == *size => {
@@ -273,13 +283,6 @@ impl Rules {
     }
 }
 
-fn is_sfu(op: AddOp) -> bool {
-    matches!(
-        op,
-        AddOp::Recip | AddOp::Rsqrt | AddOp::Exp | AddOp::Log | AddOp::Sin | AddOp::Rsqrt2
-    )
-}
-
 /// Whether the compiler emits the add operation for a program of `rules`.
 fn add_allowed(op: AddOp, rules: &Rules) -> bool {
     let its_stage_s = match rules.stage {
@@ -287,7 +290,10 @@ fn add_allowed(op: AddOp, rules: &Rules) -> bool {
         Stage::Vertex => is_vpm(op),
         Stage::Fragment => match op {
             AddOp::FDx | AddOp::FDy => rules.quads,
-            _ => matches!(op, AddOp::SetMsf | AddOp::Revf | AddOp::FxCd | AddOp::FyCd),
+            _ => matches!(
+                op,
+                AddOp::SetMsf | AddOp::Revf | AddOp::FxCd | AddOp::FyCd | AddOp::XCd | AddOp::YCd
+            ),
         },
     };
     its_stage_s
@@ -331,7 +337,7 @@ fn add_allowed(op: AddOp, rules: &Rules) -> bool {
                 | AddOp::Msf
                 | AddOp::TmuWt
         )
-        || is_sfu(op)
+        || op.is_sfu()
 }
 
 /// Whether `op` answers which lane is the first a flag is set, or clear, in.
@@ -392,24 +398,8 @@ fn magic_allowed(magic: Magic, rules: &Rules) -> bool {
                 | Magic::Tmua
                 | Magic::Tmuau
         )
-        || lookup_parameter(magic)
-        || issues_lookup(magic)
-}
-
-/// Whether a write to `magic` gives a lookup a coordinate or parameter.
-const fn lookup_parameter(magic: Magic) -> bool {
-    matches!(
-        magic,
-        Magic::Tmut | Magic::Tmur | Magic::Tmui | Magic::Tmub | Magic::Tmudref | Magic::Tmuoff
-    )
-}
-
-/// Whether a write to `magic` issues a lookup, its `s` coordinate.
-const fn issues_lookup(magic: Magic) -> bool {
-    matches!(
-        magic,
-        Magic::Tmus | Magic::Tmuscm | Magic::Tmusf | Magic::Tmuslod
-    )
+        || Coordinate::of(magic).is_some()
+        || Issue::of(magic).is_some()
 }
 
 /// `r5`, which holds what a uniform or a varying's constant is loaded as, and
@@ -518,8 +508,8 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads, rules: &Rules) -> Result
     let inputs = [alu.add.a, alu.add.b, alu.mul.a, alu.mul.b];
     for input in inputs.into_iter().flatten() {
         let unpack_ok = match input.unpack {
-            Unpack::None | Unpack::L | Unpack::H => true,
-            Unpack::Abs | Unpack::Ff | Unpack::Ll | Unpack::Hh | Unpack::Swp => false,
+            Unpack::None | Unpack::Abs | Unpack::L | Unpack::H => true,
+            Unpack::Ff | Unpack::Ll | Unpack::Hh | Unpack::Swp => false,
         };
         if !unpack_ok {
             return Err(Refusal::Operation(ip));
@@ -550,7 +540,7 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads, rules: &Rules) -> Result
             _ => {}
         }
     }
-    if is_sfu(alu.add.op) && !matches!(alu.add.dest, Some(Dest::Reg(_))) {
+    if !walk::writes_once(alu) {
         return Err(Refusal::Operation(ip));
     }
     check_destinations(alu, ip)?;
@@ -593,11 +583,12 @@ const fn starts_work(magic: Magic) -> bool {
 
 /// Each destination one its operation writes as the compiler writes it: a
 /// signal's into the register file or an accumulator each lane has its own of,
-/// never a peripheral; a wait, `multop` and a narrowed coverage into nothing;
-/// `syncb` by `barrierid` alone, which writes nothing else; `r5rep`, the TMU's
-/// data, its addresses, a sync, the VPM's rows and the tile buffer whole, so
-/// every lane issues each access and reads back what it asked for, and gives
-/// what it was asked for.
+/// never a peripheral; an SFU's whole register, in every lane, as is `multop`'s
+/// rtop; a wait, `multop` and a narrowed coverage into nothing, a wait and the
+/// VPM's rows whatever a flag says; `syncb` by `barrierid` alone, which writes
+/// nothing else; `r5rep`, the TMU's data, its addresses, a sync and the tile
+/// buffer whole, so every lane issues each access and reads back what it asked
+/// for, and gives what it was asked for.
 fn check_destinations(alu: &Alu, ip: usize) -> Result<(), Refusal> {
     let refused = Err(Refusal::Operation(ip));
     if let CondField::SignalDest(dest) = alu.cond {
@@ -623,19 +614,25 @@ fn check_destinations(alu: &Alu, ip: usize) -> Result<(), Refusal> {
         CondField::Flags(flags) => (flags.add_cond, flags.mul_cond),
         CondField::SignalDest(_) => (Cond::Always, Cond::Always),
     };
+    let register = matches!(alu.add.dest, Some(Dest::Reg(_)));
+    let sfu = alu.add.op.is_sfu();
+    let unconditional = sfu || is_vpm(alu.add.op) || alu.add.op == AddOp::TmuWt;
+    if (sfu && !register)
+        || (unconditional && add_cond != Cond::Always)
+        || (alu.mul.op == MulOp::MultOp && mul_cond != Cond::Always)
+    {
+        return refused;
+    }
     // A lookup's issue alone may be predicated: a write issued only by the
     // lanes it writes, which the walk holds to a write.
     for (dest, cond) in [(alu.add.dest, add_cond), (alu.mul.dest, mul_cond)] {
         let whole_only = matches!(dest, Some(Dest::Magic(magic))
-            if (starts_work(magic) && !issues_lookup(magic))
+            if (starts_work(magic) && Issue::of(magic).is_none())
                 || writes_tile(magic)
                 || magic == Magic::R5rep);
         if whole_only && cond != Cond::Always {
             return refused;
         }
-    }
-    if alu.add.op == AddOp::StVpmV && add_cond != Cond::Always {
-        return refused;
     }
     Ok(())
 }
@@ -695,12 +692,12 @@ fn check_sequence(alu: &Alu, ip: usize) -> Result<(), Refusal> {
         tmu(alu.mul.dest),
         magic(alu.add.dest, &[Magic::Syncb]),
         magic(alu.mul.dest, &[Magic::Syncb]),
-        is_sfu(alu.add.op),
+        alu.add.op.is_sfu(),
         alu.add.op == AddOp::TmuWt,
         alu.signals.contains(Signals::LDTMU),
     ];
     let reached = peripherals.iter().filter(|&&p| p).count();
-    let feeds = |dest: Option<Dest>| matches!(dest, Some(Dest::Magic(m)) if m == Magic::Tmud || lookup_parameter(m));
+    let feeds = |dest: Option<Dest>| matches!(dest, Some(Dest::Magic(m)) if m == Magic::Tmud || Coordinate::of(m).is_some());
     let beside = !alu.signals.contains(Signals::WRTMUC)
         || reached == 0
         || feeds(alu.add.dest)
@@ -736,11 +733,8 @@ fn check_entries(program: &Program, setting: &Setting, layout: &Layout<'_>) -> R
             | Uniform::View {
                 binding, element, ..
             } => descriptor(binding, element),
-            Uniform::Texture {
-                record: r,
-                channels,
-            } => {
-                channels >> 4 == 0
+            Uniform::Texture { record: r, words } => {
+                words >> 4 == 0
                     && matches!(
                         record(r),
                         Some(RecordKind::Sampled | RecordKind::Texels | RecordKind::Compared)
@@ -793,7 +787,34 @@ fn check_entries(program: &Program, setting: &Setting, layout: &Layout<'_>) -> R
     Ok(())
 }
 
-fn check_layout(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
+/// What a layout holds at each of its bindings, by set and number: a program names as
+/// many as it likes, each found without looking through them all.
+struct Bound<'a>(Vec<(&'a Binding, u8)>);
+
+impl<'a> Bound<'a> {
+    fn of(layout: &Layout<'a>) -> Result<Self, Refusal> {
+        let mut bound = Vec::new();
+        bound
+            .try_reserve_exact(layout.bindings.len())
+            .map_err(|_| Refusal::Size)?;
+        let stores = layout.stores.iter().copied().chain(iter::repeat(0));
+        bound.extend(layout.bindings.iter().zip(stores));
+        bound.sort_unstable_by_key(|(binding, _)| (binding.set, binding.number));
+        Ok(Self(bound))
+    }
+
+    /// The one `named` is, and the words a texel written through it takes.
+    fn find(&self, named: &Binding) -> Option<(&'a Binding, u8)> {
+        let by = |(binding, _): &(&Binding, u8)| (binding.set, binding.number);
+        let at = self
+            .0
+            .binary_search_by_key(&(named.set, named.number), by)
+            .ok()?;
+        self.0.get(at).copied()
+    }
+}
+
+fn check_layout(program: &Program, layout: &Layout<'_>, held: &Bound<'_>) -> Result<(), Refusal> {
     let dispatched = program.compute().is_none_or(|form| {
         invocations(form.workgroup_size).is_some()
             && form.workgroup_bytes.is_multiple_of(4)
@@ -802,17 +823,33 @@ fn check_layout(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
     let fits = dispatched
         && program.scratch_bytes.is_multiple_of(SLOT_BYTES)
         && program.scratch_bytes <= layout.max_scratch_bytes;
-    let bound = program.bindings.iter().all(|b| {
-        layout
-            .bindings
-            .iter()
-            .any(|l| l.set == b.set && l.number == b.number && l.count >= b.count)
+    let bound = program.bindings.iter().all(|named| {
+        held.find(named)
+            .is_some_and(|(binding, _)| binding.count >= named.count)
     });
     if fits && bound {
         Ok(())
     } else {
         Err(Refusal::Layout)
     }
+}
+
+/// The words a texel written through each of `program`'s records takes, by what
+/// its layout has `held` there.
+fn stores(program: &Program, held: &Bound<'_>) -> Result<Vec<u8>, Refusal> {
+    let mut stores = Vec::new();
+    let records = program.records.len();
+    stores
+        .try_reserve_exact(records)
+        .map_err(|_| Refusal::Size)?;
+    stores.extend(program.records.iter().map(|record| {
+        let named = program.bindings.get(record.binding as usize);
+        let named = named.filter(|_| record.kind == RecordKind::Texels);
+        named
+            .and_then(|named| held.find(named))
+            .map_or(0, |(_, words)| words)
+    }));
+    Ok(stores)
 }
 
 /// Where each branch of `code` lands, by where it lies: every one of a form
@@ -905,9 +942,11 @@ pub fn admit(program: &Program, setting: &Setting, layout: &Layout<'_>) -> Resul
     if len == 0 || len > MAX_INSTRUCTIONS || program.uniforms.len() > MAX_UNIFORMS {
         return Err(Refusal::Size);
     }
-    let rules = Rules::of(setting, &program.form)?;
-    check_layout(program, layout)?;
+    let mut rules = Rules::of(setting, &program.form)?;
+    let held = Bound::of(layout)?;
+    check_layout(program, layout, &held)?;
     check_entries(program, setting, layout)?;
+    rules.stores = stores(program, &held)?;
     let mut code = Vec::new();
     code.try_reserve_exact(len).map_err(|_| Refusal::Size)?;
     for (ip, &word) in program.code.iter().enumerate() {

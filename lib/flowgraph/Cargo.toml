@@ -1,0 +1,19 @@
+[package]
+name = "tairix-flowgraph"
+description = "TAIRiX control-flow graphs: a directed graph with its lists packed, and its dominator tree by Lengauer and Tarjan's algorithm, near linear on any graph. Every walk is iterative and every allocation may fail. no_std + alloc, forbids unsafe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tairix-util = { path = "../util", version = "=0.0.0" }
+
+[dev-dependencies]
+# The keys the tests draw their graphs by.
+tairix-mix = { path = "../mix", version = "=0.0.0" }

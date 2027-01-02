@@ -20,7 +20,8 @@ mod program {
     use alloc::sync::Arc;
 
     use tairix_abi::gpu::{
-        GPU_CHANNEL_ENDPOINTS, GPU_MAX_REPLY, GPU_MAX_REQUEST, GPU_NODE_COMPATIBLE,
+        GPU_CHANNEL_ENDPOINTS, GPU_CLIENT_CALLS, GPU_MAX_REPLY, GPU_MAX_REQUEST,
+        GPU_NODE_COMPATIBLE,
     };
     use tairix_abi::hwlink::LinkRole;
     use tairix_abi::hwtree::{dma_carve_window, HwDeviceClass};
@@ -49,10 +50,6 @@ mod program {
     const PROBED: EventId = EventId(24_955);
     const COUNTED: EventId = EventId(24_956);
     const CLOCKED: EventId = EventId(24_957);
-
-    /// Calls one GPU client may hold at once: its threads each waiting on
-    /// one.
-    const CALL_DEPTH: usize = 8;
 
     /// The system log, as the engine records to it.
     struct Log;
@@ -258,7 +255,7 @@ mod program {
             gate: CapabilityId::GPU,
             max_request: GPU_MAX_REQUEST,
             max_reply: GPU_MAX_REPLY,
-            per_sender: CALL_DEPTH,
+            per_sender: GPU_CLIENT_CALLS,
         };
         let channel = match channel.bind() {
             Ok(channel) => channel,

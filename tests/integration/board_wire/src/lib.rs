@@ -22,6 +22,11 @@ pub const STRESS_CPUS: u32 = 4;
 /// gigapages above the one holding the kernel image.
 pub const PHYSMAP_RAM_MIB: u32 = 3072;
 
+/// The RAM a run gives whose client draws its window with a GPU, in mebibytes: the board's
+/// default leaves the desktop, the client's scene and a full screen's frames too near the
+/// pressure at which caches stop admitting.
+pub const GPU_CLIENT_RAM_MIB: u32 = WINTERSUN_CLIENT_RAM_MIB;
+
 /// The RAM the `WinterSun` client run gives, in mebibytes.
 ///
 /// The reference scene draws exactly or exits, and its material cache admits

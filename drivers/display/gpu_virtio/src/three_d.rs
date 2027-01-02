@@ -2,10 +2,18 @@
 //! host makes and maps into the host-visible region, and command streams.
 //!
 //! Every 3D command is answered in its own time, as a [`Completion`] carrying
-//! the tag its sender gave it: nothing waits on one, and its fence holds back
-//! neither the display path, whose descriptors and slots it cannot take, nor
-//! another command. An object the device makes is named only once its making
-//! is answered, so no command depends on one the device may not have run.
+//! the tag its sender gave it: nothing waits on one, and none takes the
+//! descriptors and slots the display path keeps. An object the device makes is
+//! named only once its making is answered, so no command depends on one the
+//! device may not have run.
+//!
+//! Only a submission is fenced, its work outlasting the device's taking it. A
+//! command making, mapping or ending an object says in its answer what came of
+//! it, and a host gives that only once it has carried the command out, in the
+//! order sent. QEMU puts an unmap off until no processor can reach the memory,
+//! and takes up nothing behind it until then: whoever asks for many gives them
+//! one at a time. A fenced one it would answer only as a later command's fence is
+//! reached, which unmaps filling the queue leave no room for.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -125,9 +133,11 @@ pub enum Done {
 pub struct Completion {
     /// The tag its sender gave it.
     pub tag: u64,
-    /// What the device answered: [`DriverError::DeviceFault`] for an answer
-    /// that does not say what it did, which leaves the object it named
-    /// unusable.
+    /// What the device answered: [`DriverError::OutOfMemory`] where it would
+    /// not make or map something and did not say why, and
+    /// [`DriverError::DeviceFault`] for anything else it would not do for no
+    /// reason given, or an answer that does not say what it did, which leaves the
+    /// object it named unusable.
     pub outcome: Result<Done, DriverError>,
 }
 
@@ -172,6 +182,19 @@ enum Life {
     Doubtful,
 }
 
+impl Life {
+    /// Whether a command may name it: one being made will be there to name
+    /// yet, one being ended is as good as gone, and waiting for its end would
+    /// hold up every command behind.
+    const fn named(self) -> Result<(), DriverError> {
+        match self {
+            Self::Live => Ok(()),
+            Self::Making => Err(DriverError::Busy),
+            Self::Ending | Self::Doubtful => Err(DriverError::NotFound),
+        }
+    }
+}
+
 /// A blob's place in the host-visible region.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Placed {
@@ -179,6 +202,17 @@ enum Placed {
     Mapping,
     Mapped(RegionCaching),
     Unmapping(RegionCaching),
+}
+
+impl Placed {
+    /// Why a command that `wants` it elsewhere is refused: on its way in or
+    /// out it settles by itself, and nothing else is worth waiting for.
+    const fn refusal(self, wants: DriverError) -> DriverError {
+        match self {
+            Self::Mapping | Self::Unmapping(_) => DriverError::Busy,
+            Self::Unmapped | Self::Mapped(_) => wants,
+        }
+    }
 }
 
 struct BlobState {
@@ -205,7 +239,8 @@ enum Effect {
 struct Pending {
     ticket: Ticket,
     slot: Slot,
-    fence: u64,
+    /// The fence its answer carries, where it was given one.
+    fence: Option<u64>,
     descriptors: u16,
     tag: u64,
     effect: Effect,
@@ -217,8 +252,8 @@ enum Answer {
     Done(Done),
     /// Refused: nothing changed.
     Refused(DriverError),
-    /// Without its fence, or stating what the driver cannot read: what it did
-    /// is unknown.
+    /// Without the fence it was given, or saying neither: what it did is
+    /// unknown.
     Unknown,
 }
 
@@ -246,19 +281,28 @@ fn life_after(making: bool, answer: Answer) -> Option<Life> {
 
 /// Read the answer to `pending` the device wrote into `response`.
 fn read(pending: &Pending, response: &[u8]) -> Answer {
-    if response.len() < wire::HEADER_LEN || wire::fenced(response, pending.fence).is_err() {
+    let unfenced = pending
+        .fence
+        .is_some_and(|fence| wire::fenced(response, fence).is_err());
+    if response.len() < wire::HEADER_LEN || unfenced {
         return Answer::Unknown;
     }
-    match pending.effect {
-        Effect::Map(_) => match wire::map_info(response) {
-            Ok(Some(caching)) => Answer::Done(Done::Mapped(caching)),
-            Ok(None) => Answer::Unknown,
-            Err(refused) => Answer::Refused(refused),
-        },
-        _ => match wire::ok_nodata(response) {
-            Ok(()) => Answer::Done(Done::Done),
-            Err(refused) => Answer::Refused(refused),
-        },
+    let done = match pending.effect {
+        Effect::Map(_) => wire::map_info(response).map(|caching| caching.map(Done::Mapped)),
+        _ => wire::ok_nodata(response).map(|()| Some(Done::Done)),
+    };
+    let makes = matches!(
+        pending.effect,
+        Effect::MakeContext(_) | Effect::MakeBlob(_) | Effect::Map(_)
+    );
+    match done {
+        Ok(Some(done)) => Answer::Done(done),
+        // What a host wants for, it says no more of than that it would not.
+        Err(DriverError::DeviceFault) if makes && wire::refused(response) => {
+            Answer::Refused(DriverError::OutOfMemory)
+        }
+        Err(refused) if wire::refused(response) => Answer::Refused(refused),
+        Ok(None) | Err(_) => Answer::Unknown,
     }
 }
 
@@ -306,11 +350,9 @@ impl ThreeD {
 
 impl Objects {
     fn live_context(&self, context: Context) -> Result<(), DriverError> {
-        match self.contexts.get(context) {
-            Some(Life::Live) => Ok(()),
-            Some(Life::Making | Life::Ending) => Err(DriverError::Busy),
-            Some(Life::Doubtful) | None => Err(DriverError::NotFound),
-        }
+        self.contexts
+            .get(context)
+            .map_or(Err(DriverError::NotFound), |life| life.named())
     }
 
     fn set_context(&mut self, context: Context, life: Life) {
@@ -320,13 +362,8 @@ impl Objects {
     }
 
     fn live_blob(&mut self, blob: Blob) -> Result<&mut BlobState, DriverError> {
-        match self.blobs.get_mut(blob) {
-            Some(state) if state.life == Life::Live => Ok(state),
-            Some(state) if matches!(state.life, Life::Making | Life::Ending) => {
-                Err(DriverError::Busy)
-            }
-            _ => Err(DriverError::NotFound),
-        }
+        let state = self.blobs.get_mut(blob).ok_or(DriverError::NotFound)?;
+        state.life.named().map(|()| state)
     }
 
     /// Change the objects `effect` names as `answer` says the device left
@@ -508,8 +545,8 @@ where
     /// # Errors
     ///
     /// As [`Self::create_context`]; [`DriverError::NotFound`] for a context
-    /// that is not live, [`DriverError::Busy`] for one still being made or
-    /// ended, or while a submission to it is out.
+    /// gone or being ended, [`DriverError::Busy`] for one still being made or
+    /// while a submission to it is out.
     pub fn destroy_context(&mut self, context: Context, tag: u64) -> Result<(), DriverError> {
         let three_d = self.three_d.as_mut().ok_or(DriverError::Unsupported)?;
         three_d.room(2)?;
@@ -547,8 +584,8 @@ where
     /// # Errors
     ///
     /// As [`Self::create_context`]; [`DriverError::NotFound`] for a `context`
-    /// that is not live, [`DriverError::Busy`] for one still being made or
-    /// ended; [`DriverError::LengthOutOfRange`] for an empty blob.
+    /// gone or being ended, [`DriverError::Busy`] for one still being made;
+    /// [`DriverError::LengthOutOfRange`] for an empty blob.
     pub fn create_blob(
         &mut self,
         context: Context,
@@ -594,16 +631,16 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Self::create_context`]; [`DriverError::NotFound`] for a blob that
-    /// is not live, [`DriverError::Busy`] for one still being made or ended,
-    /// or not yet unmapped.
+    /// As [`Self::create_context`]; [`DriverError::NotFound`] for a blob gone
+    /// or being ended, [`DriverError::Busy`] for one still being made, mapped or
+    /// unmapped, and [`DriverError::AlreadyExists`] for one that is mapped.
     pub fn destroy_blob(&mut self, blob: Blob, tag: u64) -> Result<(), DriverError> {
         let three_d = self.three_d.as_mut().ok_or(DriverError::Unsupported)?;
         three_d.room(2)?;
         let resource = blob.resource_id().ok_or(DriverError::NotFound)?;
         let state = three_d.objects.live_blob(blob)?;
         if state.placed != Placed::Unmapped {
-            return Err(DriverError::Busy);
+            return Err(state.placed.refusal(DriverError::AlreadyExists));
         }
         state.life = Life::Ending;
         let sent = self.send_3d(
@@ -643,7 +680,7 @@ where
             return Err(DriverError::PermissionDenied);
         }
         if state.placed != Placed::Unmapped {
-            return Err(DriverError::Busy);
+            return Err(state.placed.refusal(DriverError::AlreadyExists));
         }
         let fits = offset.is_multiple_of(PAGE_SIZE as u64)
             && offset
@@ -688,16 +725,16 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Self::create_context`]; [`DriverError::NotFound`] for a blob that
-    /// is not live, [`DriverError::Busy`] for one still being made or ended,
-    /// or not mapped.
+    /// As [`Self::create_context`]; [`DriverError::NotFound`] for a blob gone,
+    /// being ended or not mapped, and [`DriverError::Busy`] for one still being
+    /// made, mapped or unmapped.
     pub fn unmap_blob(&mut self, blob: Blob, tag: u64) -> Result<(), DriverError> {
         let three_d = self.three_d.as_mut().ok_or(DriverError::Unsupported)?;
         three_d.room(2)?;
         let resource = blob.resource_id().ok_or(DriverError::NotFound)?;
         let state = three_d.objects.live_blob(blob)?;
         let Placed::Mapped(caching) = state.placed else {
-            return Err(DriverError::Busy);
+            return Err(state.placed.refusal(DriverError::NotFound));
         };
         state.placed = Placed::Unmapping(caching);
         let sent = self.send_3d(
@@ -725,8 +762,8 @@ where
     /// # Errors
     ///
     /// As [`Self::create_context`]; [`DriverError::NotFound`] for a `context`
-    /// that is not live, [`DriverError::Busy`] for one still being made or
-    /// ended; [`DriverError::OutOfRange`] for a ring past [`wire::RINGS`], and
+    /// gone or being ended, [`DriverError::Busy`] for one still being made;
+    /// [`DriverError::OutOfRange`] for a ring past [`wire::RINGS`], and
     /// [`DriverError::LengthOutOfRange`] for a stream that is not a whole
     /// number of words or is longer than [`SUBMIT_MAX`].
     pub fn submit_3d(
@@ -794,9 +831,8 @@ where
         waited
     }
 
-    /// Send the 3D command `request`, fenced on `ring` of its context or else
-    /// on the device's own timeline, with `stream` following it. Its room was
-    /// checked.
+    /// Send the 3D command `request` with `stream` following it, fenced where it
+    /// names the `ring` of its context its work runs on. Its room was checked.
     fn send_3d(
         &mut self,
         request: &Request,
@@ -805,7 +841,7 @@ where
         tag: u64,
         effect: Effect,
     ) -> Result<(), DriverError> {
-        let fence = self.take_fence();
+        let fence = ring.map(|ring| (self.take_fence(), ring));
         let (stream, descriptors) = if stream.len == 0 {
             (None, 2)
         } else {
@@ -820,9 +856,10 @@ where
         let published = self.publish(
             slot,
             request,
-            |header| match ring {
-                Some(ring) => wire::fence_on_ring(header, fence, ring),
-                None => wire::fence(header, fence),
+            |header| {
+                if let Some((fence, ring)) = fence {
+                    wire::fence_on_ring(header, fence, ring);
+                }
             },
             stream,
             AnswerIn::Slot,
@@ -840,7 +877,7 @@ where
             three_d.pending.push(Pending {
                 ticket,
                 slot,
-                fence,
+                fence: fence.map(|(fence, _)| fence),
                 descriptors,
                 tag,
                 effect,

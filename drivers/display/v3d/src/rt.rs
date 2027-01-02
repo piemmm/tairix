@@ -7,7 +7,7 @@ use tairix_abi::driver::{DmaAccess, DmaCaching, DmaReach};
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::{DriverError, Errno, RegisterWindow};
 use tairix_drvrt::{Recorder, RtGrantSyscalls, WindowGrant};
-use tairix_gpu::{ClientRegion, Clocks};
+use tairix_gpu::{ClientRegion, Clocks, Error, Pieced, Pieces};
 use tairix_linkclient::{ClockClient, RtLinkCall};
 use tairix_procinfo::pressure;
 use tairix_reclaim::{CacheBudget, PressureGauge, ReclaimClass};
@@ -18,7 +18,6 @@ use tairix_sandbox::rt::RtLauncher;
 use tairix_sandbox::ParserSandbox;
 
 use crate::backend::ADDRESS_BITS;
-use crate::carved::Carved;
 use crate::engine::{Engine, Record};
 use crate::platform::{Carve, Client, Platform, Rates, Refused, Windows};
 use crate::regs::{Reg, Window, WINDOW_BYTES};
@@ -263,10 +262,23 @@ impl RtPlatform {
 /// A DMA context of this process's.
 pub struct RtDomain(u64);
 
+/// The most of a carve read in a turn, and the most written: a tenth of a millisecond each
+/// at the slowest a Pi 4 copies memory the GPU shares, some tens of megabytes a second out
+/// of it and a gigabyte or two into it, so the engine never waits for a client's whole copy.
+const CARVED: Pieces = Pieces {
+    read: 4 << 10,
+    written: 64 << 10,
+};
+
+/// What a carve's copy comes to: it is refused for nothing but lying past its end.
+fn within(copied: Result<(), Error>) -> Result<(), DriverError> {
+    copied.map_err(|_| DriverError::OutOfRange)
+}
+
 /// A carve into a context: the region the kernel mapped, and where the GPU
 /// reaches it.
 pub struct RtCarve {
-    region: Carved<SharedRegion>,
+    region: Pieced<SharedRegion>,
     address: u32,
 }
 
@@ -280,22 +292,22 @@ impl Carve for RtCarve {
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), DriverError> {
-        self.region.write(offset, bytes)
+        within(self.region.write(offset, bytes))
     }
 
     fn zero(&self, offset: usize, len: usize) -> Result<(), DriverError> {
-        self.region.zero(offset, len)
+        within(self.region.zero(offset, len))
     }
 
     fn write_words(
         &self,
         words: impl IntoIterator<Item = (usize, u32)>,
     ) -> Result<(), DriverError> {
-        self.region.write_words(words)
+        within(self.region.write_words(words))
     }
 
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), DriverError> {
-        self.region.read(offset, out)
+        within(self.region.read(offset, out))
     }
 }
 
@@ -398,7 +410,7 @@ impl Platform for RtPlatform {
             SharedRegion::create_dma(domain.0, len, REACH, how).map_err(DriverError::from_errno)?;
         let address = u32::try_from(device).map_err(|_| DriverError::OutOfRange)?;
         Ok(RtCarve {
-            region: Carved::new(region),
+            region: Pieced::new(region, CARVED),
             address,
         })
     }

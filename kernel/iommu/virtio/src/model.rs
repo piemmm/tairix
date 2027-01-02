@@ -696,8 +696,8 @@ impl Transport for ModelTransport<'_, '_> {
         }
     }
 
-    fn ack_interrupt(&mut self) {
-        self.device.state.lock().raised = false;
+    fn ack_interrupt(&mut self) -> bool {
+        core::mem::replace(&mut self.device.state.lock().raised, false)
     }
 }
 

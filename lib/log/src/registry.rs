@@ -170,6 +170,10 @@ pub const SMBD: EventRange = EventRange::new(42_000, 43_000);
 pub const WLAND: EventRange = EventRange::new(43_000, 44_000);
 /// The GPU check.
 pub const GPUCHECK: EventRange = EventRange::new(44_000, 45_000);
+/// `WinterSun`'s client.
+pub const WINTERSUN: EventRange = EventRange::new(45_000, 46_000);
+/// Daymark.
+pub const DAYMARK: EventRange = EventRange::new(46_000, 47_000);
 
 /// Every range and the crates that take identifiers from it.
 pub const OWNERS: &[Owner] = &[
@@ -436,6 +440,14 @@ pub const OWNERS: &[Owner] = &[
     Owner {
         range: GPUCHECK,
         crates: &["userland/apps/gpucheck"],
+    },
+    Owner {
+        range: WINTERSUN,
+        crates: &["userland/games/wintersun/app"],
+    },
+    Owner {
+        range: DAYMARK,
+        crates: &["userland/apps/daymark"],
     },
 ];
 

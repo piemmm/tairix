@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::compute::{Given, SoftwareGpu};
@@ -13,7 +14,11 @@ use tairix_gpu::testing::compute::{Given, SoftwareGpu};
 use super::image_tests::both;
 use super::mach::{Loc, MInst, Sig};
 use super::narrow::{HIGH_HALF, LOW_HALF};
-use super::tests::{admitted_text, chosen_from, compiled_from, held_to_software, wgsl};
+use super::survey::Survey;
+use super::tests::{
+    admitted_text, chosen_from, compiled_from, dispatch, held_to_software, lowered, wgsl,
+};
+use super::{compile, compile_as, Refusal, MAX_SELECTED};
 use crate::program::{Uniform, LANES};
 use crate::qpu::Magic;
 
@@ -383,4 +388,65 @@ OpFunctionEnd
     to[i] = vec4(1.0, 2.0, 3.0, 4.0);
 }";
     assert_eq!(accesses(source), 2 + 3);
+}
+
+/// A sum gathered in a variable, a few terms each turn of a loop, is read as what it was
+/// last given and kept once a turn: a term more takes its own sum and no copy in or out.
+#[test]
+fn a_sum_gathered_in_a_variable_is_copied_for_no_term() {
+    let copies = |terms: u32| {
+        let mut body = String::from("var sum = a[i]; for (var t = 0u; t < 4u; t++) {");
+        for k in 0..terms {
+            let _ = write!(body, "sum = (sum ^ {k}u) + i;");
+        }
+        let source = format!(
+            "@group(0) @binding(0) var<storage, read_write> to: array<u32>;
+@group(0) @binding(1) var<storage, read> a: array<u32>;
+@compute @workgroup_size(16) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+let i = id.x; {body} }} to[i] = sum; }}"
+        );
+        let insts = chosen_from(&wgsl(&source));
+        insts.iter().filter(|inst| inst.copies()).count()
+    };
+    assert_eq!(copies(1), copies(9));
+}
+
+/// A shader of more values than any program could write, or of fewer whose moves take more
+/// instructions than several programs hold, is refused as either is met, and not once all
+/// of it is made.
+#[test]
+fn a_shader_of_more_than_is_selected_is_refused() {
+    let moving = |rows: usize| {
+        let mut body = String::new();
+        for k in 0..rows {
+            let _ = write!(body, "to[{k}] = a[{k}];");
+        }
+        format!(
+            "@group(0) @binding(0) var<storage, read_write> to: array<array<u32, 65536>>;
+@group(0) @binding(1) var<storage, read> a: array<array<u32, 65536>>;
+@compute @workgroup_size(16) fn main() {{ {body} }}"
+        )
+    };
+    let rewriting = format!(
+        "var<private> p: array<u32, 1024>; var<private> q: array<u32, 1024>;
+@group(0) @binding(0) var<storage, read_write> to: array<array<u32, 1024>>;
+@compute @workgroup_size(16) fn main() {{ let v = q; {} to[0] = p; }}",
+        "p = v; ".repeat(MAX_SELECTED / 1024)
+    );
+    let refused = |source: &str| {
+        let module = wgsl(source);
+        let setting = dispatch(&module);
+        let (shader, point) = lowered(&module, &setting);
+        let met = Survey::of(&shader, point, &setting).err();
+        (met, compile(shader, point, &setting).err())
+    };
+    let bound = Some(Refusal::Budget);
+    assert_eq!(refused(&moving(MAX_SELECTED / 65536 + 1)), (bound, bound));
+    assert_eq!(refused(&rewriting), (None, bound));
+    // One way past a bound is that way the less: the rest are tried all the same.
+    let module = wgsl(&rewriting);
+    let setting = dispatch(&module);
+    let (shader, point) = lowered(&module, &setting);
+    let one = compile_as(0, shader, point, &setting);
+    assert!(matches!(one, Ok(None)), "{:?}", one.err());
 }

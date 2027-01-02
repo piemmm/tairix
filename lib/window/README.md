@@ -313,6 +313,16 @@ server and every app's client can never drift apart.
   `fail` state a reason on `stderr` under the app's name — so no app spells
   any of them itself.
 
+- **How a window stands with the desktop** (`standing`): `Standing` is the size
+  state, the extent and whether anybody can see the window, each adopted from what
+  the desktop says (`hear`) and none assumed of a request made. `hear` answers what
+  moved: that it went off show or came back, which a scene that draws by itself
+  pauses and resumes on, and that every key and button held is to be let go. It also
+  says what *Full screen* asks for next.
+- **A GPU to draw by** (`gpu`, feature `gpu`): `first_gpu` opens each GPU a driver
+  serves in turn until what draws the window can be made on one, and `on_gpu`
+  does so for one named. `Wanting` keeps those found not to do, so they are not tried
+  again, and why each would not, for the program to state.
 - **A window's document file** (`document`): where a document came from and
   is saved to, the save in flight and the saves asked for behind it, and a
   file chooser open for it — the sequencing apart from the syscalls, so every

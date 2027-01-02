@@ -1,7 +1,7 @@
 //! The `WinterSun` client vertical's shared contract (`plans/WINTERSUN.md`
 //! WS23).
 //!
-//! The freestanding guest kernel (`src/main.rs`) and the host runner's
+//! The freestanding guest kernel (`src/kernel.rs`) and the host runner's
 //! enrolment (`tools/xtask/src/commands/qemu_tests.rs`) both read these
 //! definitions, so what the host types and what the guest latches cannot
 //! drift apart.
@@ -9,9 +9,10 @@
 //! # Who states what
 //!
 //! - The **host** reads the serial transcript, so it gates each keystroke,
-//!   click and screendump on the desktop session's own announcements: the
+//!   click and screendump on the desktop session's own announcements — the
 //!   game's window first on screen, and each size state on screen at the
-//!   extent it gave.
+//!   extent it gave — and, where a GPU draws it, on the game's own record of
+//!   its scene shown.
 //! - The **guest** gates on the kernel's audit records of the bundles the
 //!   shell loads, and on the desktop's record of the game's window first
 //!   shown, off the log stream, where the kernel delivers what userland

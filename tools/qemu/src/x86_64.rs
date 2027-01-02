@@ -35,9 +35,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
-use crate::{
-    net_device_arg, netdev_arg, rtc_base_args, virtio_pci_options, Display, SessionKind, Spec,
-};
+use crate::{net_device_arg, netdev_arg, rtc_base_args, Display, Spec};
 
 /// Default guest RAM size in mebibytes for an x86_64 QEMU integration
 /// test.
@@ -204,21 +202,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
     if let Some(args) = rtc_base_args(spec) {
         argv.extend(args);
     }
-    // Headless by default (the test runner captures serial only); an
-    // interactive windowed run omits `-display` here so the runner can append
-    // the windowing backend it selected at spawn time. A Venus GPU's renderer
-    // needs an OpenGL display, which the headless EGL one is.
-    if spec.session == SessionKind::HeadlessTest {
-        argv.push("-display".into());
-        argv.push(
-            if spec.devices.display.venus() {
-                "egl-headless"
-            } else {
-                "none"
-            }
-            .into(),
-        );
-    }
+    argv.extend(crate::display_backend_args(spec));
     argv.push("-serial".into());
     argv.push("stdio".into());
     argv.push("-m".into());
@@ -237,10 +221,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
         argv.push("-vga".into());
         argv.push("none".into());
     }
-    if let Some(display) = spec.devices.display.device(Some(virtio_pci_options(spec))) {
-        argv.push("-device".into());
-        argv.push(display.into());
-    }
+    argv.extend(crate::display_device_args(spec, crate::VirtioBus::Pci));
     // PVH direct boot: QEMU's ELF loader reads the kernel's
     // XEN_ELFNOTE_PHYS32_ENTRY note and enters `pvh_start` with the
     // start-info record — no firmware boot chain in the path. SeaBIOS
@@ -355,6 +336,7 @@ const INPUT_BRIDGE: &str = "inputbridge";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SessionKind;
     use std::path::PathBuf;
 
     fn fixture_spec(cpus: u32) -> Spec {

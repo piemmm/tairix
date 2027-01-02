@@ -656,10 +656,7 @@ impl Kit {
         members.push((array, words * 4));
         let block = laid(b, &members)?;
         b.decorate(block, Decoration::BLOCK, &[])?;
-        let buffer = b.pointer(StorageClass::STORAGE_BUFFER, block)?;
-        let variable = b.variable(buffer, StorageClass::STORAGE_BUFFER)?;
-        b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;
-        b.decorate(variable, Decoration::BINDING, &[0])?;
+        let variable = b.bound((StorageClass::STORAGE_BUFFER, block), 0)?;
         let word = b.pointer(StorageClass::STORAGE_BUFFER, uint)?;
         Ok(Self {
             boolean,

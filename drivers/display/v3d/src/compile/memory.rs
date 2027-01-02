@@ -18,7 +18,8 @@ use tairix_shaderir::ir::{Atomic, Order, Plan, Reg, Root, Step};
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::narrow::HIGH_HALF;
 use super::runs::{accesses, most_stored, parts, Access, Holds, Place, MOST_WORDS, WORD_BYTES};
-use super::select::{FlagA, Held, Runs, Sel};
+use super::select::{Copied, FlagA, Runs, Sel};
+use super::survey::Held;
 use super::{imm, push, Refusal, Unsupported};
 use crate::program::{index_bits, invocations, Axis, Uniform, LANES, SLOT_BYTES};
 use crate::qpu::{AddOp, BranchCond, Cond, Magic, MulOp, Push, Update};
@@ -81,12 +82,34 @@ struct Through {
 }
 
 /// A load issued and not yet collected: the word it brings, which lanes read it,
-/// and the halves it is where it is two.
+/// and what it is parted into.
 #[derive(Copy, Clone, Debug)]
 struct Load {
     dst: u32,
     reads: Reads,
-    halves: Option<[u32; 2]>,
+    parted: Parted,
+}
+
+/// What a word loaded holds.
+#[derive(Copy, Clone, Debug)]
+enum Parted {
+    /// One value.
+    Whole,
+    /// Two 16-bit scalars, each then a temporary's.
+    Halves([u32; 2]),
+    /// Two half floats, each then a single in a temporary where anything reads it.
+    Singles([Option<u32>; 2]),
+}
+
+impl Parted {
+    /// Whether `t` is either of the two.
+    fn holds(self, t: u32) -> bool {
+        match self {
+            Self::Whole => false,
+            Self::Halves(two) => two.contains(&t),
+            Self::Singles(two) => two.contains(&Some(t)),
+        }
+    }
 }
 
 /// Which lanes read what a load brings.
@@ -111,13 +134,13 @@ pub(super) struct Pending {
 
 impl Pending {
     /// Whether `src` is a word a queued load has yet to bring.
-    fn brings(&self, src: Src) -> bool {
+    pub(super) fn brings(&self, src: Src) -> bool {
         let Src::Loc(Loc::Temp(t)) = src else {
             return false;
         };
         self.loads
             .iter()
-            .any(|load| load.dst == t || load.halves.is_some_and(|halves| halves.contains(&t)))
+            .any(|load| load.dst == t || load.parted.holds(t))
     }
 
     /// Whether `inst` reads or writes a word a queued load has yet to bring.
@@ -145,7 +168,22 @@ impl Pending {
         let load = Load {
             dst,
             reads,
-            halves: None,
+            parted: Parted::Whole,
+        };
+        push(&mut self.loads, load)
+    }
+
+    /// A load into `dst` queued of a lookup's word of two halves, each then a single of
+    /// its own.
+    pub(super) fn queue_singles(
+        &mut self,
+        dst: u32,
+        singles: [Option<u32>; 2],
+    ) -> Result<(), Refusal> {
+        let load = Load {
+            dst,
+            reads: Reads::All,
+            parted: Parted::Singles(singles),
         };
         push(&mut self.loads, load)
     }
@@ -201,8 +239,10 @@ impl Sel<'_> {
                 replaced.cond = cond;
                 self.emit(replaced)?;
             }
-            if let Some(halves) = load.halves {
-                self.part_halves(load.dst, halves)?;
+            match load.parted {
+                Parted::Whole => {}
+                Parted::Halves(halves) => self.part_halves(load.dst, halves)?,
+                Parted::Singles(singles) => self.part_singles(load.dst, singles)?,
             }
         }
         if self.pending.writes {
@@ -231,7 +271,7 @@ impl Sel<'_> {
     /// overflow it, else [`Self::collect`]ed for `reads`.
     pub(super) fn room(&mut self, words: u32, reads: &[Src]) -> Result<(), Refusal> {
         let waiting = u32::try_from(self.pending.loads.len()).map_err(|_| Refusal::Budget)?;
-        if waiting + words > self.threads.queue_words() || self.pending.ops >= MAX_OPS {
+        if waiting + words > self.attempt.threads.queue_words() || self.pending.ops >= MAX_OPS {
             return self.flush();
         }
         self.collect(reads)
@@ -373,7 +413,7 @@ impl Sel<'_> {
             element,
             known,
             offset,
-            place: self.places.pointer(self.shader, ptr),
+            place: self.survey.places.pointer(self.shader, ptr),
         })
     }
 
@@ -495,7 +535,7 @@ impl Sel<'_> {
             }
         }
         for (word, value) in [(0, element), (1, offset)] {
-            self.know(dst, word, self.literal(value))?;
+            self.know(dst, word, self.literal(value).map(Copied::Constant))?;
             self.mov(Self::dst(dst, word)?, value, false)?;
         }
         Ok(())
@@ -810,14 +850,16 @@ impl Sel<'_> {
         };
         let mut loads = Vec::new();
         for &holds in &access.holds {
-            let (dst, halves) = match holds {
-                Holds::Word(word) | Holds::Half(word) => (own(word)?, None),
-                Holds::Halves([low, high]) => (self.temp()?, Some([own(low)?, own(high)?])),
+            let (dst, parted) = match holds {
+                Holds::Word(word) | Holds::Half(word) => (own(word)?, Parted::Whole),
+                Holds::Halves([low, high]) => {
+                    (self.temp()?, Parted::Halves([own(low)?, own(high)?]))
+                }
             };
             let load = Load {
                 dst,
                 reads: Reads::All,
-                halves,
+                parted,
             };
             push(&mut loads, load)?;
         }
@@ -834,7 +876,7 @@ impl Sel<'_> {
         plan: &Plan,
     ) -> Result<(), Refusal> {
         let through = self.through(space, ptr)?;
-        let most = most_stored(self.threads);
+        let most = most_stored(self.attempt.threads);
         let all = accesses(parts(self.shader, plan)?, through.place, most)?;
         for access in &all {
             self.write(src, &through, &access.holds)?;
@@ -991,18 +1033,21 @@ impl Sel<'_> {
         if offset == INVALID || !offset.is_multiple_of(4) || offset / 4 + n > words {
             return Ok(None);
         }
-        let at = (first + offset / 4 + k) as usize;
-        if shared {
-            return self
-                .shared
-                .get(at)
-                .map(|&t| Some(Held::Temp(t)))
-                .ok_or(Refusal::Malformed);
-        }
-        self.private
-            .get(at)
-            .copied()
-            .map(Some)
+        let at = first + offset / 4 + k;
+        let held = if shared {
+            Held::Temp(self.shared(at)?)
+        } else {
+            let private = self.survey.private.get(at as usize);
+            *private.ok_or(Refusal::Malformed)?
+        };
+        Ok(Some(held))
+    }
+
+    /// The temporary the lanes' shared word `word` is held in.
+    fn shared(&self, word: u32) -> Result<u32, Refusal> {
+        let shared = &self.survey.shared;
+        let temp = shared.start.checked_add(word);
+        temp.filter(|temp| shared.contains(temp))
             .ok_or(Refusal::Malformed)
     }
 
@@ -1084,7 +1129,12 @@ impl Sel<'_> {
             for k in 0..n {
                 let d = Self::dst(dst, k)?;
                 match self.held_word(root, offset, k, n)? {
-                    Some(Held::Temp(t)) => self.mov(d, Src::Loc(Loc::Temp(t)), false)?,
+                    Some(Held::Temp(t)) => {
+                        let axes = self.placed.into_iter().zip([Copied::Column, Copied::Row]);
+                        let mut of = axes.filter(|&(placed, _)| placed == Some(t));
+                        self.know(dst, k, of.next().map(|(_, of)| of))?;
+                        self.mov(d, Src::Loc(Loc::Temp(t)), false)?;
+                    }
                     Some(Held::Scratch(slot)) => {
                         let Loc::Temp(t) = d else {
                             return Err(Refusal::Malformed);
@@ -1099,8 +1149,8 @@ impl Sel<'_> {
         let (_, offset) = self.pointer(ptr)?;
         match root {
             Root::Private { first, words } => {
-                let Some(Held::Scratch(first_slot)) = self.private.get(first as usize).copied()
-                else {
+                let first = self.survey.private.get(first as usize);
+                let Some(&Held::Scratch(first_slot)) = first else {
                     return Err(Refusal::Malformed);
                 };
                 self.collect(&[offset])?;
@@ -1132,10 +1182,7 @@ impl Sel<'_> {
                         );
                         test.push = Push::Z;
                         self.emit(test)?;
-                        let t = *self
-                            .shared
-                            .get((first + start + k) as usize)
-                            .ok_or(Refusal::Malformed)?;
+                        let t = self.shared(first + start + k)?;
                         acc = self.pick(Src::Loc(Loc::Temp(t)), acc)?;
                     }
                     let d = Self::dst(dst, k)?;
@@ -1211,7 +1258,8 @@ impl Sel<'_> {
         let Root::Private { first, words } = root else {
             return Err(Refusal::Malformed);
         };
-        let Some(Held::Scratch(first_slot)) = self.private.get(first as usize).copied() else {
+        let first = self.survey.private.get(first as usize);
+        let Some(&Held::Scratch(first_slot)) = first else {
             return Err(Refusal::Malformed);
         };
         self.collect(&[offset])?;
@@ -1459,7 +1507,7 @@ impl Sel<'_> {
 
     /// Every private word held in scratch zeroed.
     pub(super) fn zero_scratch(&mut self) -> Result<(), Refusal> {
-        for slot in 0..self.scratch_slots {
+        for slot in 0..self.survey.scratch_slots {
             self.room(0, &[])?;
             self.tmu_data(&[Src::Imm(imm(0)?)])?;
             let place = self.slot(slot)?;

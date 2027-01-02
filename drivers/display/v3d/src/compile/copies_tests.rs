@@ -1,44 +1,24 @@
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::forward;
+use crate::compile::fixtures::{
+    self, constant, given_single, gives, imm, known, lane, mov, mul, one, plain, pushing, temp,
+    when,
+};
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use crate::compile::select::{Kept, TempInfo};
 use crate::program::Uniform;
-use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Rotation, SmallImm, Unpack};
-
-fn temp(t: u32) -> Src {
-    Src::Loc(Loc::Temp(t))
-}
-
-fn imm(value: i32) -> Src {
-    Src::Imm(SmallImm::of_value(value.cast_unsigned()).expect("a small immediate"))
-}
-
-fn mov(dst: u32, src: Src) -> MInst {
-    MInst::alu(Op::Mul(MulOp::Mov), Some(Loc::Temp(dst)), Some(src), None)
-}
+use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, Rotation, Unpack};
 
 fn add(dst: u32, a: Src, b: Src) -> MInst {
     MInst::alu(Op::Add(AddOp::Add), Some(Loc::Temp(dst)), Some(a), Some(b))
 }
 
-fn lane(dst: u32) -> MInst {
-    MInst::alu(Op::Add(AddOp::Eidx), Some(Loc::Temp(dst)), None, None)
-}
-
 /// `insts` with their copies forwarded, and what became of `temps`.
 fn forwarded(insts: &[MInst], mut temps: Vec<TempInfo>) -> (Vec<MInst>, Vec<TempInfo>) {
-    let mut blocks = vec![MBlock {
-        insts: insts.to_vec(),
-        exit: Some(Exit::End),
-    }];
-    forward(&mut blocks, &mut temps).expect("forwarded");
+    let mut blocks = one(insts.to_vec());
+    forward(&mut blocks, &mut temps, None).expect("forwarded");
     (blocks.remove(0).insts, temps)
-}
-
-fn plain(count: usize) -> Vec<TempInfo> {
-    vec![TempInfo::default(); count]
 }
 
 #[test]
@@ -55,34 +35,121 @@ fn a_read_of_a_copy_reads_what_was_copied_however_often() {
     assert_eq!(left[4], add(4, temp(0), imm(5)));
 }
 
-/// A temporary written again once it has been read, or in another block, holds
-/// no one value: neither it nor a copy of it is read as another's.
+/// A variable holds what it is given of a value or a constant until it is given
+/// anything else, in part or whole, in its block and those only fallen into from it; a
+/// copy of one that holds neither is read where it is.
 #[test]
-fn what_is_written_after_it_is_read_or_elsewhere_is_read_where_it_is() {
+fn a_variable_is_read_as_what_it_was_last_given() {
     let insts = [
         lane(0),
         mov(1, temp(0)),
         mov(2, temp(1)),
         mov(1, imm(1)),
         add(3, temp(1), temp(2)),
+        add(1, temp(1), temp(0)),
+        mov(4, temp(1)),
+        add(5, temp(1), temp(4)),
     ];
-    let (left, _) = forwarded(&insts, plain(4));
-    assert_eq!(left[2], mov(2, temp(1)), "what it held then");
-    assert_eq!(left[4], insts[4]);
+    let (left, _) = forwarded(&insts, plain(6));
+    assert_eq!(left[2], mov(2, temp(0)), "what it held then");
+    assert_eq!(left[4], add(3, imm(1), temp(0)), "and holds since");
+    assert_eq!(left[5], add(1, imm(1), temp(0)));
+    assert_eq!(left[6..], insts[6..], "what no copy gave it");
+    let mut over = mov(1, temp(0));
+    over.cond = Cond::IfA;
+    let parted = [
+        lane(0),
+        mov(1, imm(1)),
+        add(2, temp(1), temp(0)),
+        over,
+        add(3, temp(1), temp(0)),
+    ];
+    let (left, _) = forwarded(&parted, plain(4));
+    assert_eq!(left[2], add(2, imm(1), temp(0)));
+    assert_eq!(left[4], parted[4], "part of each");
     let block = |insts: &[MInst], exit| MBlock {
         insts: insts.to_vec(),
         exit: Some(exit),
     };
-    let mut blocks = [
-        block(&[lane(0), mov(1, imm(0))], Exit::Next),
-        block(&[mov(1, temp(0))], Exit::Next),
-        block(&[mov(2, temp(1)), add(3, temp(1), temp(2))], Exit::End),
-    ];
-    let before = blocks.clone();
-    forward(&mut blocks, &mut plain(4)).expect("forwarded");
-    for (after, before) in blocks.iter().zip(&before) {
-        assert_eq!(after.insts, before.insts);
+    let read = [mov(2, temp(1)), add(3, temp(1), temp(2))];
+    for (fallen, first) in [
+        (true, Exit::Next),
+        (
+            false,
+            Exit::Branch {
+                cond: BranchCond::AllA,
+                ignore: MsfIgnore::Lane,
+                target: 2,
+                otherwise: None,
+            },
+        ),
+    ] {
+        let mut blocks = [
+            block(&[lane(0), mov(1, imm(0))], first),
+            block(&[mov(1, temp(0))], Exit::Next),
+            block(&read, Exit::End),
+        ];
+        forward(&mut blocks, &mut plain(4), None).expect("forwarded");
+        let known = [mov(2, temp(0)), add(3, temp(0), temp(0))];
+        let kept = [read[0], read[1]];
+        assert_eq!(blocks[2].insts, if fallen { known } else { kept });
     }
+}
+
+/// What the running lanes alone are given a variable holds for them, until which those are
+/// may have changed; what other lanes are told apart by it holds for none.
+#[test]
+fn a_variable_given_running_lanes_is_read_as_that_while_they_run() {
+    const EXEC: u32 = 5;
+    let given = |src| when(Cond::IfA, mov(1, src));
+    let insts = [
+        lane(0),
+        mov(EXEC, imm(0)),
+        MInst::activity(EXEC),
+        given(temp(0)),
+        add(2, temp(1), imm(1)),
+        given(imm(7)),
+        add(3, temp(1), imm(1)),
+        when(Cond::IfA, mov(EXEC, imm(2))),
+        add(4, temp(1), imm(1)),
+        pushing(AddOp::Xor, temp(0), imm(1), Push::Z),
+        given(temp(0)),
+        add(4, temp(1), imm(1)),
+    ];
+    let mut blocks = one(insts.to_vec());
+    forward(&mut blocks, &mut plain(6), Some(EXEC)).expect("forwarded");
+    let left = &blocks[0].insts;
+    assert_eq!(left[2], insts[2], "the lanes are told by it");
+    assert_eq!(left[4], add(2, temp(0), imm(1)));
+    assert_eq!(left[6], add(3, temp(1), imm(1)), "two immediates in one");
+    assert_eq!(left[7..], insts[7..]);
+}
+
+/// What two constants come to is a constant loaded, unless it is then written over in part:
+/// that is no constant, whatever it starts as.
+#[test]
+fn a_constant_written_over_in_part_is_none() {
+    let (three, seven) = (3.0f32.to_bits(), 7.5f32.to_bits());
+    let product = 22.5f32.to_bits();
+    let insts = [
+        lane(0),
+        constant(1, three),
+        constant(2, seven),
+        mul(3, temp(1), temp(2)),
+    ];
+    let temps = [
+        TempInfo::default(),
+        known(three),
+        known(seven),
+        TempInfo::default(),
+    ];
+    let (left, held) = forwarded(&insts, temps.to_vec());
+    assert_eq!(left[3], constant(3, product));
+    assert_eq!(held[3].remat, Some(Uniform::Constant(product)));
+    let over = when(Cond::IfA, mov(3, temp(0)));
+    let (left, held) = forwarded(&[&insts[..], &[over]].concat(), temps.to_vec());
+    assert_eq!(left[3..], [insts[3], over]);
+    assert_eq!(held[3].remat, None);
 }
 
 /// What a run of writes makes, none read among them, is one value: a choice
@@ -278,4 +345,155 @@ fn what_crosses_the_lanes_is_read_where_it_was_put() {
     assert_eq!(left[2], turned, "not what the accumulator was filled from");
     assert_eq!(left[3], mov(3, temp(2)));
     assert_eq!(left[5], add(5, temp(2), temp(4)), "its copy, not itself");
+}
+
+/// Temporary 1 a single and 2 the single above it; 3 the first negated; and 4 that by the
+/// second, which is the negation of the two's product.
+fn negated() -> [MInst; 6] {
+    [
+        lane(0),
+        fixtures::single(1, 0),
+        add(7, temp(0), imm(1)),
+        fixtures::single(2, 7),
+        fixtures::add(AddOp::FSub, 3, imm(0), temp(1)),
+        mul(4, temp(3), temp(2)),
+    ]
+}
+
+/// Where in what [`negated`] makes the product lies.
+const PRODUCT: usize = 5;
+
+/// A product of a negation all of whose readers take it as readily is made of what was
+/// negated, and they take its negation: a sum the difference, a difference the sum, and a
+/// product, a copy or a sum of its own what reads them in turn.
+#[test]
+fn a_negation_goes_through_a_product_to_what_takes_it() {
+    let sum = |dst, a, b| fixtures::add(AddOp::FAdd, dst, temp(a), temp(b));
+    let less = |dst, a, b| fixtures::add(AddOp::FSub, dst, temp(a), temp(b));
+    for (name, readers) in [
+        ("a sum", [sum(5, 1, 4)].as_slice()),
+        ("a difference", &[less(5, 1, 4)]),
+        (
+            "a product in a sum",
+            &[mul(6, temp(4), temp(2)), sum(5, 6, 1)],
+        ),
+        ("a copy in a sum", &[mov(6, temp(4)), sum(5, 1, 6)]),
+        ("twice it in a sum", &[sum(6, 4, 4), sum(5, 6, 1)]),
+        ("its square", &[mul(6, temp(4), temp(4)), sum(5, 6, 1)]),
+    ] {
+        let mut insts = negated().to_vec();
+        insts.extend(readers);
+        insts.push(given_single(5));
+        let (left, temps) = forwarded(&insts, plain(8));
+        let made = left[PRODUCT];
+        assert_eq!((made.a, made.b), (Some(temp(1)), Some(temp(2))), "{name}");
+        assert_eq!(
+            gives(&left, temps.len(), None),
+            gives(&insts, 8, None),
+            "{name}"
+        );
+        // What takes it reads the product, not the negation put beside it.
+        let Some(Loc::Temp(whole)) = made.dst else {
+            panic!("{name}: a temporary");
+        };
+        let reads = |inst: &&MInst| inst.reads().any(|loc| loc == Loc::Temp(whole));
+        assert!(left.iter().filter(reads).count() > 1, "{name}");
+    }
+}
+
+/// Where anything asks for the negation itself, or more than one value is written there, it
+/// is made where it was.
+#[test]
+fn a_negation_something_asks_for_is_made() {
+    let out = given_single(5);
+    let sum = |a: Src, b: Src| fixtures::add(AddOp::FAdd, 5, a, b);
+    let less = |a: Src, b: Src| fixtures::add(AddOp::FSub, 5, a, b);
+    let half = |inst: MInst| MInst {
+        unpack: [Unpack::L, Unpack::None],
+        ..inst
+    };
+    let pushes = MInst {
+        push: Push::N,
+        ..sum(temp(4), temp(1))
+    };
+    let packs = MInst {
+        pack: Pack::L,
+        ..sum(temp(4), temp(1))
+    };
+    for (name, readers) in [
+        ("given", [mov(5, temp(4))].as_slice()),
+        ("less another", &[less(temp(4), temp(1))]),
+        ("twice", &[sum(temp(4), temp(4))]),
+        ("by another", &[mul(5, temp(4), temp(1))]),
+        (
+            "the greater",
+            &[fixtures::add(AddOp::FMax, 5, temp(4), temp(1))],
+        ),
+        ("what pushes", &[pushes]),
+        ("what packs", &[packs]),
+        ("a half", &[half(sum(temp(4), temp(1)))]),
+        (
+            "the other way round",
+            &[less(temp(1), temp(4)), less(temp(4), temp(1))],
+        ),
+        (
+            "one way of two",
+            &[sum(temp(1), temp(4)), when(Cond::IfA, mov(5, temp(4)))],
+        ),
+    ] {
+        let mut insts = negated().to_vec();
+        insts.extend(readers);
+        insts.push(out);
+        let (left, _) = forwarded(&insts, plain(8));
+        assert_eq!(left[PRODUCT], negated()[PRODUCT], "{name}");
+    }
+    // Where it is written again, a lane at a time.
+    let mut insts = negated().to_vec();
+    insts.push(pushing(AddOp::Xor, temp(0), imm(1), Push::Z));
+    insts.push(when(Cond::IfA, mul(4, temp(1), temp(1))));
+    insts.extend([sum(temp(1), temp(4)), out]);
+    let (left, temps) = forwarded(&insts, plain(8));
+    assert_eq!(left[PRODUCT], negated()[PRODUCT]);
+    assert_eq!(gives(&left, temps.len(), None), gives(&insts, 8, None));
+}
+
+/// What a loop's next round reads is made more often than it is written, so a sum that reads
+/// it there takes no product's sign from it.
+#[test]
+fn a_negation_a_loop_brings_round_is_made() {
+    let block = |insts: &[MInst], exit| MBlock {
+        insts: insts.to_vec(),
+        exit: Some(exit),
+    };
+    let sum = |dst, a, b| fixtures::add(AddOp::FAdd, dst, temp(a), temp(b));
+    let mut first = negated().to_vec();
+    first.push(mov(6, temp(1)));
+    // 5 is read a round before it is made, and only sums read either.
+    let round = [sum(6, 1, 5), sum(5, 4, 4)];
+    let mut blocks = [block(&first, Exit::Next), block(&round, Exit::End)];
+    forward(&mut blocks, &mut plain(8), None).expect("forwarded");
+    assert_eq!(blocks[0].insts[PRODUCT], negated()[PRODUCT]);
+}
+
+/// A constant is one whole word: a half of it is not it, nor is a half of a negation the
+/// negation of one.
+#[test]
+fn a_half_of_what_is_known_is_not_it() {
+    let one = 1.0f32.to_bits();
+    let mut temps = plain(8);
+    temps[3] = known(one);
+    let half = |mut inst: MInst| {
+        inst.unpack[1] = Unpack::L;
+        inst
+    };
+    let by = half(mul(4, temp(1), temp(3)));
+    let insts = [lane(0), fixtures::single(1, 0), constant(3, one), by];
+    let (left, _) = forwarded(&insts, temps);
+    assert_eq!(left[3], by);
+
+    let sum = half(fixtures::add(AddOp::FAdd, 5, temp(2), temp(3)));
+    let mut insts = negated().to_vec();
+    insts.push(sum);
+    let (left, _) = forwarded(&insts, plain(8));
+    assert_eq!(left[PRODUCT + 1], sum);
 }

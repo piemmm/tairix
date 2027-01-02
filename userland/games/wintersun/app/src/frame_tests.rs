@@ -19,7 +19,7 @@ use crate::terrain::{RoadDecals, CHUNK_SUB_UNITS};
 /// assert what was measured without depending on how fast the host is.
 struct Ticking(core::cell::Cell<u64>);
 
-impl Clock for Ticking {
+impl MonotonicClock for Ticking {
     fn now_ns(&self) -> u64 {
         let now = self.0.get();
         self.0.set(now + 1_000);
@@ -97,7 +97,7 @@ impl Ground {
         detail: Detail,
         cast: &Cast<'_>,
         renderer: &mut Renderer,
-        clock: &dyn Clock,
+        clock: &dyn MonotonicClock,
     ) -> Result<FrameTimes, ClientError> {
         let decals = self.roads.decals().expect("the decals fit");
         let warp = Warp::new(realm().seed());
@@ -143,7 +143,7 @@ fn draw(view: &Viewport, detail: Detail, cast: &Cast<'_>) -> (Surface, usize) {
     ground
         .render(&mut target, view, detail, cast, &mut renderer, &Stopped)
         .expect("the frame draws");
-    (target, renderer.figures())
+    (target, renderer.describer().figures())
 }
 
 fn view() -> Viewport {
@@ -172,15 +172,9 @@ fn a_frame_drawn_twice_from_one_description_is_one_picture() {
         detail: Detail::FINEST,
         cast: &cast,
     };
-    let mut renderer = Renderer::new();
-    let frame = renderer
-        .describe(
-            &view,
-            &scene,
-            &mut cache,
-            &tairix_parallel::SERIAL,
-            &Stopped,
-        )
+    let mut describer = Describer::new();
+    let frame = describer
+        .describe(&view, &scene, &tairix_parallel::SERIAL, &Stopped)
         .expect("it describes");
     assert!(frame.meshes() > 0, "the frame draws no ground");
     let (width, height) = view.render();
@@ -190,7 +184,7 @@ fn a_frame_drawn_twice_from_one_description_is_one_picture() {
         let mut scratch = Scratch::new();
         execute(
             &frame,
-            &mut scratch,
+            (&mut scratch, &mut cache),
             &mut target,
             &tairix_parallel::SERIAL,
             &Stopped,
@@ -241,7 +235,7 @@ fn a_frame_builds_a_bounded_number_of_meshes() {
                 &Stopped,
             )
             .expect("it draws");
-        drawn.push(renderer.drawn());
+        drawn.push(renderer.describer().drawn());
     }
     assert!(
         drawn[0] <= MESH_BUILDS,
@@ -381,7 +375,7 @@ fn figures_are_drawn_over_the_ground_where_they_stand_and_nowhere_else() {
             &Stopped,
         )
         .expect("it draws");
-    assert_eq!(renderer.figures(), 0);
+    assert_eq!(renderer.describer().figures(), 0);
     let mut peopled = Surface::new(width, height).expect("a target");
     ground
         .render(
@@ -393,7 +387,7 @@ fn figures_are_drawn_over_the_ground_where_they_stand_and_nowhere_else() {
             &Stopped,
         )
         .expect("it draws");
-    assert_eq!(renderer.figures(), 1);
+    assert_eq!(renderer.describer().figures(), 1);
 
     // The camera looks at the figure, so the figure stands at the screen's
     // middle and fills a share of it.

@@ -94,6 +94,8 @@ neither re-implements the record format.
   evicts the oldest and accumulates a contiguous `cpu_seq` `LossRange`, so the
   journal can emit one trusted loss record naming the dropped range rather than
   leaving an undetectable gap.
+- **`testing`** (feature `test-support`, which only tests enable): the records a
+  piece of code makes, each held to the system log's own encoding and read back.
 - **`attest`**: machine-id hashing, stream genesis, and the log-attestation key
   (HMAC-SHA256 seal/verify).
 

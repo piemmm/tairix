@@ -14,7 +14,8 @@
 
 use alloc::vec::Vec;
 
-use super::dominance::{Dominators, Graph, Work};
+use tairix_flowgraph::{Dominators, Graph, Work};
+
 use super::scan::{len_u32, Block};
 use super::{
     push, refill, reserve, Limit, Refusal, Rule, Validator, What, MAX_MEMBERS, MAX_NESTING, NONE,

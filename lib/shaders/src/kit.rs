@@ -114,13 +114,7 @@ impl Pass {
         let word = b.pointer(StorageClass::STORAGE_BUFFER, uint)?;
         let field = b.pointer(StorageClass::PUSH_CONSTANT, uint)?;
         let members = fallible::filled(fields, uint).ok_or(BuildError::OutOfMemory)?;
-        let block = b.structure(&members)?;
-        b.decorate(block, Decoration::BLOCK, &[])?;
-        for (member, offset) in (0..).zip((0..).step_by(4)).take(fields) {
-            b.member_decorate(block, member, Decoration::OFFSET, &[offset])?;
-        }
-        let block_ptr = b.pointer(StorageClass::PUSH_CONSTANT, block)?;
-        let push = b.variable(block_ptr, StorageClass::PUSH_CONSTANT)?;
+        let push = b.pushed(&members)?;
         let dither = dither_table(&mut b, uint)?;
         Ok(Self {
             b,
@@ -139,17 +133,7 @@ impl Pass {
 
     /// A storage buffer of words at set 0, `binding`.
     pub(crate) fn buffer(&mut self, binding: u32) -> Result<Id, BuildError> {
-        let b = &mut self.b;
-        let array = b.runtime_array(self.kit.uint)?;
-        b.decorate(array, Decoration::ARRAY_STRIDE, &[4])?;
-        let block = b.structure(&[array])?;
-        b.decorate(block, Decoration::BLOCK, &[])?;
-        b.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
-        let block_ptr = b.pointer(StorageClass::STORAGE_BUFFER, block)?;
-        let buffer = b.variable(block_ptr, StorageClass::STORAGE_BUFFER)?;
-        b.decorate(buffer, Decoration::DESCRIPTOR_SET, &[0])?;
-        b.decorate(buffer, Decoration::BINDING, &[binding])?;
-        Ok(buffer)
+        self.b.buffer((self.kit.uint, 4), (binding, true))
     }
 
     /// The pass whose `main` is `body`, given each invocation's place within

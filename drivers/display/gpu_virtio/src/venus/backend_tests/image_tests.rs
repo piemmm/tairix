@@ -39,7 +39,7 @@ const TEXEL_USES: FormatFeatures = FormatFeatures::UNIFORM_TEXEL_BUFFER
     .with(FormatFeatures::TEXEL_BUFFER_READ_WITHOUT_FORMAT)
     .with(FormatFeatures::TEXEL_BUFFER_WRITE_WITHOUT_FORMAT);
 
-const fn extent(width: u32, height: u32) -> Extent3d {
+pub(super) const fn extent(width: u32, height: u32) -> Extent3d {
     Extent3d {
         width,
         height,
@@ -47,7 +47,7 @@ const fn extent(width: u32, height: u32) -> Extent3d {
     }
 }
 
-const fn desc(
+pub(super) const fn desc(
     format: Format,
     (size, levels, layers): (Extent3d, u32, u32),
     usage: ImageUsage,

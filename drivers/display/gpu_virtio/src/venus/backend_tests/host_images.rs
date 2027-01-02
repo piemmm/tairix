@@ -100,6 +100,8 @@ pub(super) struct HostImage {
     pub(super) general: bool,
     /// Whether every family of the device uses it at once.
     pub(super) concurrent: bool,
+    /// Whether it holds what the last rendering instance drawing it left.
+    pub(super) stored: bool,
 }
 
 /// A texel buffer as the renderer keeps it.
@@ -267,8 +269,14 @@ const USES: [(u32, u64); 6] = [
     ),
 ];
 
-/// Whether `features` serve every use `usage` names, and it names only uses.
+/// Whether `features` serve every use `usage` names, and it names only uses, those
+/// of an image no pass keeps a pass's alone.
 fn serves(features: u64, usage: u32) -> bool {
+    let attached = image::COLOR_ATTACHMENT | image::DEPTH_STENCIL_ATTACHMENT;
+    if usage & image::TRANSIENT_ATTACHMENT != 0 {
+        let uses = usage & !image::TRANSIENT_ATTACHMENT;
+        return uses != 0 && uses & !attached == 0 && serves(features, uses);
+    }
     let named = USES.iter().fold(0, |all, &(usage, _)| all | usage);
     usage & !named == 0
         && USES
@@ -619,6 +627,7 @@ fn described(words: &mut Words<'_>, families: &[u32]) -> Option<HostImage> {
         view_formats,
         bound: None,
         general: false,
+        stored: true,
         concurrent,
     })
 }
@@ -937,8 +946,7 @@ impl Host {
                 // The integer borders are the odd ones.
                 let integer = sampler.border % 2 == 1;
                 if integer && state.misbehaves == super::Misbehaviour::RefuseIntegerBorders {
-                    let refused = Grammar::default().i32(command).i32(-1).u64(1).u64(id);
-                    return Some(Reply::Written(refused.0));
+                    return Some(Reply::Written(Self::making(command, -1, id)));
                 }
                 Self::insert(state, context, id, Object::Sampler(sampler))?;
                 made(Command::CreateSampler, id)
@@ -1078,7 +1086,12 @@ impl Host {
                     _ => return None,
                 };
                 (kind as i32 == c).then_some(())?;
-                objects.remove(&id);
+                if let Some(Object::Image(image)) = objects.remove(&id) {
+                    // One in no memory was made to ask what it needs.
+                    if image.usage & image::TRANSIENT_ATTACHMENT != 0 && image.bound.is_some() {
+                        state.unkept.push(image.stored);
+                    }
+                }
                 Some(Reply::Silent)
             }
             _ => None,

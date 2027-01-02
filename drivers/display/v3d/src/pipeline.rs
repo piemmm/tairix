@@ -19,7 +19,7 @@ use tairix_sandbox::{Launcher, ParserSandbox, SandboxError, WorkerEnd};
 
 use crate::admit::Layout;
 use crate::backend::{Held, V3d, V3dContext};
-use crate::compile::Refusal;
+use crate::compile::{stored_words, Refusal};
 use crate::csd::{count_config, Packing, Slab};
 use crate::image::ViewWords;
 use crate::info::LINE_BYTES;
@@ -444,11 +444,16 @@ pub(crate) fn given(
                 let within = end.filter(|&end| end <= range);
                 within.map_or(zeros, |_| address.wrapping_add(byte))
             }),
-        Uniform::Sampler { record, quads } => {
+        Uniform::Sampler {
+            record,
+            halves,
+            quads,
+        } => {
             let named = records.get(record as usize)?;
             let unnormalized = descriptors.unnormalized(named.binding, named.element)?;
             Some(sampler_word(
                 record_address(at, record)?,
+                halves,
                 unnormalized,
                 quads,
             ))
@@ -560,8 +565,8 @@ impl Fixed {
     /// each dispatch, job or draw writes it.
     fn word(&self, uniform: Uniform) -> u32 {
         match uniform {
-            Uniform::Texture { record, channels } => record_address(self.records, record)
-                .map_or(0, |address| texture_word(address, channels)),
+            Uniform::Texture { record, words } => record_address(self.records, record)
+                .map_or(0, |address| texture_word(address, words)),
             Uniform::Constant(word) => word,
             Uniform::PushAddress => self.push,
             Uniform::PushRange => self.push_bytes,
@@ -721,9 +726,10 @@ pub(crate) fn compile<L: Launcher, S: Sink>(
     stage: PipelineStage<'_>,
     setting: &Setting,
 ) -> Result<Program, Error> {
-    let bindings = bindings(stage)?;
+    let (bindings, stores) = bindings(stage)?;
     let layout = Layout {
         bindings: &bindings,
+        stores: &stores,
         max_workgroup_bytes: MAX_WORKGROUP_BYTES,
         max_scratch_bytes: MAX_SCRATCH_BYTES,
         push_bytes: stage.push_constants().bytes,
@@ -757,9 +763,10 @@ pub(crate) fn slots(program: &Program, stage: PipelineStage<'_>) -> Result<Slots
 /// The bindings of `stage`'s layout, set by set: the only bindings a program
 /// reaches, so one naming any other is refused admission. A descriptor a
 /// dispatch binds of a kind the program reads no word of loses the context
-/// at the dispatch, which runs no job.
-fn bindings(stage: PipelineStage<'_>) -> Result<Vec<Binding>, Error> {
-    let mut bindings = Vec::new();
+/// at the dispatch, which runs no job. And the words a texel written through
+/// each takes.
+fn bindings(stage: PipelineStage<'_>) -> Result<(Vec<Binding>, Vec<u8>), Error> {
+    let (mut bindings, mut stores) = (Vec::new(), Vec::new());
     for (set, layout) in stage.sets().enumerate() {
         let set = u32::try_from(set).map_err(|_| Error::TooLarge)?;
         for binding in layout {
@@ -769,9 +776,11 @@ fn bindings(stage: PipelineStage<'_>) -> Result<Vec<Binding>, Error> {
                 number: binding.binding,
                 count: binding.count,
             });
+            stores.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            stores.push(stored_words(binding.kind.kind()));
         }
     }
-    Ok(bindings)
+    Ok((bindings, stores))
 }
 
 /// Each of `code`'s instructions as memory holds it, two little-endian

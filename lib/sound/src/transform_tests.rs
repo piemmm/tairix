@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use tairix_util::mathf::{cos, sin};
 
-use super::{Complex, Dct2, Dct4, Fft, Mdct};
+use super::{Dct2, Dct4, Mdct};
 
 const PI: f64 = core::f64::consts::PI;
 
@@ -43,36 +43,12 @@ fn relative_error(got: &[f32], want: &[f64]) -> f64 {
 }
 
 #[test]
-fn the_fft_matches_its_definition_at_every_length_the_codecs_use() {
-    let mut noise = Noise(0x5eed);
-    for len in [
-        1usize, 2, 3, 4, 5, 6, 8, 9, 15, 16, 30, 60, 120, 240, 480, 1024, 2048,
-    ] {
-        let fft = Fft::new(len).expect("a plan");
-        let input: Vec<Complex> = (0..len)
-            .map(|_| Complex::new(noise.sample(), noise.sample()))
-            .collect();
-        let mut out = alloc::vec![Complex::default(); len];
-        fft.process(&input, &mut out);
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for (j, bin) in out.iter().enumerate() {
-            let (mut re, mut im) = (0.0f64, 0.0f64);
-            for (k, value) in input.iter().enumerate() {
-                let angle = -2.0 * PI * index(j) * index(k) / index(len);
-                re += f64::from(value.re) * cos(angle) - f64::from(value.im) * sin(angle);
-                im += f64::from(value.re) * sin(angle) + f64::from(value.im) * cos(angle);
-            }
-            got.extend([bin.re, bin.im]);
-            want.extend([re, im]);
-        }
-        assert!(relative_error(&got, &want) < 1e-5, "{len} points");
-    }
-}
-
-#[test]
 fn a_length_with_a_larger_prime_factor_has_no_plan() {
-    for len in [0usize, 7, 14, 11 * 4, 49] {
-        assert!(Fft::new(len).is_none(), "{len}");
+    for len in [0usize, 14, 28, 2 * 11 * 4, 98] {
+        assert!(
+            Dct4::new(len).is_none() && Dct2::new(len).is_none(),
+            "{len}"
+        );
     }
     assert!(Dct4::new(9).is_none(), "odd");
     assert!(Mdct::new(18).is_none(), "not a multiple of four");

@@ -109,8 +109,9 @@ pub trait SeatDeparture {
 /// Every method is a step the switch performs in a fixed order and nothing
 /// else calls: [`acquire_seat`](Self::acquire_seat),
 /// [`query_output`](Self::query_output), [`reconfigure`](Self::reconfigure),
-/// [`publish_desktop`](Self::publish_desktop), [`fade_in`](Self::fade_in),
-/// [`repaint_all`](Self::repaint_all).
+/// [`publish_desktop`](Self::publish_desktop), [`fade_in`](Self::fade_in). Its
+/// first frame is the serve loop's, as every other is, so one the display will
+/// not take yet is owed and not the end of the session.
 pub trait SeatReturn {
     /// Re-take the seat lease.
     ///
@@ -149,23 +150,12 @@ pub trait SeatReturn {
     /// application that was not told would lay itself out to the old one.
     fn publish_desktop(&mut self);
 
-    /// Put the screen at black and begin fading it back up, so the repaint
-    /// that follows appears rather than snaps on.
+    /// Put the screen at black and begin fading it back up, so the desktop
+    /// appears rather than snaps on.
     ///
     /// The seat comes back cleared, so this session returns exactly as a
-    /// fresh one arrives. Only the first frame is drawn here; the serve loop
-    /// carries the rest, having its next frame folded into its own park.
+    /// fresh one arrives.
     fn fade_in(&mut self);
-
-    /// Repaint every pixel of `mode` and present it.
-    ///
-    /// The whole screen, not a damage rectangle: another account has been
-    /// drawing here, so nothing about the previous contents may be assumed.
-    ///
-    /// # Errors
-    ///
-    /// The refusal that stopped the frame reaching the screen.
-    fn repaint_all(&mut self, mode: DisplayMode) -> Result<(), Errno>;
 }
 
 /// Why a step-aside did not happen. The session is untouched in every case.
@@ -231,8 +221,6 @@ pub enum ResumeFailure {
     ModeUnavailable(Errno),
     /// The shared frame could not be re-established for that mode.
     FrameRefused(Errno),
-    /// The full repaint did not reach the screen.
-    PaintRefused(Errno),
 }
 
 impl ResumeFailure {
@@ -244,7 +232,6 @@ impl ResumeFailure {
             Self::SeatRefused(_) => "could not take the screen back; ending the session",
             Self::ModeUnavailable(_) => "could not re-read the display output; ending the session",
             Self::FrameRefused(_) => "could not re-establish the display frame; ending the session",
-            Self::PaintRefused(_) => "could not repaint the screen; ending the session",
         }
     }
 
@@ -252,10 +239,7 @@ impl ResumeFailure {
     #[must_use]
     pub const fn errno(self) -> Errno {
         match self {
-            Self::SeatRefused(err)
-            | Self::ModeUnavailable(err)
-            | Self::FrameRefused(err)
-            | Self::PaintRefused(err) => err,
+            Self::SeatRefused(err) | Self::ModeUnavailable(err) | Self::FrameRefused(err) => err,
         }
     }
 }
@@ -378,7 +362,7 @@ impl SwitchUser {
 
     /// Come back to the foreground: re-take the seat, re-read the output —
     /// which may have moved while another account held the screen —
-    /// re-establish the shared frame for it, and repaint every pixel out of
+    /// re-establish the shared frame for it, and begin its fade up out of
     /// black.
     ///
     /// Answers the mode now in force, or [`None`] when no output is
@@ -409,14 +393,8 @@ impl SwitchUser {
         // Dormant or not, the desktop record on the board is the last
         // foreground session's, so this one's is published either way.
         presentation.publish_desktop();
-        if let Some(mode) = output {
-            // Before the repaint, so the frame it presents is the first of
-            // the fade rather than the full-strength desktop appearing at
-            // once.
+        if output.is_some() {
             presentation.fade_in();
-            presentation
-                .repaint_all(mode)
-                .map_err(ResumeFailure::PaintRefused)?;
         }
         self.background = false;
         Ok(output)

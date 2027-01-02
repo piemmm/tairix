@@ -131,17 +131,72 @@ impl World {
         self.land.field().params()
     }
 
-    /// Draw the scene as `shot` sees it into `target`, which must be the
-    /// shot's render extent, with all the ground the view needs made first so
-    /// none is missing from it.
+    /// The camera `shot` sees the scene through.
+    fn camera(&self, shot: Shot<'_>) -> Camera {
+        let mut camera = Camera::new(FOCUS, shot.zoom, realm_bounds(self.params()));
+        camera.set_tilt(shot.tilt);
+        camera
+    }
+
+    /// Make all the ground `shot` needs that is not held: long work the first time,
+    /// after which [`Self::scene`] has none of it to do.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::World`] for ground that does not generate.
+    pub fn prepare(&mut self, shot: Shot<'_>, runner: &dyn JobRunner) -> Result<(), ClientError> {
+        let camera = self.camera(shot);
+        self.ground.hold(
+            &self.land,
+            &mut self.worn,
+            &camera,
+            shot.view,
+            SOLVE_RADIUS,
+            runner,
+        )
+    }
+
+    /// The scene as `shot` sees it, given to `draw`, with all the ground the view
+    /// needs made first so none is missing from it.
     ///
     /// # Errors
     ///
     /// [`ClientError::World`] for ground that does not generate,
-    /// [`ClientError::Figure`] for a figure that cannot be built,
-    /// [`ClientError::OutOfMemory`] where the cache refused a tile, whose
-    /// material was then drawn coarser or in its flat tone, and whatever the
-    /// renderer refuses. `target` holds a partial picture after any of them.
+    /// [`ClientError::Figure`] for a figure that cannot be built, and whatever
+    /// `draw` refuses.
+    pub fn scene<T>(
+        &mut self,
+        clips: &Clips<'_>,
+        shot: Shot<'_>,
+        runner: &dyn JobRunner,
+        draw: impl FnOnce(&Scene<'_>) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        self.prepare(shot, runner)?;
+        let camera = self.camera(shot);
+        let decals = self.roads.decals()?;
+        let cast = cast(clips, camera.focus())?;
+        draw(&Scene {
+            camera,
+            ground: &self.ground,
+            decals: &decals,
+            fray: &self.fray,
+            warp: &self.warp,
+            sun: Sun::daylight(),
+            sky: Sky::daylight(),
+            detail: shot.detail,
+            cast: &cast,
+        })
+    }
+
+    /// Draw the scene as `shot` sees it into `target`, which must be the
+    /// shot's render extent.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::scene`], [`ClientError::OutOfMemory`] where the cache
+    /// refused a tile, whose material was then drawn coarser or in its flat tone,
+    /// and whatever the renderer refuses. `target` holds a partial picture after
+    /// any of them.
     pub fn draw(
         &mut self,
         clips: &Clips<'_>,
@@ -151,38 +206,10 @@ impl World {
         cache: &mut MaterialCache,
         runner: &dyn JobRunner,
     ) -> Result<(), ClientError> {
-        let params = self.params();
-        let mut camera = Camera::new(FOCUS, shot.zoom, realm_bounds(params));
-        camera.set_tilt(shot.tilt);
-        self.ground.hold(
-            &self.land,
-            &mut self.worn,
-            &camera,
-            shot.view,
-            SOLVE_RADIUS,
-            runner,
-        )?;
-        let decals = self.roads.decals()?;
-        let cast = cast(clips, camera.focus())?;
-        renderer.render_whole(
-            target,
-            shot.view,
-            &Scene {
-                camera,
-                ground: &self.ground,
-                decals: &decals,
-                fray: &self.fray,
-                warp: &self.warp,
-                sun: Sun::daylight(),
-                sky: Sky::daylight(),
-                detail: shot.detail,
-                cast: &cast,
-            },
-            cache,
-            runner,
-            &Stopped,
-        )?;
-        if renderer.refused_tiles() != 0 {
+        self.scene(clips, shot, runner, |scene| {
+            renderer.render_whole(target, shot.view, scene, cache, runner, &Stopped)
+        })?;
+        if renderer.scratch().refused_tiles() != 0 {
             return Err(ClientError::OutOfMemory);
         }
         Ok(())

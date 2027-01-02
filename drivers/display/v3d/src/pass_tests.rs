@@ -275,6 +275,67 @@ fn a_draw_states_only_what_the_one_before_it_did_not() {
     assert_eq!(stated(|p| matches!(p, Packet::ClipWindow(_))), 2);
 }
 
+/// Records numbering their vertices and instances alike are drawn by one shader record,
+/// each of its own indices, and one numbering either otherwise is drawn by its own.
+#[test]
+fn records_numbered_alike_are_drawn_by_one_shader_record() {
+    let model = Model::new();
+    let (domain, _) = model.domain(1 << 20).expect("a domain");
+    let memory = model.carve(&domain, 64, DmaAccess::Read).expect("memory");
+    let index = Indices {
+        buffer: IndexBuffer {
+            address: memory.address(),
+            size: 64,
+        },
+        format: IndexFormat::U32,
+        held: 16,
+        memory: &memory,
+        offset: 0,
+    };
+    let of = |first, base_vertex, first_instance| DrawCounts {
+        base_vertex,
+        first_instance,
+        ..record(first, 3)
+    };
+    let records = [
+        of(0, 0, 0),
+        of(3, 0, 0),
+        of(9, 0, 0),
+        of(3, 2, 0),
+        of(6, 2, 0),
+        of(6, 2, 1),
+        of(0, 0, 0),
+    ];
+    for (index, shaders) in [
+        (
+            Some(&index),
+            &[true, false, false, true, false, true, true][..],
+        ),
+        // Its vertices are numbered from its first.
+        (None, &[true, true, true, true, true, true, true][..]),
+    ] {
+        let packets = written(
+            &[(filling([64, 64]), EVERY, &records)],
+            index,
+            &mut |_, _| Err(Loss::Fault),
+            &mut |_| Ok(()),
+        )
+        .unwrap_or_else(|loss| panic!("{loss:?}"));
+        let mut named = Vec::new();
+        let mut fresh = false;
+        for packet in &packets {
+            match packet {
+                Packet::ShaderState(_) => fresh = true,
+                Packet::IndexedDraw(_) | Packet::VertexDraw(_) => {
+                    named.push(core::mem::take(&mut fresh));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(named, shaders);
+    }
+}
+
 /// What is attended to while a frame is written is as each record is, one that
 /// draws nothing among them, and ends the writing with its refusal.
 #[test]

@@ -1,15 +1,17 @@
 use alloc::vec::Vec;
 
 use super::{
-    allocate, intervals, merged, spillable, Failure, RangeMax, Reserved, Shape, Spilled, SwitchLost,
+    allocate, intervals, merged, reload, spillable, Failure, Lost, RangeMax, Reserved, Shape,
+    Spilled, SwitchLost, Windows, SHORT,
 };
 use tairix_spirv::Interpolation;
 
+use crate::compile::fixtures::{imm, one};
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src, ROW};
 use crate::compile::select::{Kept, Selected, TempInfo};
 use crate::program::{Threads, Uniform, ENTRY_REGISTERS};
 use crate::qpu::{
-    AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, Rotation, SmallImm, Unpack,
+    AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, Rotation, Unpack, Update,
 };
 
 /// More values live at once than two threads' registers hold.
@@ -25,10 +27,6 @@ fn temp(t: u32) -> Loc {
 
 fn read(t: u32) -> Src {
     Src::Loc(Loc::Temp(t))
-}
-
-fn imm(value: i32) -> Src {
-    Src::Imm(SmallImm::of_value(value.cast_unsigned()).expect("a small immediate"))
 }
 
 /// Temporaries below `count` defined each from the last.
@@ -81,14 +79,6 @@ fn selected(blocks: Vec<MBlock>, count: u32, exec: Option<u32>) -> Selected {
     }
 }
 
-/// The program's one block of `insts`.
-fn one(insts: Vec<MInst>) -> Vec<MBlock> {
-    alloc::vec![MBlock {
-        insts,
-        exit: Some(Exit::End),
-    }]
-}
-
 /// `blocks` allocated with spilling at two threads: every instruction, in
 /// the blocks' order.
 fn spilled(blocks: Vec<MBlock>, count: u32, exec: Option<u32>) -> Vec<MInst> {
@@ -117,6 +107,14 @@ fn test_of(t: u32) -> MInst {
     );
     test.push = Push::Z;
     test
+}
+
+/// Flag A pushed so as `into` is made of `t`: by more than a push, which is never made again.
+fn beside(into: u32, t: u32) -> MInst {
+    MInst {
+        push: Push::Z,
+        ..add(into, read(t), imm(0))
+    }
 }
 
 /// A write to `t` that flag A predicates: a read of the flag.
@@ -159,25 +157,21 @@ fn defined_under(count: u32) -> Vec<MInst> {
     insts
 }
 
-/// That flag A, wherever `code` reads it, was pushed since the last thread
-/// switch, and every push is the first's: the activity's, pushed again.
-fn holds_activity(code: &[MInst]) {
-    let first = code
-        .iter()
-        .find(|inst| inst.writes_flags())
-        .expect("a push");
-    let mut pushed = false;
+/// That flag A, wherever `code` reads it, was made since the last thread switch by each of
+/// `tests` in turn, whichever registers they read by then.
+fn holds_flag(code: &[MInst], tests: &[MInst]) {
+    let does = |inst: &MInst| (inst.op, inst.push, inst.update);
+    let mut made = 0;
     for inst in code {
-        assert!(
-            !inst.reads_flags() || pushed,
-            "a flag read with no push since a thread switch:\n{code:#?}"
-        );
         if inst.writes_flags() {
-            assert_eq!(inst, first, "a push not of the activity");
-            pushed = true;
+            made = if inst.push == Push::None { made } else { 0 };
+            assert_eq!(does(inst), does(&tests[made]), "another flag");
+            made += 1;
+        } else if inst.reads_flags() {
+            assert_eq!(made, tests.len(), "a flag not made whole:\n{code:#?}");
         }
         if inst.sig == Sig::Thrsw {
-            pushed = false;
+            made = 0;
         }
     }
     assert!(
@@ -186,17 +180,25 @@ fn holds_activity(code: &[MInst]) {
     );
 }
 
+/// [`holds_flag`] of each lane's activity: of the execute register, the same throughout.
+fn holds_activity(code: &[MInst]) {
+    let mut pushes = code.iter().filter(|inst| inst.writes_flags());
+    let first = *pushes.next().expect("a push");
+    assert!(pushes.all(|inst| *inst == first), "another register");
+    holds_flag(code, &[first]);
+}
+
 #[test]
 fn no_spill_code_parts_a_flag_from_the_write_it_predicates() {
     let victim = PRESSURE - 1;
     let mut insts = defined(PRESSURE);
-    insts.push(test_of(1));
+    insts.push(beside(PRESSURE + 1, 1));
     // A predicated write is a read of what it keeps: its fill would land
     // between the test and the write, and the fill's thread switch loses the
     // flag.
     insts.push(predicated(victim));
     read_back(&mut insts, PRESSURE, victim);
-    let code = allocated(insts, PRESSURE);
+    let code = allocated(insts, PRESSURE + 1);
     let pushed = code
         .iter()
         .position(|inst| inst.push == Push::Z)
@@ -219,7 +221,7 @@ fn no_spill_code_parts_a_flag_from_the_write_it_predicates() {
 fn no_spill_store_parts_a_flag_from_its_reader() {
     let victim = PRESSURE;
     let mut insts = defined(PRESSURE);
-    insts.push(test_of(1));
+    insts.push(beside(PRESSURE + 2, 1));
     // Defined while the flag waits for its reader: a store after it would
     // land between them.
     insts.push(MInst::alu(
@@ -230,7 +232,7 @@ fn no_spill_store_parts_a_flag_from_its_reader() {
     ));
     insts.push(predicated(3));
     read_back(&mut insts, PRESSURE + 1, victim);
-    let code = allocated(insts, PRESSURE + 1);
+    let code = allocated(insts, PRESSURE + 2);
     let pushed = code
         .iter()
         .position(|inst| inst.push == Push::Z)
@@ -401,18 +403,17 @@ fn a_value_used_while_a_flag_is_held_is_spilled_last() {
         lane(1),
         lane(2),
         lane(4),
-        test_of(0),
+        beside(6, 0),
         add(3, read(2), imm(0)),
         chosen,
         add(5, read(3), read(4)),
         stored(5),
     ]);
-    let temps = [TempInfo::default(); 6];
-    let lost = SwitchLost::of(&blocks, None).expect("followed");
-    let shape = Shape::of(&blocks, &temps, &lost).expect("a shape");
-    let when = spillable(&blocks, &shape, &lost, temps.len()).expect("ranked");
-    let (soon, late) = (Spilled::Freely, Spilled::Last);
-    assert_eq!(when, [soon, late, late, late, late, soon]);
+    let temps = [TempInfo::default(); 7];
+    let windows = Windows::of(&blocks, &temps, &[]).expect("followed");
+    let when = spillable(&blocks, &windows, temps.len()).expect("ranked");
+    let (soon, late) = (Spilled::Stored, Spilled::Last);
+    assert_eq!(when, [soon, late, late, late, late, soon, late]);
 }
 
 /// `insts`, one value more than the registers hold once `second` completes
@@ -487,6 +488,90 @@ fn four_threads_with_nothing_they_may_spill_leave_two_threads_to_try() {
     assert!(allocate(fresh(), Threads::Two, true).is_ok());
 }
 
+/// The uniform of push constant `k` loaded into `t`.
+fn loaded(t: u32, k: u32) -> MInst {
+    MInst::signal(Sig::LdUnif(Uniform::Push(4 * k)), Some(temp(t)))
+}
+
+/// A uniform read again is read for the uses of it in one block that lie close together,
+/// and where that took too much, for each use alone.
+#[test]
+fn a_uniform_is_read_again_beside_what_reads_it() {
+    let again = |blocks: &[MBlock], again: bool| {
+        let mut blocks = blocks.to_vec();
+        let uniform = TempInfo {
+            remat: Some(Uniform::Push(0)),
+            again,
+            ..TempInfo::default()
+        };
+        let mut temps = alloc::vec![uniform, TempInfo::default(), TempInfo::default()];
+        reload(&mut blocks, &mut temps, &[0]).expect("read again");
+        let fresh = temps[3..].iter();
+        assert!(fresh
+            .clone()
+            .all(|temp| temp.remat == uniform.remat && temp.again));
+        assert!(fresh.clone().all(|temp| temp.no_spill == again));
+        let loads = |block: &MBlock| {
+            let insts = block.insts.iter().enumerate();
+            let loads = insts.filter(|(_, inst)| matches!(inst.sig, Sig::LdUnif(_)));
+            loads.map(|(at, _)| at).collect::<Vec<_>>()
+        };
+        blocks.iter().map(loads).collect::<Vec<_>>()
+    };
+    let uses = |gap: u32| {
+        let using = add(2, read(2), read(0));
+        let between = (1..gap).map(|_| add(2, read(2), imm(1)));
+        let insts = [loaded(0, 0), lane(1), add(2, read(1), read(0))];
+        one(insts.into_iter().chain(between).chain([using]).collect())
+    };
+    assert_eq!(again(&uses(SHORT), false), [[1]]);
+    assert_eq!(again(&uses(SHORT + 1), false), [[1, SHORT as usize + 3]]);
+    assert_eq!(again(&uses(1), true), [[1, 3]]);
+    let mut apart = uses(1);
+    let later = apart[0].insts.split_off(3);
+    apart[0].exit = Some(Exit::Next);
+    apart.extend(one(later));
+    assert_eq!(again(&apart, false), [[1], [0]]);
+}
+
+/// Uniforms give way before anything else where registers run out, whether or not anything
+/// may be spilled: `crowd` of them each read twice, the second time in the order of the
+/// first, under so many values that few are left to hold them.
+#[test]
+fn uniforms_give_up_their_registers_first() {
+    let values = HELD - 4;
+    for crowd in [3, 12] {
+        let uniforms = values + 1..values + 1 + crowd;
+        let mut insts: Vec<_> = uniforms
+            .clone()
+            .zip(0..)
+            .map(|(t, k)| loaded(t, k))
+            .collect();
+        insts.extend(defined(values));
+        for _ in 0..2 {
+            insts.extend(uniforms.clone().map(|t| add(0, read(0), read(t))));
+        }
+        read_back(&mut insts, values, 1);
+        for spill in [false, true] {
+            let mut selected = selected(one(insts.clone()), values + crowd, None);
+            for (t, k) in uniforms.clone().zip(0..) {
+                selected.temps[t as usize].remat = Some(Uniform::Push(4 * k));
+            }
+            let allocated = allocate(selected, Threads::Two, spill).expect("allocated");
+            assert_eq!(allocated.scratch_slots, 0, "{crowd} uniforms, {spill}");
+            let insts = allocated.blocks.iter().flat_map(|block| &block.insts);
+            let loads = insts.filter(|inst| matches!(inst.sig, Sig::LdUnif(_)));
+            // Few enough share a read for both uses; of more, some have one for each.
+            let reads = if crowd == 3 { 3..=3 } else { 13..=24 };
+            let loads = loads.count();
+            assert!(
+                reads.contains(&loads),
+                "{crowd} uniforms in {loads} reads, {spill}"
+            );
+        }
+    }
+}
+
 #[test]
 fn spill_code_where_flag_a_holds_each_lane_s_activity_pushes_it_again() {
     // More values than two threads hold, each read by a write each lane's
@@ -497,6 +582,72 @@ fn spill_code_where_flag_a_holds_each_lane_s_activity_pushes_it_again() {
     insts.push(MInst::activity(exec));
     read_back_predicated(&mut insts, PRESSURE);
     holds_activity(&spilled(one(insts), exec, Some(exec)));
+}
+
+/// Any test of values is made again after spill code, its operand filled first where that is
+/// itself spilled; and so is what changes the answer of another, after it.
+#[test]
+fn spill_code_where_flag_a_holds_a_test_of_values_makes_it_again() {
+    let narrowed = MInst {
+        push: Push::None,
+        update: Update::AndZ,
+        ..test_of(2)
+    };
+    for tests in [[test_of(1)].as_slice(), &[test_of(1), narrowed]] {
+        let mut insts = defined(PRESSURE);
+        insts.extend(tests);
+        read_back_predicated(&mut insts, PRESSURE);
+        // Read last of all, so the first spilled.
+        insts.push(add(PRESSURE, read(PRESSURE), read(1)));
+        let code = allocated(insts, PRESSURE);
+        holds_flag(&code, tests);
+    }
+}
+
+/// What a switch of threads lost is not there to be made again, nor is one of what lives in
+/// accumulators alone, read where it was put and no later.
+#[test]
+fn a_flag_lost_or_of_what_is_soon_gone_is_not_made_again() {
+    let read_past = |between: Option<MInst>, kept| {
+        let mut insts = alloc::vec![lane(1), test_of(1)];
+        insts.extend(between);
+        insts.push(predicated(3));
+        let mut temps = [TempInfo::default(); 4];
+        temps[1].kept = kept;
+        let found = SwitchLost::of(&one(insts.clone()), &temps).expect("followed");
+        found.before[insts.len() - 1]
+    };
+    assert_eq!(read_past(None, Kept::default()), Lost::Made(0));
+    assert_eq!(read_past(None, Kept::Rotated), Lost::Held);
+    let switch = MInst::signal(Sig::Thrsw, None);
+    assert_eq!(read_past(Some(switch), Kept::default()), Lost::Held);
+}
+
+/// What a loop makes is not yet made where it begins again: a flag of it held round the
+/// branch back is not to be made there, and one of what went before the loop is.
+#[test]
+fn a_flag_of_what_a_loop_makes_is_not_made_where_it_begins() {
+    let temps = [TempInfo::default(); 4];
+    let round = Exit::Branch {
+        cond: BranchCond::AnyA,
+        ignore: MsfIgnore::Lane,
+        target: 1,
+        otherwise: None,
+    };
+    let block = |insts: &[MInst], exit| MBlock {
+        insts: insts.to_vec(),
+        exit: Some(exit),
+    };
+    for (of, lost) in [(1, Lost::Made(0)), (2, Lost::Held)] {
+        let blocks = [
+            block(&[lane(0), lane(1), test_of(1)], Exit::Next),
+            block(&[predicated(3), lane(2), test_of(of)], round),
+            block(&[stored(3)], Exit::End),
+        ];
+        let found = SwitchLost::of(&blocks, &temps).expect("followed");
+        assert_eq!(found.before[3], lost, "{of}");
+        assert_ne!(found.at_end[1], Lost::Held, "{of}");
+    }
 }
 
 #[test]
@@ -594,7 +745,7 @@ fn a_flag_read_two_blocks_on_keeps_spill_code_from_between() {
     // instead.
     let late = PRESSURE + 1;
     let mut first = defined(PRESSURE);
-    first.push(test_of(1));
+    first.push(beside(late + 1, 1));
     first.push(MInst::alu(
         Op::Add(AddOp::Add),
         Some(temp(late)),
@@ -629,7 +780,7 @@ fn a_flag_read_two_blocks_on_keeps_spill_code_from_between() {
             exit: Some(Exit::End),
         },
     ];
-    let code = spilled(blocks, late, None);
+    let code = spilled(blocks, late + 1, None);
     let pushed = code
         .iter()
         .position(|inst| inst.push == Push::Z)
@@ -693,16 +844,71 @@ fn stored(value: u32) -> MInst {
     )
 }
 
-/// An operand read for the last time leaves its register to the result, so a
-/// chain takes one.
+/// An operand read for the last time leaves its register, so a chain takes no more than
+/// there are accumulators, and each in turn.
 #[test]
-fn a_result_takes_the_register_its_operand_leaves() {
+fn a_chain_goes_round_the_accumulators() {
     let mut insts = defined(12);
     insts.push(stored(11));
     let temps = alloc::vec![TempInfo::default(); 12];
     let left = placed(insts, temps);
-    for inst in &left[..12] {
-        assert_eq!(inst.dst, Some(Loc::Acc(0)));
+    for (k, inst) in (0u8..).zip(&left[..12]) {
+        assert_eq!(inst.dst, Some(Loc::Acc(k % 5)));
+    }
+}
+
+/// What a loop reads of a value from before it is there however often it goes round: the
+/// loop's last instruction leaves its result elsewhere, whether or not it reads it too.
+#[test]
+fn a_loop_s_last_result_leaves_what_the_next_time_round_reads() {
+    for reads_last in [false, true] {
+        let last = if reads_last {
+            add(2, read(0), imm(1))
+        } else {
+            lane(2)
+        };
+        let blocks = alloc::vec![
+            MBlock {
+                insts: alloc::vec![lane(0)],
+                exit: Some(Exit::Next),
+            },
+            MBlock {
+                insts: alloc::vec![add(1, read(0), imm(1)), stored(1), last],
+                exit: Some(Exit::Branch {
+                    cond: BranchCond::AnyA,
+                    ignore: MsfIgnore::None,
+                    target: 1,
+                    otherwise: None,
+                }),
+            },
+            MBlock {
+                insts: alloc::vec![stored(2)],
+                exit: Some(Exit::End),
+            },
+        ];
+        let allocated = allocate(selected(blocks, 2, None), Threads::Four, false);
+        let allocated = allocated.unwrap_or_else(|failure| panic!("{failure:?}"));
+        let of = |block: usize, at: usize| allocated.blocks[block].insts[at].dst;
+        assert_ne!(of(0, 0), of(1, 2), "{reads_last}");
+    }
+}
+
+/// An accumulator goes to what lives shortest: one held by what reaches further is given up
+/// for a register of the file free all the while.
+#[test]
+fn what_lives_longest_gives_up_its_accumulator() {
+    let mut insts: Vec<MInst> = (0..5).map(lane).collect();
+    insts.push(lane(5));
+    insts.push(stored(5));
+    insts.extend((0..5).rev().map(stored));
+    let left = placed(insts, alloc::vec![TempInfo::default(); 6]);
+    let filed: Vec<bool> = left[..6]
+        .iter()
+        .map(|inst| matches!(inst.dst, Some(Loc::Rf(_))))
+        .collect();
+    assert_eq!(filed, [true, false, false, false, false, false]);
+    for (given, made) in left[7..].iter().zip(left[..5].iter().rev()) {
+        assert_eq!(given.reads().next(), made.dst, "read where it went");
     }
 }
 
@@ -939,8 +1145,7 @@ fn what_is_spoken_for_is_in_order_and_apart() {
         insts.extend([row, store]);
     }
     let blocks = one(insts);
-    let lost = SwitchLost::of(&blocks, None).expect("followed");
-    let shape = Shape::of(&blocks, &temps, &lost).expect("a shape");
+    let shape = Shape::of(&blocks).expect("a shape");
     let live = intervals(&blocks, &shape, temps.len()).expect("intervals");
     let reserved = Reserved::of(&shape.rows, &live, &temps).expect("spoken for");
     let runs = &reserved.runs[5];

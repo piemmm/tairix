@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use tairix_spirv::Interpolation;
 
+use super::{filled, Refusal};
 use crate::program::Uniform;
 use crate::qpu::{
     AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, Rotation, SmallImm, Unpack,
@@ -26,6 +27,16 @@ pub(crate) enum Loc {
     Magic(Magic),
 }
 
+impl Loc {
+    /// The temporary it is, where it is one.
+    pub(crate) const fn temp(self) -> Option<u32> {
+        match self {
+            Self::Temp(t) => Some(t),
+            Self::Acc(_) | Self::Rf(_) | Self::Magic(_) => None,
+        }
+    }
+}
+
 /// Where the VPM row a store writes is loaded for it alone where no small
 /// immediate names it: the accumulator `ldunif` loads, which admission follows
 /// the uniform into.
@@ -38,6 +49,16 @@ pub(crate) enum Src {
     Loc(Loc),
     /// A small immediate.
     Imm(SmallImm),
+}
+
+impl Src {
+    /// The temporary whose value it is, where it is one's.
+    pub(crate) const fn temp(self) -> Option<u32> {
+        match self {
+            Self::Loc(loc) => loc.temp(),
+            Self::Imm(_) => None,
+        }
+    }
 }
 
 /// The operation an instruction issues, and on which ALU.
@@ -159,10 +180,15 @@ impl MInst {
 
     /// Whether it does nothing but copy its operand, whole.
     pub(crate) fn copies(&self) -> bool {
+        self.moves() && self.cond == Cond::Always
+    }
+
+    /// Whether it does nothing but that in the lanes it writes.
+    pub(crate) fn moves(&self) -> bool {
         self.op == Op::Mul(MulOp::Mov)
             && self.sig == Sig::None
             && self.unpack == [Unpack::None; 2]
-            && !self.writes_partly()
+            && self.pack == Pack::None
             && !self.writes_flags()
     }
 
@@ -263,4 +289,30 @@ impl MBlock {
         };
         first.into_iter().chain(second)
     }
+}
+
+/// How many instructions of `blocks` write each of `temps` temporaries.
+pub(super) fn writers(blocks: &[MBlock], temps: usize) -> Result<Vec<u32>, Refusal> {
+    counted(blocks, temps, |inst| [inst.dst.and_then(Loc::temp), None])
+}
+
+/// How many of their operands read each.
+pub(super) fn readers(blocks: &[MBlock], temps: usize) -> Result<Vec<u32>, Refusal> {
+    counted(blocks, temps, |inst| {
+        [inst.a, inst.b].map(|src| src.and_then(Src::temp))
+    })
+}
+
+fn counted(
+    blocks: &[MBlock],
+    temps: usize,
+    names: impl Fn(&MInst) -> [Option<u32>; 2],
+) -> Result<Vec<u32>, Refusal> {
+    let mut counts = filled(temps, 0u32)?;
+    let insts = blocks.iter().flat_map(|block| &block.insts);
+    for t in insts.flat_map(names).flatten() {
+        let count = counts.get_mut(t as usize).ok_or(Refusal::Malformed)?;
+        *count = count.saturating_add(1);
+    }
+    Ok(counts)
 }

@@ -299,8 +299,9 @@ typed outcomes, entirely inside `userland/gui/wm`. What it now guarantees:
   control }` on the completed release. Keyboard control activation routes
   through `Compositor::frame_key` → `TitleBar::on_key` (arrows move focus,
   Space/Enter activate) when the frame furniture holds the keyboard; a control
-  press claims that focus and a client press returns it, so a decorated
-  window's content keeps its keys until the user reaches for the furniture.
+  press claims that focus and a client press returns it, as does the keyboard
+  going to another window, so a decorated window's content keeps its keys until
+  the user reaches for the furniture.
 - **A furniture control shows its border only while pressed or being navigated
   with the keyboard, and returns to rest once its command fires.** A completed
   activation (`WindowControl::on_pointer`/`on_key`) clears the control's

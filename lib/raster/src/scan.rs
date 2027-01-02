@@ -33,6 +33,7 @@ use core::ops::Range;
 
 use alloc::vec::Vec;
 
+use crate::resample::Region;
 use crate::surface::SUBPIXEL;
 
 pub use tairix_bezier::FillRule;
@@ -240,6 +241,8 @@ pub(crate) struct Edge {
     /// `1` when the contour ran downward through this edge and `-1` when it
     /// ran upward: the winding the coverage accumulates.
     direction: i32,
+    /// Which of its shape's contours it is of.
+    contour: u32,
 }
 
 impl Edge {
@@ -312,6 +315,160 @@ impl HalfPlane {
             c: -self.c - 1,
         }
     }
+}
+
+/// The fraction bits a [`Walker`] holds its place to, which put it within an eighth of a
+/// sub-unit at the far end of the longest edge there is.
+const FRACTION: u32 = 32;
+
+/// An edge being walked down.
+#[derive(Copy, Clone, Debug)]
+struct Walker {
+    /// Where it is at the line the walk has reached and what it moves by a line, in
+    /// sub-units and [`FRACTION`] bits below them, half a one added so that the whole part
+    /// is the nearest.
+    x: i64,
+    step: i64,
+    /// Where it comes into the slab it was last taken down and where it goes out, in
+    /// sub-units.
+    enters: i64,
+    leaves: i64,
+    bottom: i64,
+    /// The winding it adds to everything right of it, and the contour it is that of.
+    direction: i32,
+    contour: u32,
+}
+
+impl Walker {
+    /// `edge` where it is at `line`, which it runs on past.
+    fn at(edge: &Edge, line: i64) -> Self {
+        let rise = (edge.bottom - edge.top).max(1);
+        let step = ((edge.x_bottom - edge.x_top) << FRACTION) / rise;
+        Self {
+            x: (edge.x_top << FRACTION) + (1 << (FRACTION - 1)) + step * (line - edge.top),
+            step,
+            enters: 0,
+            leaves: 0,
+            bottom: edge.bottom,
+            direction: edge.direction,
+            contour: edge.contour,
+        }
+    }
+}
+
+/// A walk down a shape's edges, a line at a time.
+struct Walk<'s> {
+    edges: &'s [Edge],
+    /// Those that run on past the line reached.
+    live: &'s mut Vec<Walker>,
+    /// How often each contour winds about the place a sweep across them is at: nought for
+    /// every one between sweeps, a contour being closed.
+    windings: &'s mut Vec<i32>,
+    /// How many have begun at or above it.
+    begun: usize,
+    at: i64,
+}
+
+impl<'s> Walk<'s> {
+    /// A walk of `edges`, sorted by their tops, that has reached no line.
+    const fn new(edges: &'s [Edge], live: &'s mut Vec<Walker>, windings: &'s mut Vec<i32>) -> Self {
+        Self {
+            edges,
+            live,
+            windings,
+            begun: 0,
+            at: i64::MAX,
+        }
+    }
+
+    /// Go to `line`, over again from the top where it lies above the last: whether the
+    /// edges that run on past it can be held.
+    fn reach(&mut self, line: i64) -> bool {
+        if line < self.at {
+            self.live.clear();
+            self.begun = 0;
+            let last = self.edges.iter().map(|edge| edge.contour).max();
+            let contours = last.map_or(0, |last| index(last) + 1);
+            if self.live.try_reserve(self.edges.len()).is_err() || !fit(self.windings, contours) {
+                return false;
+            }
+        } else {
+            let down = line - self.at;
+            self.live.retain_mut(|walker| {
+                let runs_on = walker.bottom > line;
+                if runs_on {
+                    walker.x += walker.step * down;
+                }
+                runs_on
+            });
+        }
+        self.at = line;
+        let waiting = self.edges.iter().skip(self.begun);
+        for edge in waiting.take_while(|edge| edge.top <= line) {
+            self.begun += 1;
+            if edge.bottom > line {
+                self.live.push(Walker::at(edge, line));
+            }
+        }
+        true
+    }
+
+    /// The first line past the one reached that an edge begins or ends at, or `floor`.
+    fn next_vertex(&self, floor: i64) -> i64 {
+        let begins = self.edges.get(self.begun).map_or(floor, |edge| edge.top);
+        let ends = self.live.iter().map(|walker| walker.bottom);
+        ends.fold(floor.min(begins), i64::min)
+    }
+
+    /// Take the live edges down the slab from the line reached to `end`, no further than
+    /// [`Self::next_vertex`], and put them in the order they run down it in: the line
+    /// above where the first of those beside each other cross, where any do.
+    fn cross(&mut self, end: i64) -> Option<i64> {
+        let down = end - self.at;
+        for walker in self.live.iter_mut() {
+            walker.enters = walker.x >> FRACTION;
+            walker.leaves = (walker.x + walker.step * down) >> FRACTION;
+        }
+        self.live
+            .sort_unstable_by_key(|walker| walker.enters + walker.leaves);
+        let crossings = self.live.windows(2).filter_map(|pair| {
+            let (entering, leaving) = (
+                pair[1].enters - pair[0].enters,
+                pair[1].leaves - pair[0].leaves,
+            );
+            let crossed = (entering < 0) != (leaving < 0) && entering != 0 && leaving != 0;
+            crossed.then(|| self.at + down * entering / (entering - leaving))
+        });
+        crossings.min()
+    }
+
+    /// Hand `gap` each two neighbours in the slab last crossed that what lies between is
+    /// inside no contour, each its own shape by `rule`.
+    fn gaps(&mut self, rule: FillRule, mut gap: impl FnMut(&Walker, &Walker)) {
+        let mut within = 0;
+        for (at, near) in self.live.iter().enumerate() {
+            if let Some(winding) = self.windings.get_mut(index(near.contour)) {
+                let was = rule.inside(i64::from(*winding));
+                *winding += near.direction;
+                match (was, rule.inside(i64::from(*winding))) {
+                    (false, true) => within += 1,
+                    (true, false) => within -= 1,
+                    _ => {}
+                }
+            }
+            let Some(far) = self.live.get(at + 1) else {
+                break;
+            };
+            if within == 0 && (far.enters > near.enters || far.leaves > near.leaves) {
+                gap(near, far);
+            }
+        }
+    }
+}
+
+/// Contour `contour` as a place in a list of them.
+fn index(contour: u32) -> usize {
+    usize::try_from(contour).unwrap_or(usize::MAX)
 }
 
 /// A straight piece of an edge, clipped to one pixel row and travelling
@@ -480,8 +637,9 @@ impl Cells<'_> {
 ///
 /// Held by a caller that fills many shapes — a scene of figures, a frame of
 /// glyphs — so its fills allocate nothing once the buffers have grown to the
-/// largest of them. Its accumulators are all nought between fills, which is
-/// what spares a fill clearing them; nothing else it holds means anything.
+/// largest of them. Its accumulators and windings are all nought between
+/// fills, which is what spares a fill clearing them; nothing else it holds
+/// means anything.
 #[derive(Debug, Default)]
 pub struct ScanScratch {
     edges: Vec<Edge>,
@@ -490,6 +648,8 @@ pub struct ScanScratch {
     alphas: Vec<u8>,
     weights: Vec<u8>,
     crossings: Vec<(i64, i32)>,
+    live: Vec<Walker>,
+    windings: Vec<i32>,
 }
 
 impl ScanScratch {
@@ -503,6 +663,8 @@ impl ScanScratch {
             alphas: Vec::new(),
             weights: Vec::new(),
             crossings: Vec::new(),
+            live: Vec::new(),
+            windings: Vec::new(),
         }
     }
 
@@ -643,8 +805,9 @@ pub(crate) struct ScanFill<'s> {
     alphas: &'s mut Vec<u8>,
     weights: &'s mut Vec<u8>,
     crossings: &'s mut Vec<(i64, i32)>,
+    walk: Walk<'s>,
     rule: FillRule,
-    /// The sub-unit bounding box of every vertex.
+    /// The sub-unit bounding box of every vertex, as far as [`Self::narrow`] lets it.
     extent: Extent,
 }
 
@@ -677,6 +840,8 @@ impl<'s> ScanFill<'s> {
             alphas,
             weights,
             crossings,
+            live,
+            windings,
         } = scratch;
         edges.clear();
         let points = contours.iter().fold(0usize, |count, contour| {
@@ -689,7 +854,7 @@ impl<'s> ScanFill<'s> {
             min_y: i64::MAX,
             max_y: i64::MIN,
         };
-        for contour in contours {
+        for (index, contour) in (0..).zip(contours) {
             let points = contour.as_ref();
             if points.len() < 3 {
                 continue;
@@ -705,7 +870,10 @@ impl<'s> ScanFill<'s> {
                 extent.min_y = extent.min_y.min(y);
                 extent.max_y = extent.max_y.max(y);
                 if let Some(edge) = edge_between(previous, (x, y)) {
-                    edges.push(edge);
+                    edges.push(Edge {
+                        contour: index,
+                        ..edge
+                    });
                 }
                 previous = (x, y);
             }
@@ -724,6 +892,7 @@ impl<'s> ScanFill<'s> {
             alphas,
             weights,
             crossings,
+            walk: Walk::new(edges, live, windings),
             rule,
             extent,
         })
@@ -777,6 +946,61 @@ impl<'s> ScanFill<'s> {
         written.unwrap_or(0..0)
     }
 
+    /// Write which pixels of row `row` lie wholly inside the contours between them, each
+    /// its own shape by the rule, as [`Self::coverage_row`] writes how much of each does:
+    /// `255` for one that does and nought for one that does not, over the entries answered.
+    ///
+    /// Shapes that overlap come to more by area than they cover, two that hold the same
+    /// half of a pixel to all of it, so this asks it of the points themselves. The row is
+    /// taken in slabs its edges keep their order down, in which a gap between two of them
+    /// is straight-sided and every pixel it reaches is not whole. The slab two cross in is
+    /// one sub-unit deep and taken as it is half way down, so a gap that closes within it
+    /// is not seen. Rows asked for from the top down cost the edges that reach each, and
+    /// those again for each line two of them cross at, however many the shape has.
+    pub(crate) fn whole_row(&mut self, row: u32, first_pixel: u32, width: usize) -> Range<usize> {
+        let count = width.min(self.alphas.len());
+        let (Some(alphas), Ok(columns)) = (self.alphas.get_mut(..count), i64::try_from(count))
+        else {
+            return 0..0;
+        };
+        let (top, left) = (i64::from(row) * UNIT, i64::from(first_pixel) * UNIT);
+        let bottom = top + UNIT;
+        let within = |x: i64| usize::try_from((x - left).div_euclid(UNIT).clamp(0, columns));
+        let (holding, past) = (
+            |x: i64| within(x).unwrap_or(0),
+            |x: i64| within(x + UNIT - 1).unwrap_or(0),
+        );
+        alphas.fill(u8::MAX);
+        let mut whole = 0..count;
+        let (walk, mut at) = (&mut self.walk, top);
+        while at < bottom {
+            if !walk.reach(at) {
+                return 0..0;
+            }
+            let mut end = walk.next_vertex(bottom);
+            while let Some(line) = walk.cross(end).filter(|_| end - at > 1) {
+                end = line.max(at + 1);
+            }
+            let (Some(first), Some(last)) = (walk.live.first(), walk.live.last()) else {
+                return 0..0;
+            };
+            let begins = past(first.enters.max(first.leaves));
+            let ends = holding(last.enters.min(last.leaves));
+            whole = whole.start.max(begins)..whole.end.min(ends);
+            if whole.is_empty() {
+                return 0..0;
+            }
+            walk.gaps(self.rule, |near, far| {
+                let gap = holding(near.enters.min(near.leaves))..past(far.enters.max(far.leaves));
+                if let Some(gap) = alphas.get_mut(gap) {
+                    gap.fill(0);
+                }
+            });
+            at = end;
+        }
+        whole
+    }
+
     /// Size the row buffers for rows `pixels` wide, answering whether they fit.
     ///
     /// The accumulators are all nought between rows — each row clears what it
@@ -789,7 +1013,17 @@ impl<'s> ScanFill<'s> {
         fit(self.cover, pixels) && fit(self.area, pixels) && fit(self.alphas, pixels)
     }
 
-    /// The alphas the last [`Self::coverage_row`] wrote.
+    /// Look no further than the pixels of `within`.
+    pub(crate) fn narrow(&mut self, within: Region) {
+        let (left, top) = (i64::from(within.x) * UNIT, i64::from(within.y) * UNIT);
+        let extent = &mut self.extent;
+        extent.min_x = extent.min_x.max(left);
+        extent.max_x = (extent.max_x).min(left + i64::from(within.width) * UNIT - 1);
+        extent.min_y = extent.min_y.max(top);
+        extent.max_y = (extent.max_y).min(top + i64::from(within.height) * UNIT - 1);
+    }
+
+    /// The alphas the last [`Self::coverage_row`] or [`Self::whole_row`] wrote.
     pub(crate) fn alphas(&self) -> &[u8] {
         self.alphas
     }
@@ -1019,6 +1253,7 @@ pub(crate) fn edge_between(from: (i64, i64), to: (i64, i64)) -> Option<Edge> {
         x_top,
         x_bottom,
         direction,
+        contour: 0,
     })
 }
 

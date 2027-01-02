@@ -4,7 +4,7 @@ wintersun — parcourir un monde généré de façon procédurale
 
 ## SYNOPSIS
 
-`wintersun [--seed SEED | --reference-scene]`
+`wintersun [--seed SEED | --reference-scene | --time]`
 
 ## DESCRIPTION
 
@@ -60,8 +60,10 @@ d'autre travail sur la machine ne coûte rien et qu'une fenêtre plus grande ne
 l'envoie pas au plus simple, et il ne dessine jamais les personnages trop
 petits pour être lus.
 
-Une fenêtre plus grande que ce que le rendu logiciel peut remplir est dessinée
-en 2560×1440 au plus, puis agrandie à la taille de la fenêtre.
+Si la machine dispose d'un GPU capable de dessiner le jeu, c'est lui qui le
+dessine, à la pleine résolution de la fenêtre. Sinon, c'est le processeur, et
+une fenêtre plus grande que 2560×1440 est alors dessinée à cette taille au plus,
+puis agrandie.
 
 ## OPTIONS
 
@@ -72,10 +74,19 @@ en 2560×1440 au plus, puis agrandie à la taille de la fenêtre.
   même monde puisse être rouvert. Incompatible avec `--reference-scene`, qui est
   un monde fixe.
 - `--reference-scene` — dessiner la scène de référence fixe et la tenir
-  immobile : un seul monde, les mêmes personnages et le même instant,
-  identiques sur toutes les machines, pour qu'une image de la fenêtre puisse
-  être comparée à une autre dessinée ailleurs. `F11` et `Échap` changent
-  toujours la taille de la fenêtre ; rien d'autre ne bouge.
+  immobile : un seul monde, les mêmes personnages et le même instant sur toutes
+  les machines, pour qu'une image de la fenêtre puisse être comparée à une autre
+  dessinée ailleurs. Deux images dessinées par le processeur sont identiques ;
+  une image dessinée par un GPU diffère légèrement le long des contours. `F11`
+  et `Échap` changent toujours la taille de la fenêtre ; rien d'autre ne bouge.
+- `--time` — sans ouvrir de fenêtre, mesurer le temps qu'il faut pour dessiner
+  une image de la scène de référence : avec chaque GPU capable de la dessiner,
+  puis avec le processeur, en 1280×720 et en 1920×1080, dans la vue sur laquelle
+  s'ouvre le jeu, puis au ras du sol, aussi loin que porte le regard. Pour
+  chaque mesure, le jeu affiche la durée médiane d'une image et la plus longue,
+  et les écrit aussi dans le journal système, d'où l'on peut copier un résultat.
+  Aucun temps n'est faux : ils servent à comparer une machine à une autre.
+  Incompatible avec `--seed` et `--reference-scene`.
 
 ## EXIT STATUS
 

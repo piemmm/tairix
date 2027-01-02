@@ -40,6 +40,20 @@ fn a_window_over_the_cap_is_rendered_at_the_cap_and_upscaled() {
     );
 }
 
+/// A GPU's engine draws every pixel of a window at its finest, whatever its size, and
+/// the share of them the detail asks for otherwise.
+#[test]
+fn an_engine_that_reaches_all_of_a_window_has_no_cap() {
+    let whole = Viewport::reaching((3840, 2160), RenderScale::ONE, Reach::Whole);
+    let whole = whole.expect("a window");
+    assert_eq!(whole.render(), (3840, 2160));
+    assert!(!whole.needs_resample());
+    let half = Viewport::reaching((3840, 2160), Resolution::Half.scale(), Reach::Whole);
+    assert_eq!(half.expect("a window").render(), (1920, 1080));
+    let none = Viewport::reaching((0, 9), RenderScale::ONE, Reach::Whole);
+    assert_eq!(none, Err(ClientError::Viewport));
+}
+
 #[test]
 fn capping_keeps_the_window_proportions() {
     // A very wide window: the width binds, and the height must come down

@@ -73,6 +73,10 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     /// A render pipeline as the device runs it, let go as a compute one is.
     type Render: fmt::Debug + Send + Sync + 'static;
 
+    /// Whether it makes what it does by asking another, which makes each context's things
+    /// one at a time: so each may wait behind one that takes long, however little it is.
+    const IN_TURN: bool = false;
+
     /// The clocks the device's work runs at now, asked for only as its
     /// statistics are: the default is of a device whose driver knows neither.
     fn clocks(&self) -> Clocks {
@@ -164,7 +168,8 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     ) -> Result<(Self::Image, MemoryRequirements), Error>;
 
     /// Place `image` at `offset` into `memory`, where it was proved to meet
-    /// its requirements, answering once every texel of it reads zero.
+    /// its requirements, answering once every texel of it reads zero: but of one
+    /// no pass keeps, which only a pass reads and clears first.
     ///
     /// # Errors
     ///
@@ -355,6 +360,7 @@ impl<H: Hardware> Backend for Driven<H> {
     type Pool = NoPool;
 
     const WATCHED: bool = true;
+    const IN_TURN: bool = H::IN_TURN;
 
     fn overhead(_: u64) -> u64 {
         crate::model::shared_bytes::<H::Memory>()
@@ -547,7 +553,7 @@ impl<H: Hardware> Job<H> {
     #[must_use]
     pub fn commands(&self) -> Commands<'_, H> {
         Commands {
-            ops: &self.dispatch.ops.ops,
+            ops: &self.dispatch.work.ops,
         }
     }
 
@@ -578,7 +584,7 @@ impl<H: Hardware> Job<H> {
     /// `bytes` of what running it was charged, and of its limit and the heap past
     /// that: as few of theirs as will do, or as many where they go `first`.
     fn reserve(&self, bytes: u64, first: bool) -> Result<Reserved<'_>, Error> {
-        let mut run = self.dispatch.ops.run.lock();
+        let mut run = self.dispatch.work.run.lock();
         let least = bytes.saturating_sub(run.bytes());
         let most = if first { bytes } else { least };
         let past = if most > 0 {
@@ -589,7 +595,7 @@ impl<H: Hardware> Job<H> {
         let rest = bytes - past.as_ref().map_or(0, Charge::bytes);
         Ok(Reserved {
             own: run.split(rest),
-            run: &self.dispatch.ops.run,
+            run: &self.dispatch.work.run,
             past,
         })
     }
@@ -607,7 +613,7 @@ impl<H: Hardware> Job<H> {
         if bytes == 0 {
             return Ok(Upkeep::default());
         }
-        let none = self.dispatch.ops.run.lock().split(0);
+        let none = self.dispatch.work.run.lock().split(0);
         let kept = self.limited(&none, (bytes..=bytes, Held::Spare))?;
         Ok(Upkeep::of([Some(kept), None]))
     }
@@ -642,8 +648,11 @@ impl<H: Hardware> Job<H> {
     }
 
     /// Answer it: run to its end, or ended losing its context for a loss.
-    /// The work it readies may start from within this call.
-    pub fn finish(self, outcome: Result<(), Loss>) {
+    /// The work it readies may start from within this call. What its commands
+    /// reach is let go first, so whoever is told that it ended finds the room
+    /// what it lets go of then has.
+    pub fn finish(mut self, outcome: Result<(), Loss>) {
+        drop(core::mem::take(&mut self.dispatch.work));
         self.answer(outcome);
     }
 

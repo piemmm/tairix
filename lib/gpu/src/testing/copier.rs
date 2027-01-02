@@ -277,7 +277,7 @@ impl Hardware for Copier {
     }
 
     fn view(&self, _: &CopierImage, _: &ImageDesc, _: &ImageViewDesc) -> Result<(), Error> {
-        Err(Error::Unsupported)
+        Ok(())
     }
 
     fn buffer_view(&self, _: &CopierMemory, _: u64, _: &BufferViewDesc) -> Result<(), Error> {

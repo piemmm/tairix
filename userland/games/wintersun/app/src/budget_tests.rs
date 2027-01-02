@@ -54,7 +54,7 @@ impl Machine {
     /// twenty-fifth cheaper a pixel, and the render scale cheaper by the
     /// pixels it drops.
     fn frame(self, ladder: Ladder, window: (u32, u32)) -> FrameTimes {
-        let pixels = render_pixels(window, ladder).expect("a window with pixels");
+        let pixels = render_pixels(window, ladder, Reach::Capped).expect("a window with pixels");
         let shed = u64::from(ladder.step().min(4));
         let ps = self.full_ps * (100 - 4 * shed) / 100 * self.busy / 100;
         let mut times = FrameTimes::new();
@@ -75,7 +75,7 @@ struct Sim {
 impl Sim {
     fn new(window: (u32, u32)) -> Self {
         Self {
-            governor: Governor::new(),
+            governor: Governor::default(),
             window,
             now_ns: 0,
             moves: Vec::new(),
@@ -172,8 +172,31 @@ fn synthesising_tiles_is_not_a_cost_of_drawing() {
 
 #[test]
 fn the_governor_starts_at_full_quality() {
-    assert_eq!(Governor::new().ladder(), Ladder::FULL);
-    assert_eq!(Governor::default(), Governor::new());
+    assert_eq!(Governor::default().ladder(), Ladder::FULL);
+    assert_eq!(Governor::new(Reach::Whole).ladder(), Ladder::FULL);
+}
+
+/// A device draws a frame while the next is described, so a frame costs the longer
+/// of the two and not both.
+#[test]
+fn a_frame_a_device_draws_costs_the_longer_of_the_two() {
+    let mut times = on_budget();
+    times.record_device(drawing_ns() / 2);
+    assert_eq!(times.total(), drawing_ns(), "the describing is the longer");
+    assert!(times.within_budget());
+    times.record_device(drawing_ns() + 1);
+    assert_eq!(times.total(), drawing_ns() + 1);
+    assert!(!times.within_budget());
+}
+
+/// An engine that draws all of its window is judged by all of it: what it does a pixel
+/// in a window past the software engine's cap is what it does in one within.
+#[test]
+fn an_engine_that_draws_all_of_its_window_is_judged_by_all_of_it() {
+    const WIDE: (u32, u32) = (5120, 2880);
+    let pixels = |reach| render_pixels(WIDE, Ladder::FULL, reach).expect("a window");
+    assert_eq!(pixels(Reach::Whole), 5120 * 2880);
+    assert_eq!(pixels(Reach::Capped), 2560 * 1440);
 }
 
 #[test]

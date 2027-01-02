@@ -76,6 +76,7 @@ mod spec_review;
 mod spirv;
 mod static_mut;
 mod supply_chain;
+mod surfaces;
 mod target_clippy;
 mod transcript;
 mod unicode;
@@ -102,6 +103,7 @@ pub enum Command {
     Unicode,
     Spirv,
     Shaders,
+    Surfaces,
     PcemuVectors,
     Riscos,
     RiscosFpa,
@@ -156,6 +158,7 @@ impl Command {
         Command::Unicode,
         Command::Spirv,
         Command::Shaders,
+        Command::Surfaces,
         Command::PcemuVectors,
         Command::Riscos,
         Command::RiscosFpa,
@@ -209,6 +212,7 @@ impl Command {
             "unicode" => Command::Unicode,
             "spirv" => Command::Spirv,
             "shaders" => Command::Shaders,
+            "surfaces" => Command::Surfaces,
             "pcemu-vectors" => Command::PcemuVectors,
             "riscos" => Command::Riscos,
             "riscos-fpa" => Command::RiscosFpa,
@@ -264,6 +268,7 @@ impl Command {
             Command::Unicode => "unicode",
             Command::Spirv => "spirv",
             Command::Shaders => "shaders",
+            Command::Surfaces => "surfaces",
             Command::PcemuVectors => "pcemu-vectors",
             Command::Riscos => "riscos",
             Command::RiscosFpa => "riscos-fpa",
@@ -344,8 +349,12 @@ impl Command {
                  (`--write` to regenerate)."
             }
             Command::Shaders => {
-                "Verify the pinned shader set against the sources that build it \
+                "Verify the pinned shader sets against the sources that build them \
                  (`--write` to regenerate)."
+            }
+            Command::Surfaces => {
+                "Verify the surfaces Daymark's scene is made of against the wallpaper \
+                 they are learnt from (`--write` to regenerate)."
             }
             Command::PcemuVectors => {
                 "Import PCEmulator's SingleStepTests CPU vectors (`--import <dir>`; developer-run)."
@@ -437,6 +446,7 @@ impl Command {
             Command::Unicode => unicode::run(ctx, args),
             Command::Spirv => spirv::run(ctx, args),
             Command::Shaders => shaders::run(ctx, args),
+            Command::Surfaces => surfaces::run(ctx, args),
             Command::PcemuVectors => pcemu_vectors::run(ctx, args),
             Command::Riscos => riscos::run(ctx, args),
             Command::RiscosFpa => riscos_fpa::run(ctx, args),
@@ -1764,8 +1774,11 @@ const STATIC_GATES: &[(&str, StaticGate)] = &[
     ("devids", |c| devids::run(c, &[])),
     ("unicode", |c| unicode::run(c, &[])),
     ("spirv", |c| spirv::run(c, &[])),
-    // The pinned shader set against the sources that build it.
+    // The pinned shader sets against the sources that build them.
     ("shaders", |c| shaders::run(c, &[])),
+    // The demo's surfaces, each learnt from the wallpaper again and compared byte
+    // for byte.
+    ("surfaces", |c| surfaces::run(c, &[])),
     // The shipped figure art against its bounds and the committed ledger
     // (plans/FIGURE.md FG5).
     ("artsheet", |c| run_artsheet(c, &[])),

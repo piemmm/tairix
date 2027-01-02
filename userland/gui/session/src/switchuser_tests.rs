@@ -34,7 +34,6 @@ enum Step {
     QueryOutput,
     Reconfigure(u32, u32),
     PublishDesktop,
-    RepaintAll(u32, u32),
 }
 
 /// A scripted authority: answers `answer` and counts the asks.
@@ -81,7 +80,6 @@ struct FakePresentation {
     acquire: Result<(), Errno>,
     output: Result<Option<OutputMode>, Errno>,
     reconfigure: Result<(), Errno>,
-    repaint: Result<(), Errno>,
 }
 
 impl FakePresentation {
@@ -94,7 +92,6 @@ impl FakePresentation {
                 refresh: None,
             })),
             reconfigure: Ok(()),
-            repaint: Ok(()),
         }
     }
 }
@@ -138,12 +135,6 @@ impl SeatReturn for FakePresentation {
 
     fn publish_desktop(&mut self) {
         self.log.push(Step::PublishDesktop);
-    }
-
-    fn repaint_all(&mut self, mode: DisplayMode) -> Result<(), Errno> {
-        self.log
-            .push(Step::RepaintAll(mode.width_px, mode.height_px));
-        self.repaint
     }
 }
 
@@ -353,8 +344,11 @@ fn a_background_session_parks_with_no_deadline() {
     assert_eq!(switch.park_deadline_ns(0), NO_TIMEOUT_NS);
 }
 
+/// The screen taken back is the serve loop's to draw on: a first frame of its own
+/// ended the session, and every program open in it, where the display only took
+/// it late.
 #[test]
-fn a_foreground_wake_reacquires_requeries_and_repaints_in_full() {
+fn a_foreground_wake_reacquires_requeries_and_fades_in() {
     let mut switch = switchable();
     let mut login = FakeAuthority::accepting();
     let mut screen = FakePresentation::showing(mode(1920, 1080));
@@ -371,9 +365,9 @@ fn a_foreground_wake_reacquires_requeries_and_repaints_in_full() {
     assert_eq!(switch.resume(&mut screen), Ok(Some(mode(1280, 720))));
 
     // The seat first, then the mode as it is *now*, then a frame sized to
-    // it and every application told of it, then black, then every pixel of
-    // it — so the repaint appears out of the black the seat came back cleared
-    // to, and no application is left laid out to the screen it last saw.
+    // it and every application told of it, then black — so the desktop appears
+    // out of the black the seat came back cleared to, and no application is left
+    // laid out to the screen it last saw.
     assert_eq!(
         screen.log,
         vec![
@@ -382,7 +376,6 @@ fn a_foreground_wake_reacquires_requeries_and_repaints_in_full() {
             Step::Reconfigure(1280, 720),
             Step::PublishDesktop,
             Step::FadeIn,
-            Step::RepaintAll(1280, 720),
         ]
     );
     assert!(!switch.is_background());
@@ -477,21 +470,6 @@ fn each_failing_resume_step_stops_the_ones_after_it() {
                 Step::AcquireSeat,
                 Step::QueryOutput,
                 Step::Reconfigure(800, 600),
-            ],
-        ),
-        (
-            FakePresentation {
-                repaint: Err(Errno::DeviceFault),
-                ..FakePresentation::showing(mode(800, 600))
-            },
-            ResumeFailure::PaintRefused(Errno::DeviceFault),
-            vec![
-                Step::AcquireSeat,
-                Step::QueryOutput,
-                Step::Reconfigure(800, 600),
-                Step::PublishDesktop,
-                Step::FadeIn,
-                Step::RepaintAll(800, 600),
             ],
         ),
     ] {

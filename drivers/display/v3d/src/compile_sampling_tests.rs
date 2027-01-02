@@ -12,12 +12,13 @@ use tairix_gpu::{
     AddressMode, CompareOp, Filter, Format, ImageDimension, ImageUsage, SampleType, SamplerDesc,
     SamplerType, ViewDimension,
 };
+use tairix_util::mathf::{from_half, to_half};
 
 use super::fragment_stage_tests::{compiled, form, quads, Stage, WORDS};
 use super::image_tests::{image, prepared, sampled};
-use super::tests::admitted_text;
+use super::tests::{admitted_text, switches};
 use crate::model::{listing, run_fragments, FragmentBatch, N};
-use crate::program::{Program, LANES};
+use crate::program::{Program, Uniform, LANES};
 use crate::scene_tests::{covered, drawn_by_software, replacing, words_of};
 
 /// The pixels across and down each fragment is drawn over.
@@ -102,15 +103,20 @@ fn modelled(program: &Program, given: &[Vec<Given>], coverage: [u8; N]) -> Vec<[
     out
 }
 
+/// `text`'s stage over `given` on the software device: every pixel's colour.
+fn by_software(text: &str, given: &[Vec<Given>]) -> Vec<[u32; 4]> {
+    let targets = [replacing(Format::Rgba32Float)];
+    let draw = covered(admitted_text(text), given, [SIDE; 2], &targets);
+    let pictures = drawn_by_software(vec![draw], &[Format::Rgba32Float], [SIDE; 2]);
+    words_of(&pictures.colour[0])
+}
+
 /// `text`'s stage over `given` on both devices: every pixel's colour.
 fn both(text: &str, given: &[Vec<Given>]) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
     let program = compiled(text, &WORDS);
     assert!(form(&program).quads, "its level comes of its quads");
     let model = modelled(&program, given, [1; N]);
-    let targets = [replacing(Format::Rgba32Float)];
-    let draw = covered(admitted_text(text), given, [SIDE; 2], &targets);
-    let pictures = drawn_by_software(vec![draw], &[Format::Rgba32Float], [SIDE; 2]);
-    let software = words_of(&pictures.colour[0]);
+    let software = by_software(text, given);
     // A lane alone in its quad reads what its quad's others were to.
     for lane in 0..4 {
         let alone = core::array::from_fn(|at| u8::from(at % 4 == lane));
@@ -431,6 +437,188 @@ fn a_level_queried_is_the_one_a_sample_reads() {
             assert_eq!(model, software, "{desc:?}");
         }
     }
+}
+
+/// `text` with its result `of` said to need no more than a half's bits.
+fn relaxed(text: &str, of: &str) -> String {
+    let last = "OpDecorate %tex Binding 0";
+    text.replacen(
+        last,
+        &format!("{last}\nOpDecorate {of} RelaxedPrecision"),
+        1,
+    )
+}
+
+/// The words each lookup of `program` asks for, and whether as halves.
+fn asked(program: &Program) -> Vec<(u8, bool)> {
+    let words = program.uniforms.iter().filter_map(|uniform| match uniform {
+        Uniform::Texture { words, .. } => Some(*words),
+        _ => None,
+    });
+    let halves = program.uniforms.iter().filter_map(|uniform| match uniform {
+        Uniform::Sampler { halves, .. } => Some(*halves),
+        _ => None,
+    });
+    words.zip(halves).collect()
+}
+
+const PLANE: &str = "2D 0 0 0 1 Unknown";
+const AT: &str = "%p = OpCompositeConstruct %v2 %u %v\n";
+
+/// A lookup asks for the channels something reads and no other, and where its
+/// result needs no more than a half's bits for halves, two a word, each what
+/// its single rounds to.
+#[test]
+fn a_lookup_returns_no_more_than_is_read_of_it() {
+    let read = |channels: [u32; 2]| {
+        let [one, other] = channels;
+        format!(
+            "{AT}%t = OpImageSampleImplicitLod %v4 %s %p
+%one = OpCompositeExtract %float %t {one}
+%other = OpCompositeExtract %float %t {other}
+%c = OpCompositeConstruct %v4 %one %other %one %other"
+        )
+    };
+    let all = format!("{AT}%t = OpImageSampleImplicitLod %v4 %s %p\n%c = OpFAdd %v4 %t %t");
+    for (body, whole, halved) in [
+        (all, 0b1111, 0b11),
+        (read([0, 1]), 0b11, 0b01),
+        (read([1, 1]), 0b10, 0b01),
+        (read([2, 1]), 0b110, 0b11),
+        (read([3, 3]), 0b1000, 0b10),
+    ] {
+        let text = sampling("", PLANE, "", &body);
+        assert_eq!(asked(&compiled(&text, &WORDS)), [(whole, false)]);
+        let text = relaxed(&text, "%t");
+        assert_eq!(asked(&compiled(&text, &WORDS)), [(halved, true)]);
+        for desc in samplers() {
+            let given = through(&plane(), desc, SamplerType::Filtering);
+            let (model, software) = both(&text, &given);
+            let doubled = if whole == 0b1111 { 2.0 } else { 1.0 };
+            let half = |word: u32| {
+                let single = f32::from_bits(word) / doubled;
+                (from_half(to_half(single)) * doubled).to_bits()
+            };
+            let rounded: Vec<_> = software.iter().map(|texel| texel.map(half)).collect();
+            assert_eq!(model, rounded, "{desc:?}");
+        }
+    }
+}
+
+/// What the single `word` is once it has been a half.
+fn halved(word: u32) -> u32 {
+    from_half(to_half(f32::from_bits(word))).to_bits()
+}
+
+/// A gather's texels are returned in the TMU's order and not in the one they are answered
+/// in, and those asked for are those something reads, two halves of them to a word.
+#[test]
+fn a_gather_returns_no_more_than_is_read_of_it() {
+    for (texels, whole, halves) in [
+        ([0, 1], 0b1100, 0b10),
+        ([3, 2], 0b11, 0b01),
+        ([1, 2], 0b1010, 0b11),
+    ] {
+        let [one, other] = texels;
+        let text = sampling(
+            "",
+            PLANE,
+            "",
+            &format!(
+                "{AT}%t = OpImageGather %v4 %s %p %u1
+%one = OpCompositeExtract %float %t {one}
+%other = OpCompositeExtract %float %t {other}
+%c = OpCompositeConstruct %v4 %one %other %one %other"
+            ),
+        );
+        let relaxed = relaxed(&text, "%t");
+        let programs = [&text, &relaxed].map(|text| compiled(text, &WORDS));
+        assert_eq!(asked(&programs[0]), [(whole, false)], "{texels:?}");
+        assert_eq!(asked(&programs[1]), [(halves, true)], "{texels:?}");
+        for desc in samplers() {
+            let given = through(&plane(), desc, SamplerType::Filtering);
+            let software = by_software(&text, &given);
+            let rounded: Vec<_> = software.iter().map(|texel| texel.map(halved)).collect();
+            for (program, want) in programs.iter().zip([software, rounded]) {
+                assert_eq!(modelled(program, &given, [1; N]), want, "{desc:?}");
+            }
+        }
+    }
+}
+
+/// A lookup kept in a list one is chosen from as the program runs, little of which
+/// is read back: what it was never asked for is not kept either.
+#[test]
+fn a_lookup_kept_in_a_list_is_kept_as_far_as_it_is_read() {
+    let text = sampling(
+        "",
+        PLANE,
+        "%list = OpTypeArray %v4 %u2
+%plist = OpTypePointer Private %list
+%pv4 = OpTypePointer Private %v4
+%kept = OpVariable %plist Private
+%ones = OpConstantComposite %v4 %f1 %f1 %f1 %f1",
+        &format!(
+            "{AT}%t = OpImageSampleImplicitLod %v4 %s %p
+%first = OpAccessChain %pv4 %kept %u0
+OpStore %first %t
+%column = OpConvertFToU %uint %x
+%which = OpBitwiseAnd %uint %column %u1
+%any = OpAccessChain %pv4 %kept %which
+OpStore %any %ones
+%back = OpLoad %v4 %first
+%green = OpCompositeExtract %float %back 1
+%c = OpCompositeConstruct %v4 %green %green %green %green"
+        ),
+    )
+    .replacen("%colour %tex", "%colour %tex %kept", 1);
+    assert_eq!(asked(&compiled(&text, &WORDS)), [(0b10, false)]);
+    for desc in samplers() {
+        let given = through(&plane(), desc, SamplerType::Filtering);
+        let (model, software) = both(&text, &given);
+        assert_eq!(model, software, "{desc:?}");
+    }
+}
+
+/// Which of its texels pass is one word whatever bits it needs.
+#[test]
+fn a_comparison_is_returned_whole() {
+    let compared = sampling(
+        "",
+        "2D 1 0 0 1 Unknown",
+        "%half = OpConstant %float 0.5",
+        &format!(
+            "{AT}%d = OpImageSampleDrefImplicitLod %float %s %p %half
+%c = OpCompositeConstruct %v4 %d %d %d %d"
+        ),
+    );
+    let program = compiled(&relaxed(&compared, "%d"), &WORDS);
+    assert_eq!(asked(&program), [(0b1, false)]);
+}
+
+/// Lookups that want nothing of one another are waited for together, whatever
+/// is made of one before the next is asked for, where the TMU's queue has room
+/// for what both return; one at a place another brings is waited for after it.
+#[test]
+fn lookups_that_want_nothing_of_one_another_share_a_wait() {
+    let two = |second: &str| {
+        let body = format!(
+            "{AT}%first = OpImageSampleImplicitLod %v4 %s %p
+%sum = OpFAdd %v4 %first %first
+%q = {second}
+%then = OpImageSampleImplicitLod %v4 %s %q
+%c = OpFAdd %v4 %sum %then"
+        );
+        let whole = sampling("", PLANE, "", &body);
+        let text = relaxed(&relaxed(&whole, "%first"), "%then");
+        switches(&compiled(&text, &WORDS))
+    };
+    let one = format!("{AT}%c = OpImageSampleImplicitLod %v4 %s %p");
+    let one = switches(&compiled(&sampling("", PLANE, "", &one), &WORDS));
+    let apart = two("OpCompositeConstruct %v2 %v %u");
+    let chained = two("OpVectorShuffle %v2 %sum %sum 0 1");
+    assert_eq!(apart, one);
+    assert!(chained > apart, "{chained} {apart}");
 }
 
 /// Quads of one branch sample one way and those of the other another, and a

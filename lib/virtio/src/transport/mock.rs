@@ -40,6 +40,9 @@ pub type HoldingShim = Box<dyn FnMut(&mut ChainView<'_>) -> Result<Option<u32>, 
 /// answer into the bytes that follow.
 pub type ConfigResponder = Box<dyn FnMut(&mut [u8])>;
 
+/// What a device does in the moment before an acknowledgement reaches it.
+pub type BeforeAck = Box<dyn FnOnce(&mut MockTransport)>;
+
 /// View the [`DeviceShim`] gets over a published chain.
 pub struct ChainView<'a> {
     /// Read-only descriptor segments (driver → device).
@@ -115,6 +118,11 @@ pub struct MockTransport {
     /// Number of [`Transport::ack_interrupt`] calls, for assertions that
     /// a driver acknowledges the device once per wait + drain cycle.
     pub ack_interrupts: u32,
+    /// Whether the device holds its line raised: from each completion it
+    /// posts until it is acknowledged, as a wired one does.
+    raised: bool,
+    /// See [`Self::before_next_ack`].
+    before_ack: Option<BeforeAck>,
     /// When set, [`Transport::notify`] drains the notified queue inline
     /// (QEMU-accurate synchronous notify); see [`Self::set_synchronous_notify`].
     synchronous_notify: bool,
@@ -156,6 +164,8 @@ impl MockTransport {
             scripted_generations: RefCell::new(VecDeque::new()),
             notify_log: RefCell::new(Vec::new()),
             ack_interrupts: 0,
+            raised: false,
+            before_ack: None,
             synchronous_notify: false,
             resets_confirmed_left: None,
             config_responder: None,
@@ -271,7 +281,25 @@ impl MockTransport {
         let mut chain = view.collect_chain(head)?;
         let written = respond(&mut chain);
         view.publish_used(head, written);
+        self.raised = true;
         Ok(())
+    }
+
+    /// Whether the device holds its line raised.
+    #[must_use]
+    pub const fn is_raised(&self) -> bool {
+        self.raised
+    }
+
+    /// Have the device raise its line with nothing done.
+    pub fn raise(&mut self) {
+        self.raised = true;
+    }
+
+    /// Have the device do `then` just before the next acknowledgement reaches
+    /// it, which clears whatever interrupt that raised with the rest.
+    pub fn before_next_ack(&mut self, then: BeforeAck) {
+        self.before_ack = Some(then);
     }
 
     /// Test/fuzz-only **hostile-device** seam: publish a used-ring
@@ -424,6 +452,7 @@ impl MockTransport {
             let shim = q.shim.as_mut().ok_or(VirtioError::DeviceFault)?;
             let written = shim(&mut chain)?;
             view.publish_used(head, head_wrap, collected.buffer_id, written);
+            self.raised = true;
             for _ in 0..collected.len {
                 if q.packed_dev_idx + 1 == q.size {
                     q.packed_dev_idx = 0;
@@ -472,13 +501,17 @@ impl MockTransport {
             let mut chain = view.collect_chain(head)?;
             if let Some(holder) = q.holder.as_mut() {
                 match holder(&mut chain)? {
-                    Some(written) => view.publish_used(head, written),
+                    Some(written) => {
+                        view.publish_used(head, written);
+                        self.raised = true;
+                    }
                     None => q.held.push(head),
                 }
             } else {
                 let shim = q.shim.as_mut().ok_or(VirtioError::DeviceFault)?;
                 let written = shim(&mut chain)?;
                 view.publish_used(head, written);
+                self.raised = true;
             }
             drained += 1;
             q.last_seen_avail_idx = q.last_seen_avail_idx.wrapping_add(1);
@@ -605,10 +638,12 @@ impl Transport for MockTransport {
             responder(&mut self.config);
         }
     }
-    fn ack_interrupt(&mut self) {
-        // No device line to de-assert; count the call so unit tests can
-        // assert the driver acknowledged once per wait + drain cycle.
+    fn ack_interrupt(&mut self) -> bool {
+        if let Some(then) = self.before_ack.take() {
+            then(self);
+        }
         self.ack_interrupts += 1;
+        core::mem::replace(&mut self.raised, false)
     }
 }
 
@@ -676,8 +711,8 @@ impl Transport for Rc<RefCell<MockTransport>> {
     fn write_config(&mut self, offset: usize, data: &[u8]) {
         self.borrow_mut().write_config(offset, data);
     }
-    fn ack_interrupt(&mut self) {
-        self.borrow_mut().ack_interrupt();
+    fn ack_interrupt(&mut self) -> bool {
+        self.borrow_mut().ack_interrupt()
     }
 }
 

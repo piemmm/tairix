@@ -1,14 +1,15 @@
 # The WinterSun client shell
 
 `userland/games/wintersun/app` (`tairix-wintersun-app`) is the window a player
-looks through and the frame they see in it: the perspective camera, the
-software renderer that draws the land in depth, the light composite over it,
-the figures standing on the ground, the fixed-tick pacing the render interpolates over, the input
-drain, the three window size states, the player's graphics choice and the
-settings window it is made in, the degradation ladder `auto` turns when frames
-run late, where a session's first body stands, and the one reference scene
-every check of the picture draws. It is `plans/WINTERSUN.md` WS5, WS6, WS18's
-detail control, WS23, WS25's client half and WS32, and a crate of the
+looks through and the frame they see in it: the perspective camera, the two
+engines that draw the land in depth, the light over it and the figures
+standing on it — one in software on every machine, one on a GPU where one is
+served — the fixed-tick pacing the render interpolates over, the input drain,
+the three window size states, the player's graphics choice and the settings
+window it is made in, the degradation ladder `auto` turns when frames run late,
+where a session's first body stands, and the one reference scene every check of
+the picture draws. It is `plans/WINTERSUN.md` WS5, WS6, WS18's detail control,
+WS19, WS23, WS24, WS25's client half and WS32, and a crate of the
 `userland/games/` leaf subtree. Stability tier: **experimental**.
 
 Everything with behaviour is the crate's `[lib]`; the `[[bin]]` is the on-disk
@@ -27,13 +28,16 @@ on every allocator-free guest beside them.
 
 ## Where floating point is
 
-The library denies `clippy::float_arithmetic` but in four places a
-perspective needs reals: the camera's basis (`Camera::perspective`), the
-light's per-frame tables (`Atmosphere::new`), and two per-triangle setups in
-the terrain pass. Those, `lib/raster`'s perspective and scan converter, and
-the figure engine take `f64` basic operations in a fixed order and
-`tairix_util::mathf`, never a fused multiply-add, so a frame is the same bits
-on every target. The splat and the per-pixel light are integer.
+The library denies `clippy::float_arithmetic` but where a perspective needs
+reals: the camera's basis (`Camera::perspective`), the light's per-frame
+tables (`Atmosphere::fold`), how much of the ground a pixel spans at its
+nearest (`frame::Grounds`), and two per-triangle setups in the terrain pass.
+Those, `lib/raster`'s perspective and scan converter, and the figure engine
+take `f64` basic operations in a fixed order and `tairix_util::mathf`, never a
+fused multiply-add, so a frame drawn in software is the same bits on every
+target. The splat and the per-pixel light are integer. The GPU engine is real
+arithmetic throughout, on whatever device it is given, so its picture is held
+to the software engine's by a tolerance rather than to its bits.
 
 The frame is where four crates meet, and each part agreeing separately does
 not say the composition does. `digest::REFERENCE_DIGEST` is folded over two
@@ -59,11 +63,14 @@ camera draws in.
 
 ## The frame
 
-Described once, then drawn. `Renderer::describe` resolves everything a frame
+Described once, then drawn. `frame::Describer` resolves everything a frame
 draws into a `Frame` — the camera, the meshes nearest first with the skirts
-each hangs, the material tiles, the light's tables, every figure posed and
-placed — and `execute` draws it reading nothing else, so one description drawn
-twice is one picture. The stages are a GPU's: the vertex stage carries each
+each hangs, the grounds they are read from and at what finest level, the
+light's tables, every figure posed and placed — and an engine draws it reading
+nothing else but the grounds' tiles, so one description drawn twice is one
+picture. In software that is `frame::execute`, and what follows here is how it
+draws; [On a GPU](#on-a-gpu) says how the other does. Its stages are a GPU's:
+the vertex stage carries each
 mesh into view space across `lib/parallel`; each band of rows sets up the
 triangles reaching it and scan-converts them depth-tested into the geometry
 buffer; the light composite lights each pixel once; the figures are drawn last,
@@ -146,6 +153,40 @@ contact shadow lies on the slope it darkens, depth-tested by it, and thins as
 the water deepens; the mist and fog at a figure's feet veil its every stroke.
 A band draws only the figures whose rows reach it.
 
+### On a GPU
+
+`gpu::Engine` draws the same `Frame` on a `lib/gpu` device, all of it in one
+pass at four samples a pixel: the ground's fragments splatted and lit as they
+are shaded, the sky wherever no ground lies, and the figures over both, each strip
+of one as triangles round the same corners the processor fills it between. The
+samples resolve into the window's own image as the pass ends or, at a render
+scale below the window's, into one stretched over it. The engine takes its
+constants from the software engine's modules and is held to its picture square
+by square (`likeness`): two engines put an edge on other samples, which evens
+out over eight pixels, and what is drawn does not.
+
+Its programs are written in Rust with `tairix_spirv::write`, committed as
+SPIR-V under `spv/` and held to their source by `cargo xtask shaders`, so the
+game carries no compiler. Ground is drawn by the least of three pairs of stages
+that draws a quad whole — one material on a gentle slope, several there, or any
+material on a steep one. What any program that draws needs besides them — its
+images and the memory they lie in, a frame's bytes gathered and written at once,
+the frames under way told apart — is `tairix_gpu::kit`'s.
+
+What a frame draws again stays in the device's memory: each mesh is carried
+there the first time it is drawn and lies in a slab with others of its side,
+and each material's tiles in a layer of one image. A frame hands over its
+figures, a record for each run of indices it draws and what it is the first to
+draw, in one write. What takes longer than a frame has is made on a worker
+(`gpu::desk`): a ground's tiles, in whose place its flat tone is drawn until
+they come, and the images frames of another size are drawn in, until which the
+window keeps the frame it has; the worker lets go of those it has outgrown, and of
+those made for a size the window has left again before it was drawn at. A window
+the session has taken the pixels of, as it does of one minimised when memory is
+short, holds none until it is asked to draw again. A
+mesh the view has left is let go at once, and its place is another's when the
+frames that read it are drawn.
+
 ## The command line
 
 `wintersun` takes no operands. `-h`, `-?` and `--help` print the bundle's own
@@ -155,19 +196,21 @@ reference scene still in place of a new world (below); `--` ends the options.
 last one given standing. Without one a session draws a seed from the random
 API and, once its world is generated, leaves a `context` record,
 `world.seed_drawn`, on `stdinfo`, carrying the command that reopens the same
-world. The reference scene is one fixed
-realm, so a seed beside it is refused rather than ignored. Anything else,
-read left to right before a help switch, is a usage error with exit status
-`2`. A reference scene that cannot be drawn exits `87` with its
-reason, since a window holding some other picture would defeat the mode.
+world. The reference scene is one fixed realm, so a seed beside it is refused
+rather than ignored. `--time` opens no window: it times each engine over that
+scene (below), and is refused beside either. Anything else, read left to right
+before a help switch, is a usage error with exit status `2`. A reference scene
+that cannot be drawn exits `87` with its reason, since a window holding some
+other picture would defeat the mode.
 
 ## The reference scene
 
-`reference` is one realm, one cast and one moment, drawn by three consumers
-that must agree to the bit: the cross-target digest folds it at two fixed
-sizes, `Run --reference-scene` holds it in a live window, and the client
+`reference` is one realm, one cast and one moment, drawn in software by three
+consumers that must agree to the bit: the cross-target digest folds it at two
+fixed sizes, `Run --reference-scene` holds it in a live window, and the client
 vertical draws it on the host at that window's size to check what the guest
-scanned out. Everything that decides a pixel is fixed there — the seed, the
+scanned out. A window a GPU draws holds it as nearly as two engines' pictures
+lie. Everything that decides a pixel is fixed there — the seed, the
 cast, the moment, the material cache's size — except the pressure the cache is
 taken under, which is the caller's: the digest and the host take it at
 normal pressure whatever the machine says, and a live window takes it under
@@ -176,9 +219,27 @@ whose cache refused a tile is drawn with that material flat and is not the
 reference, so the renderer counts refusals, the digest fails rather than fold
 one, and a live window says so on standard error.
 
-The window holding it draws only when its extent changes, on a worker so a
-resize never holds its events, and presents its last frame again when the
-session asks for the window's picture, so a still scene costs no frames.
+The window holding it draws only when its extent changes, and again when the
+session asks for its picture, so a still scene costs no frames. What a size needs
+made first — the scene's ground, and where the CPU draws it the frame itself — is
+made on a worker, so a resize never holds the window's events; a GPU's frames are
+then drawn as a game's are, until nothing of one is yet to come.
+
+### Timed
+
+`wintersun --time` (`timing`) says how long each engine takes over a frame of
+that scene, so a machine, its GPU, or one build of a driver can be compared with
+another; no time is wrong, so none is held to anything. Each GPU served that can
+draw the game is timed, then the CPU over all its cores, at the baseline's
+1280×720 and at 1920×1080, as the game opens on the scene and along the ground
+at the lowest tilt, which draws the most there is. The scene is drawn once for
+its meshes and tiles, then over and over for a second — no fewer than five
+frames and no more than a hundred and twenty — and the middle frame and the
+longest are told. A GPU's frame is told in its two halves, which in play run side
+by side: the CPU's describing it and handing it over, and the device's drawing
+it, each frame waited for before the next is begun. A scene the machine has no
+memory to draw as it is to look is refused, not timed. Each line is printed and
+recorded (`record::TIMED`, 45 004), so a board's serial log carries it.
 
 ## The player
 
@@ -227,10 +288,9 @@ loses nothing over an hour. Time beyond a quarter of a second is dropped
 rather than replayed, so a client descheduled for a second resumes instead of
 spending the next second simulating the last one.
 
-A minimized window stops the clock and draws nothing until the compositor
-gives it focus or a size again; the frame on screen when it went is the frame
-that comes back. The shell models losing the seat the same way, but no seat
-notice reaches a window application yet (`plans/WINTERSUN.md` WS6).
+A window nobody can see — minimised, or behind a screensaver, the lock or another
+account's session — stops the clock and draws nothing until the desktop shows it
+again; the frame on screen when it went is the frame that comes back.
 
 Frames fall due on a fixed beat of one display frame (`pacing::Cadence`), at
 the rate the desktop composes at (`Desktop::refresh`), counted from when each
@@ -291,7 +351,9 @@ the knobs that cost frame time:
    the ground is drawn in its materials' own colours, unlit. A contact shadow
    never goes: it is what says where a figure stands and whether it has left
    the ground.
-2. render scale, upscaled to the window
+2. render scale, upscaled to the window; a software-drawn window larger than
+   2560×1440 is drawn at that and upscaled from the first step, and a GPU draws
+   every pixel of any window
 
 Each rung sheds through its own notches before the next is touched, so two
 machines at the same step are drawing the same picture and the step is the one
@@ -314,6 +376,9 @@ reported once as it happens: the frame rate is what gives way.
 
 The governor reads the machine over seconds, not frames:
 
+- **A frame costs the longer of its two halves** where a GPU draws it: what
+  the CPU took to describe and hand it over, and what the device took to draw
+  it, which run side by side.
 - **Cost is per render pixel**, so a window that grows or shrinks moves the
   frame's predicted cost at once, and a larger window does not read as a
   slower machine.
@@ -348,6 +413,16 @@ fullscreen before its extent would lay out edge-to-edge at the old size.
 
 Leaving fullscreen returns to the state it was entered from, so a maximised
 window comes back maximised.
+
+Which engine draws the window is settled as it opens. The client looks for a
+GPU on a worker while the realm is generated, and where one is served and the
+engine can be made on it the window is a swapchain (`lib/window`) whose frames
+the GPU draws straight into; its returned images pace the frames, so a display
+faster than the desktop's own rate holds none back. Whatever the device refuses
+from then on — a frame, memory, the device itself lost — closes that window and
+opens one the software engine draws. Each choice is recorded in the system log
+(`record`, ids 45 001 and 45 002), and a refusal states its reason on standard
+error too; a machine that serves no GPU has nothing to state.
 
 The window opens at the baseline resolution at the desktop's scale, capped to
 the screen by the one rule every application's window size goes through, so
@@ -406,6 +481,14 @@ The cross-target rendering claim is four verticals —
 folding two composited frames into `digest::REFERENCE_DIGEST`. They are also
 what first builds the ground art and the figures for each Tier-1 target.
 
+`gpu_tests` draws the reference scene through the engine on `lib/gpu`'s
+software device and holds each picture to the software engine's: every view and
+light, ground with no tiles yet, a frame stretched over its window, frames
+queued behind one another, a device refusing memory and going on when it has
+some, and a window resized while its images are made. It holds what the engine
+keeps between frames to what an engine that drew nothing before draws.
+`v3d_check` draws the same frame on the V3D driver's model of its GPU.
+
 `wintersun_client_qemu_aarch64` is the end-to-end claim: the installed bundle
 is launched by name from a terminal on the reference scene, and its window is
 read back as it opened, fullscreen, restored and maximised. Each dump waits on
@@ -417,3 +500,11 @@ software-composited board must be `composited`. The guest has 512 MiB, so the
 scene's fullscreen and restored frames peak well short of the moderate
 pressure band its cache refuses tiles in, and any program exiting nonzero once
 the game has loaded fails the run at once.
+
+The same guest boots a second time on a board whose only display is a virtio
+GPU taking Venus work, and there the GPU draws the game. A window's first
+frames are short of the ground still being made, so each dump waits on the
+game's own record that the scene is on screen whole (45 003), and is held to
+the scene the host's software engine draws at every pixel of that extent, as
+nearly as `likeness::Tolerance::WHOLE` asks. The fullscreen frame must be
+`promoted`.

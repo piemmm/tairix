@@ -83,6 +83,7 @@ pub mod conf;
 pub mod count;
 pub mod defer;
 pub mod divisor;
+pub mod earth;
 pub mod endian;
 pub mod fallible;
 mod flags;

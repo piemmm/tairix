@@ -37,6 +37,8 @@ tairix-drvrt = { path = "../../../lib/drvrt", version = "=0.0.0" }
 tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 # The one sequencer an edge's copies are ordered by.
 tairix-codegen = { path = "../../../lib/codegen", version = "=0.0.0" }
+# The dominator trees the compiler tells by which lanes meet where.
+tairix-flowgraph = { path = "../../../lib/flowgraph", version = "=0.0.0" }
 # The lowered shader the compiler selects from.
 tairix-shaderir = { path = "../../../lib/shaderir", version = "=0.0.0" }
 # The scheduler's word of machine instructions, which a trial fills and

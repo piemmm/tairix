@@ -484,7 +484,7 @@ fn check_records<'a>(
 
 /// Begin a rendering instance of `pass`: its targets loaded as the pass says
 /// where `first`, else as the instance before stored them, and resolved where
-/// `last`.
+/// `last`, when one no pass keeps is stored no more.
 fn begin(
     one: &mut Encoder,
     commands: u64,
@@ -502,6 +502,7 @@ fn begin(
                 view: target.view.view,
                 resolve: target.resolve.filter(|_| last).map(|resolve| resolve.view),
                 clear: clear(target.load, target.format),
+                stored: target.view.kept || !last,
             })
             .map_err(|_| DriverError::OutOfRange)?;
     }
@@ -512,6 +513,7 @@ fn begin(
                 view: target.view.view,
                 resolve: None,
                 clear: clear(load(&target), target.format),
+                stored: target.view.kept || !last,
             })
     };
     let depth = aspect(Aspects::DEPTH, |target| target.depth);

@@ -10,10 +10,10 @@ use tairix_abi::driver::MemoryMapper;
 use tairix_abi::DriverError;
 use tairix_display::{BufferMemory, DeviceBuffer};
 use tairix_drvrt::Recorder;
-use tairix_rt::sync::Mutex;
-use tairix_virtio::{Part, SharedMemory, Transport};
+use tairix_virtio::{Part, Transport};
 
-use super::desk::{Answer, Desk, Order, Payload, PAYLOAD_MAX};
+use super::desk::{Answer, Desk, End, Order, Payload, Work, PAYLOAD_MAX};
+use super::region::Region;
 use crate::three_d::{Blob, Context, Done, Stream};
 use crate::{ConsoleSource, Record, VirtioGpu};
 
@@ -24,8 +24,8 @@ const NUDGES_PER_TURN: usize = 64;
 /// The display loop's side of a desk.
 pub(crate) trait Counter: Send + Sync {
     fn begin_turn(&self);
-    fn take(&self) -> Option<(u64, Order)>;
-    fn put_back(&self, tag: u64, order: Order);
+    fn take(&self) -> Option<(u64, Work)>;
+    fn put_back(&self, tag: u64, work: Work);
     fn answer(&self, tag: u64, answer: Answer);
 }
 
@@ -34,12 +34,12 @@ impl<T: Send> Counter for Desk<T> {
         Desk::begin_turn(self);
     }
 
-    fn take(&self) -> Option<(u64, Order)> {
+    fn take(&self) -> Option<(u64, Work)> {
         Desk::take(self)
     }
 
-    fn put_back(&self, tag: u64, order: Order) {
-        Desk::put_back(self, tag, order);
+    fn put_back(&self, tag: u64, work: Work) {
+        Desk::put_back(self, tag, work);
     }
 
     fn answer(&self, tag: u64, answer: Answer) {
@@ -58,10 +58,31 @@ enum Lent {
     Slot(usize),
 }
 
+/// What came of giving the device an order.
+enum Given {
+    /// It has it: what the order holds until it is answered.
+    Sent(Lent),
+    /// It has no room for it yet.
+    Back(Work),
+    /// Refused, with the part lent where the device maps nothing into it.
+    Refused(DriverError, Option<Part>),
+}
+
+impl Given {
+    /// What came of an order lending no part, `again` where it waits yet.
+    fn of(sent: Result<Lent, DriverError>, again: impl FnOnce() -> Work) -> Self {
+        match sent {
+            Ok(lent) => Self::Sent(lent),
+            Err(DriverError::Busy) => Self::Back(again()),
+            Err(refused) => Self::Refused(refused, None),
+        }
+    }
+}
+
 /// The display loop's end of a desk, where the device takes Venus work.
 pub(crate) struct DeskLink<'h, R> {
     counter: Arc<dyn Counter>,
-    shared: Arc<Mutex<SharedMemory>>,
+    region: Arc<Region>,
     mapper: &'h dyn MemoryMapper,
     /// The port the desk's nudges arrive on, drained each turn.
     port: Option<u64>,
@@ -79,7 +100,7 @@ where
     C: ConsoleSource,
     L: Recorder<Record>,
 {
-    /// Serve `counter`'s orders from here on: blobs are placed in `shared`
+    /// Serve `counter`'s orders from here on: blobs are placed in `region`
     /// and mapped into the driver through `mapper`, and the desk's nudges
     /// arrive on `port`.
     ///
@@ -92,7 +113,7 @@ where
     pub(crate) fn attach_desk(
         &mut self,
         counter: Arc<dyn Counter>,
-        shared: Arc<Mutex<SharedMemory>>,
+        region: Arc<Region>,
         mapper: &'h dyn MemoryMapper,
         port: Option<u64>,
     ) -> Result<(), DriverError> {
@@ -114,7 +135,7 @@ where
             .map_err(|_| DriverError::OutOfMemory)?;
         self.desk = Some(DeskLink {
             counter,
-            shared,
+            region,
             mapper,
             port,
             arena,
@@ -144,98 +165,103 @@ where
             let answer = link.answered(lent, completion.outcome, free);
             link.counter.answer(tag, answer);
         }
-        while let Some((tag, order)) = link.counter.take() {
-            if let Some(order) = self.carry_out(&mut link, tag, order) {
-                link.counter.put_back(tag, order);
+        while let Some((tag, work)) = link.counter.take() {
+            if let Some(work) = self.carry_out(&mut link, tag, work) {
+                link.counter.put_back(tag, work);
                 break;
             }
         }
         self.desk = Some(link);
     }
 
-    /// Carry out `order`, or hand it back where the device has no room for
-    /// it yet.
+    /// Carry out `work`, or hand it back where the device has no room for it
+    /// yet.
     fn carry_out(
         &mut self,
         link: &mut DeskLink<'_, M::Region>,
         tag: u64,
-        order: Order,
-    ) -> Option<Order> {
-        let sent = match order {
-            Order::MakeContext => match self.create_context(b"tairix-gpu", tag) {
-                Ok(context) => Ok(Lent::Context(context)),
-                Err(DriverError::Busy) => return Some(Order::MakeContext),
-                Err(refused) => Err((refused, None)),
-            },
-            Order::EndContext(context) => match self.destroy_context(context, tag) {
-                Ok(()) => Ok(Lent::Nothing),
-                Err(DriverError::Busy) => return Some(Order::EndContext(context)),
-                Err(refused) => Err((refused, None)),
-            },
-            Order::MakeBlob(context, spec) => match self.create_blob(context, spec, tag) {
-                Ok(blob) => Ok(Lent::Blob(blob)),
-                Err(DriverError::Busy) => return Some(Order::MakeBlob(context, spec)),
-                Err(refused) => Err((refused, None)),
-            },
-            Order::EndBlob(blob) => match self.destroy_blob(blob, tag) {
-                Ok(()) => Ok(Lent::Nothing),
-                Err(DriverError::Busy) => return Some(Order::EndBlob(blob)),
-                Err(refused) => Err((refused, None)),
-            },
-            Order::MapBlob(blob, part) => match self.map_blob(blob, part.offset(), tag) {
-                Ok(()) => Ok(Lent::Map(blob, part)),
-                Err(DriverError::Busy) => return Some(Order::MapBlob(blob, part)),
-                Err(refused) => Err((refused, Some(part))),
-            },
-            Order::UnmapBlob(blob, mut part) => {
-                // Out of the driver first, so no CPU reaches what the device
-                // is about to take back; unmapping again is a no-op.
-                let unmapped = link.shared.lock().unmap(&mut part, link.mapper);
-                match unmapped {
-                    Err(refused) => Err((refused.into(), self.blob_unmapped(blob).then_some(part))),
-                    Ok(()) => match self.unmap_blob(blob, tag) {
-                        Ok(()) => Ok(Lent::Unmap(blob, part)),
-                        Err(DriverError::Busy) => return Some(Order::UnmapBlob(blob, part)),
-                        Err(refused) => Err((refused, self.blob_unmapped(blob).then_some(part))),
-                    },
-                }
+        work: Work,
+    ) -> Option<Work> {
+        let given = match work {
+            Work::Order(order) => self.give_order(link, tag, order),
+            Work::End(end) => self.give_end(link, tag, end),
+        };
+        match given {
+            // Room was reserved for every 3D command the queue leaves room for.
+            Given::Sent(lent) => link.lent.push((tag, lent)),
+            Given::Back(work) => return Some(work),
+            Given::Refused(refused, part) => {
+                link.counter.answer(tag, Answer::Refused(refused, part));
             }
+        }
+        None
+    }
+
+    fn give_order(&mut self, link: &mut DeskLink<'_, M::Region>, tag: u64, order: Order) -> Given {
+        match order {
+            Order::MakeContext => {
+                let sent = self.create_context(b"tairix-gpu", tag).map(Lent::Context);
+                Given::of(sent, || Work::Order(order))
+            }
+            Order::MakeBlob(context, spec) => {
+                let sent = self.create_blob(context, spec, tag).map(Lent::Blob);
+                Given::of(sent, || Work::Order(Order::MakeBlob(context, spec)))
+            }
+            Order::MapBlob(blob, part) => match self.map_blob(blob, part.offset(), tag) {
+                Ok(()) => Given::Sent(Lent::Map(blob, part)),
+                Err(DriverError::Busy) => Given::Back(Work::Order(Order::MapBlob(blob, part))),
+                Err(refused) => Given::Refused(refused, Some(part)),
+            },
             Order::Submit {
                 context,
                 ring,
                 payload,
             } => {
-                let Some(slot) = link.free.pop() else {
-                    return Some(Order::Submit {
+                let slot = link.free.pop().ok_or(DriverError::Busy);
+                let sent = slot.and_then(|slot| {
+                    let stream = link.place(slot, &payload);
+                    self.submit_3d(context, ring, stream, tag)
+                        .map(|()| Lent::Slot(slot))
+                        .inspect_err(|_| link.free.push(slot))
+                });
+                Given::of(sent, || {
+                    Work::Order(Order::Submit {
                         context,
                         ring,
                         payload,
-                    });
-                };
-                let stream = link.place(slot, &payload);
-                match self.submit_3d(context, ring, stream, tag) {
-                    Ok(()) => Ok(Lent::Slot(slot)),
-                    Err(DriverError::Busy) => {
-                        link.free.push(slot);
-                        return Some(Order::Submit {
-                            context,
-                            ring,
-                            payload,
-                        });
-                    }
-                    Err(refused) => {
-                        link.free.push(slot);
-                        Err((refused, None))
-                    }
-                }
+                    })
+                })
             }
-        };
-        match sent {
-            // Room was reserved for every 3D command the queue leaves room for.
-            Ok(lent) => link.lent.push((tag, lent)),
-            Err((refused, part)) => link.counter.answer(tag, Answer::Refused(refused, part)),
         }
-        None
+    }
+
+    fn give_end(&mut self, link: &DeskLink<'_, M::Region>, tag: u64, end: End) -> Given {
+        match end {
+            End::Context(context) => {
+                let sent = self.destroy_context(context, tag);
+                Given::of(sent.map(|()| Lent::Nothing), || Work::End(end))
+            }
+            End::Blob(blob) => {
+                let sent = self.destroy_blob(blob, tag);
+                Given::of(sent.map(|()| Lent::Nothing), || Work::End(end))
+            }
+            End::Mapping(mut mapped) => {
+                // Out of the driver first, so no CPU reaches what the device
+                // is about to take back; unmapping again is a no-op.
+                let refused = match link.region.unmap(&mut mapped.part, link.mapper) {
+                    Err(refused) => refused.into(),
+                    Ok(()) => match self.unmap_blob(mapped.blob, tag) {
+                        Ok(()) => return Given::Sent(Lent::Unmap(mapped.blob, mapped.part)),
+                        Err(DriverError::Busy) => {
+                            return Given::Back(Work::End(End::Mapping(mapped)))
+                        }
+                        Err(refused) => refused,
+                    },
+                };
+                let free = self.blob_unmapped(mapped.blob);
+                Given::Refused(refused, free.then_some(mapped.part))
+            }
+        }
     }
 }
 
@@ -281,7 +307,7 @@ impl<R: DeviceBuffer> DeskLink<'_, R> {
             (Lent::Map(_, mut part), Ok(Done::Mapped(caching))) => {
                 // The device mapped it: a part the driver could not map too
                 // comes back windowless, for its sender to unmap again.
-                let _ = self.shared.lock().map(&mut part, self.mapper, caching);
+                let _ = self.region.map(&mut part, self.mapper, caching);
                 Answer::Mapped(part)
             }
             (Lent::Unmap(_, part), Ok(_)) => Answer::Unmapped(part),

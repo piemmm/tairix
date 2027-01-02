@@ -162,7 +162,35 @@ pub fn noise3(p: Vec3, seed: u32) -> f64 {
 #[inline]
 pub fn noise2(x: f64, z: f64, seed: u32) -> f64 {
     let ((x0, fx), (z0, fz)) = (cell(x), cell(z));
-    let (xs, zs) = (walls(x0, AXES[0]), walls(z0, AXES[2]));
+    plane_noise((walls(x0, AXES[0]), walls(z0, AXES[2])), (fx, fz), seed)
+}
+
+/// [`noise2`] over a lattice that comes round again every so many cells along
+/// `x` and along `z`, so a rectangle that many cells each way tiles the plane
+/// without a seam. A period of nought reads as one.
+#[must_use]
+pub fn noise2_tiled(x: f64, z: f64, (across, down): (u32, u32), seed: u32) -> f64 {
+    let ((x0, fx), (z0, fz)) = (cell(x), cell(z));
+    let walls = |at: u32, period: u32, odd: u32| {
+        [at, at.wrapping_add(1)].map(|at| wrapped(at, period).wrapping_mul(odd))
+    };
+    let hashed = (walls(x0, across, AXES[0]), walls(z0, down, AXES[2]));
+    plane_noise(hashed, (fx, fz), seed)
+}
+
+/// The cell `at` of a lattice that comes round every `period` of them.
+fn wrapped(at: u32, period: u32) -> u32 {
+    let period = i32::try_from(period.max(1)).unwrap_or(i32::MAX);
+    at.cast_signed().rem_euclid(period).cast_unsigned()
+}
+
+/// What brings the plane's noise to about `-1.0..=1.0`: its gradients reach 0.7 at most.
+const PLANE_REACH: f64 = 1.41;
+
+/// The plane's gradient noise in a cell whose walls hash to `xs` and `zs`, at
+/// `(fx, fz)` in it.
+#[inline]
+fn plane_noise((xs, zs): ([u32; 2], [u32; 2]), (fx, fz): (f64, f64), seed: u32) -> f64 {
     let salt = mix32(seed);
     let corner = |dx: usize, dz: usize| {
         let (Some(hx), Some(hz)) = (xs.get(dx), zs.get(dz)) else {
@@ -173,11 +201,11 @@ pub fn noise2(x: f64, z: f64, seed: u32) -> f64 {
         gx * (fx - step(dx)) + gz * (fz - step(dz))
     };
     let (u, w) = (fade(fx), fade(fz));
-    // The plane's gradients reach about 0.7 at most; this brings them to 1.
-    1.41 * mathf::bilinear(
-        [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)],
-        (u, w),
-    )
+    PLANE_REACH
+        * mathf::bilinear(
+            [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)],
+            (u, w),
+        )
 }
 
 /// Octaves of plane noise summed, each `lacunarity` times finer and `gain`
@@ -382,12 +410,27 @@ impl Cells {
 /// finds none.
 #[must_use]
 pub fn cells2(x: f64, z: f64, seed: u32, jitter: f64) -> Cells {
+    plane_cells((x, z), jitter, |x, z| hash2(x, z, seed))
+}
+
+/// [`cells2`] over a lattice that comes round again every `period` cells each
+/// way, as [`noise2_tiled`]'s does.
+#[must_use]
+pub fn cells2_tiled(x: f64, z: f64, period: u32, seed: u32, jitter: f64) -> Cells {
+    plane_cells((x, z), jitter, |x, z| {
+        hash2(wrapped(x, period), wrapped(z, period), seed)
+    })
+}
+
+/// The cells about `(x, z)`, each drawn by what its place is `hashed` to.
+#[inline]
+fn plane_cells((x, z): (f64, f64), jitter: f64, hashed: impl Fn(u32, u32) -> u32) -> Cells {
     let ((cx, fx), (cz, fz)) = (cell(x), cell(z));
     let mut found = Cells::NONE;
     for dz in [u32::MAX, 0, 1] {
         for dx in [u32::MAX, 0, 1] {
             let (ix, iz) = (cx.wrapping_add(dx), cz.wrapping_add(dz));
-            let id = hash2(ix, iz, seed);
+            let id = hashed(ix, iz);
             let offset = |d: u32| if d == u32::MAX { -1.0 } else { f64::from(d) };
             // Each axis's jitter drawn apart from the id itself, so a field
             // shaded by its cells' ids does not follow where they stand.

@@ -1,0 +1,21 @@
+[package]
+name = "tairix-fourier"
+description = "TAIRiX discrete Fourier transform: a sequence a power of two long transformed in place, or one of any length twos, threes and fives make, one at a time or several side by side, and a grid's rows transposed across the cores. Bit-identical on every Tier-1 target. no_std + alloc, forbids unsafe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tairix-parallel = { path = "../parallel", version = "=0.0.0", default-features = false }
+tairix-util = { path = "../util", version = "=0.0.0" }
+
+[dev-dependencies]
+# The keys the tests draw their sequences by.
+tairix-mix = { path = "../mix", version = "=0.0.0" }
+tairix-parallel = { path = "../parallel", version = "=0.0.0", features = ["test-util"] }

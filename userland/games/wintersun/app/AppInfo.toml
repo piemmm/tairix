@@ -6,8 +6,10 @@
 #
 # The capability list is the minimum the client needs: CAP_CONSOLE_WRITE for
 # its fail-loud stderr diagnostics, CAP_SHM to create and grant the zero-copy
-# window frame region the desktop session maps, and CAP_FS_ACCESS to read the
-# figure presets in its own Resources/. It spawns no process: the world it
+# window frame region the desktop session maps, CAP_GPU to have a GPU draw it
+# where one is served, CAP_FS_ACCESS to read the figure presets in its own
+# Resources/, and CAP_LOG_EMIT to record what draws it. Without a GPU, or the
+# right to one, the CPU draws the game. It spawns no process: the world it
 # draws is generated from a seed in this process. The launched process
 # receives this set intersected with the launching user's grants, never more.
 id = "os.tairix.wintersun"
@@ -20,7 +22,7 @@ kind = "application"
 # about itself.
 purpose = "Walk a procedurally generated world, from ice sheet to rainforest"
 author = "The TAIRiX Project"
-capabilities = ["CAP_CONSOLE_WRITE", "CAP_SHM", "CAP_FS_ACCESS"]
+capabilities = ["CAP_CONSOLE_WRITE", "CAP_SHM", "CAP_GPU", "CAP_FS_ACCESS", "CAP_LOG_EMIT"]
 library = "Games"
 # This bundle's own 256x256 icon master in its Resources/ (plans/ICONS.md).
 library-icon = "wintersun.png"

@@ -450,13 +450,33 @@ fn memory_and_the_buffer_over_it_are_made_sized_and_bound() {
         .u64(10)
         .u64(12)
         .u64(0);
-    assert_eq!(encoded(|e| e.free_memory(10, 12)), freed.0);
+    assert_eq!(encoded(|e| e.destroy(Command::FreeMemory, 10, 12)), freed.0);
     let destroyed = Grammar::default()
         .command(Command::DestroyBuffer, false)
         .u64(10)
         .u64(13)
         .u64(0);
-    assert_eq!(encoded(|e| e.destroy_buffer(10, 13)), destroyed.0);
+    assert_eq!(
+        encoded(|e| e.destroy(Command::DestroyBuffer, 10, 13)),
+        destroyed.0
+    );
+}
+
+/// What lets objects go takes the room had for it before they were made, and no
+/// more.
+#[test]
+fn a_release_takes_no_more_room_than_it_was_given() {
+    let given = Encoder::to_let_go(3).expect("room").into_bytes().capacity();
+    let mut release = Encoder::to_let_go(3).expect("room");
+    for (command, id) in [
+        (Command::DestroyBuffer, 13),
+        (Command::FreeMemory, 12),
+        (Command::DestroyImage, 14),
+    ] {
+        release.destroy(command, 10, id).expect("encoded");
+    }
+    let bytes = release.into_bytes();
+    assert_eq!((bytes.len(), bytes.capacity()), (given, given));
 }
 
 #[test]
@@ -2394,26 +2414,28 @@ fn a_render_pipeline_names_its_stages_state_and_target_formats() {
 /// tagged by kind; a depth and a stencil attachment each where there is one.
 #[test]
 fn a_rendering_instance_names_each_attachment_s_view_resolve_load_and_clear() {
-    let attachment =
-        |grammar: Grammar, view: u64, resolve: Option<u64>, clear: Option<HostClear>| {
-            let grammar = grammar
-                .structure(Structure::RenderingAttachmentInfo)
-                .u64(view)
-                .i32(1);
-            let grammar = match resolve {
-                Some(into) => grammar.u32(2).u64(into).i32(1),
-                None => grammar.u32(0).u64(0).i32(0),
-            };
-            let grammar = grammar.i32(i32::from(clear.is_some())).i32(0);
-            match clear.unwrap_or(HostClear::Colour(0, [0; 4])) {
-                HostClear::Colour(kind, bits) => bits
-                    .iter()
-                    .fold(grammar.u32(0).u32(kind).u64(4), |grammar, &bit| {
-                        grammar.u32(bit)
-                    }),
-                HostClear::DepthStencil(depth, stencil) => grammar.u32(1).f32(depth).u32(stencil),
-            }
+    let attachment = |grammar: Grammar,
+                      (view, store): (u64, i32),
+                      resolve: Option<u64>,
+                      clear: Option<HostClear>| {
+        let grammar = grammar
+            .structure(Structure::RenderingAttachmentInfo)
+            .u64(view)
+            .i32(1);
+        let grammar = match resolve {
+            Some(into) => grammar.u32(2).u64(into).i32(1),
+            None => grammar.u32(0).u64(0).i32(0),
         };
+        let grammar = grammar.i32(i32::from(clear.is_some())).i32(store);
+        match clear.unwrap_or(HostClear::Colour(0, [0; 4])) {
+            HostClear::Colour(kind, bits) => bits
+                .iter()
+                .fold(grammar.u32(0).u32(kind).u64(4), |grammar, &bit| {
+                    grammar.u32(bit)
+                }),
+            HostClear::DepthStencil(depth, stencil) => grammar.u32(1).f32(depth).u32(stencil),
+        }
+    };
     let cleared = HostClear::Colour(2, [1, 2, 3, 4]);
     let depth = HostClear::DepthStencil(0.5, 7);
     let mut expected = Grammar::default()
@@ -2430,25 +2452,28 @@ fn a_rendering_instance_names_each_attachment_s_view_resolve_load_and_clear() {
         .u32(0)
         .u32(2)
         .u64(2);
-    expected = attachment(expected, 30, None, Some(cleared));
-    expected = attachment(expected, 31, Some(32), None).u64(1);
-    expected = attachment(expected, 33, None, Some(depth)).u64(0);
+    expected = attachment(expected, (30, 0), None, Some(cleared));
+    expected = attachment(expected, (31, 1), Some(32), None).u64(1);
+    expected = attachment(expected, (33, 1), None, Some(depth)).u64(0);
     let colour = [
         AttachmentInfo {
             view: 30,
             resolve: None,
             clear: Some(cleared),
+            stored: true,
         },
         AttachmentInfo {
             view: 31,
             resolve: Some(32),
             clear: None,
+            stored: false,
         },
     ];
     let depth_attachment = AttachmentInfo {
         view: 33,
         resolve: None,
         clear: Some(depth),
+        stored: false,
     };
     assert_eq!(
         encoded(|e| e.cmd_begin_rendering(

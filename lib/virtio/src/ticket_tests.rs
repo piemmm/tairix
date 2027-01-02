@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use super::*;
@@ -131,6 +132,77 @@ fn a_wait_ends_on_its_own_answers_and_leaves_the_rest_out() {
     );
     assert_eq!(q.retire(held), Err(DriverError::Busy));
     assert_eq!(q.out(), 1);
+}
+
+#[test]
+fn a_wait_outlasts_an_answer_to_another_request_without_spinning() {
+    let host = MockHost::new();
+    let t = device(&host, 8).into_shared();
+    host.attach(&t);
+    let mut transport = Rc::clone(&t);
+    let mut q = queue(&mut t.borrow_mut(), &host, 8);
+    let slabs = Slabs::new(&host, &[1, 2]);
+    let held = q.publish(&slabs.request(0)).expect("published");
+    q.kick(&mut transport);
+    // The device takes the second only once it is waited for.
+    t.borrow_mut().set_synchronous_notify(false);
+    let wanted = q.publish(&slabs.request(1)).expect("published");
+    q.kick(&mut transport);
+    t.borrow_mut()
+        .answer_held(0, 0, |chain| answer_with(chain, 1))
+        .expect("held");
+    assert_eq!(q.wait(&mut transport, &host, &[wanted], 1_000), Ok(()));
+    assert_eq!(q.answer(held), Ok(Some(1)));
+    assert_eq!(
+        host.notify_log().len(),
+        2,
+        "one wake for the other's answer, and one for its own"
+    );
+}
+
+/// A device that keeps what it was given ends the wait for it, as one that is
+/// silent does. Regression: the test's device woke that wait for nothing for
+/// ever, so a driver waiting on such a one hung its test.
+#[test]
+fn a_wait_for_what_the_device_keeps_spends_its_budget() {
+    let host = MockHost::new();
+    let t = device(&host, 8).into_shared();
+    host.attach(&t);
+    let mut transport = Rc::clone(&t);
+    let mut q = queue(&mut t.borrow_mut(), &host, 8);
+    t.borrow_mut().set_synchronous_notify(false);
+    let slabs = Slabs::new(&host, &[1]);
+    let kept = q.publish(&slabs.request(0)).expect("published");
+    q.kick(&mut transport);
+    assert_eq!(
+        q.wait(&mut transport, &host, &[kept], 1_000),
+        Err(DriverError::DeviceOffline)
+    );
+    assert_eq!(host.now_ns(), 1_000);
+    assert_eq!(t.borrow().held(0), 1);
+}
+
+#[test]
+fn an_answer_posted_as_a_wait_acknowledges_its_own_is_taken_by_it() {
+    let host = MockHost::new();
+    let t = device(&host, 8).into_shared();
+    let mut transport = Rc::clone(&t);
+    let mut q = queue(&mut t.borrow_mut(), &host, 8);
+    let slabs = Slabs::new(&host, &[1, 2]);
+    let late = q.publish(&slabs.request(0)).expect("published");
+    let own = q.publish(&slabs.request(1)).expect("published");
+    q.kick(&mut transport);
+    t.borrow_mut().before_next_ack(Box::new(|device| {
+        device
+            .answer_held(0, 0, |chain| answer_with(chain, 1))
+            .expect("held");
+    }));
+    assert_eq!(q.wait(&mut transport, &host, &[own], 1_000), Ok(()));
+    assert!(
+        !t.borrow().is_raised(),
+        "no interrupt is left to tell of it"
+    );
+    assert_eq!(q.answer(late), Ok(Some(1)));
 }
 
 #[test]

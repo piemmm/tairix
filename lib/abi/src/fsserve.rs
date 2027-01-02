@@ -1096,7 +1096,7 @@ pub fn encode_reply(
     let answer = match result {
         Ok(answer) => answer,
         Err(err) => {
-            w.i32(err.as_i32())?;
+            w.i32(error_code(err))?;
             return Ok(w.written());
         }
     };
@@ -1211,7 +1211,7 @@ impl<'a> DirReply<'a> {
         let (tag, err) = match end {
             DirEnd::More => (0, 0),
             DirEnd::Ended => (1, 0),
-            DirEnd::Failed(err) => (2, err.as_i32()),
+            DirEnd::Failed(err) => (2, error_code(err)),
         };
         self.w.patch_u8(3, state.bits());
         self.w.patch_u16(REPLY_HEAD_LEN, self.count);
@@ -1389,7 +1389,7 @@ impl ServeFrame {
             }
             Self::Refuse(err) => {
                 out[2] = SERVE_KIND_REFUSE;
-                put_i32(&mut out, 4, err.as_i32());
+                put_i32(&mut out, 4, error_code(err));
             }
         }
         out
@@ -1613,9 +1613,22 @@ fn option_u64(r: &mut Reader<'_>) -> Result<Option<u64>, Errno> {
     }
 }
 
-/// A status code: a [`DriverError`], never a success spelt as one.
+/// The status code of `err`. That a caller was ended is the kernel's alone to
+/// say, so a driver interrupted itself answers a fault of its own.
+const fn error_code(err: DriverError) -> i32 {
+    match err {
+        DriverError::Interrupted => DriverError::DeviceFault.as_i32(),
+        err => err.as_i32(),
+    }
+}
+
+/// A status code: a [`DriverError`] a driver may answer, never a success spelt
+/// as one.
 fn driver_error(code: i32) -> Result<DriverError, Errno> {
-    DriverError::from_i32(code).map_err(|_| Errno::OutOfRange)
+    match DriverError::from_i32(code) {
+        Ok(err) if error_code(err) == code => Ok(err),
+        _ => Err(Errno::OutOfRange),
+    }
 }
 
 const fn unpinned_code(left: Unpinned) -> u8 {

@@ -4,7 +4,7 @@ wintersun — cerdded byd a gynhyrchir yn weithdrefnol
 
 ## SYNOPSIS
 
-`wintersun [--seed SEED | --reference-scene]`
+`wintersun [--seed SEED | --reference-scene | --time]`
 
 ## DESCRIPTION
 
@@ -58,8 +58,10 @@ eiliadau yn hytrach na fframiau unigol, felly nid yw eiliad o waith arall ar y
 peiriant yn costio dim ac nid yw ffenestr fwy yn ei yrru i'w symlaf, ac nid yw
 byth yn darlunio ffigurau'n rhy fach i'w darllen.
 
-Mae ffenestr sy'n fwy nag y gall y rendrwr meddalwedd ei llenwi yn cael ei
-darlunio ar hyd at 2560×1440 ac yna ei graddio i fyny i'r ffenestr.
+Os oes gan y peiriant GPU a all ddarlunio'r gêm, y GPU sy'n ei darlunio, ar
+gydraniad llawn y ffenestr. Fel arall, y prosesydd sy'n gwneud hynny, a chaiff
+ffenestr sy'n fwy na 2560×1440 ei darlunio ar hyd at y maint hwnnw a'i graddio i
+fyny.
 
 ## OPTIONS
 
@@ -68,10 +70,20 @@ darlunio ar hyd at 2560×1440 ac yna ei graddio i fyny i'r ffenestr.
   i 18446744073709551615. Hebddo mae'r gêm yn tynnu hedyn newydd ac yn ei adrodd
   ar y ffrwd wybodaeth safonol, disgrifydd 3, fel y gellir agor yr un byd eto.
   Nid gyda `--reference-scene`, sy'n un byd sefydlog.
-- `--reference-scene` — lluniadu'r olygfa gyfeirio sefydlog a'i chadw'n
-  llonydd: un byd, yr un cymeriadau a'r un eiliad, yr un fath ar bob peiriant,
-  fel y gellir cymharu llun o'r ffenestr ag un a luniwyd yn rhywle arall. Mae
-  `F11` ac `Esc` yn dal i newid maint y ffenestr; nid oes dim arall yn symud.
+- `--reference-scene` — lluniadu'r olygfa gyfeirio sefydlog a'i chadw'n llonydd:
+  un byd, yr un cymeriadau a'r un eiliad, yr un fath ar bob peiriant, fel y
+  gellir cymharu llun o'r ffenestr ag un a luniadwyd yn rhywle arall. Mae dau
+  lun a luniadodd y prosesydd yn union yr un fath; mae un a luniadodd GPU fymryn
+  yn wahanol ar hyd ymylon siapiau. Mae `F11` ac `Esc` yn dal i newid maint y
+  ffenestr; nid oes dim arall yn symud.
+- `--time` — heb agor ffenestr, mesur faint o amser y mae'n ei gymryd i luniadu
+  ffrâm o'r olygfa gyfeirio: gyda phob GPU a all ei lluniadu, yna gyda'r
+  prosesydd, ar 1280×720 ac ar 1920×1080, fel y mae'r gêm yn ei dangos wrth
+  agor, a hefyd ar hyd y tir cyn belled ag y gellir ei weld. Ar gyfer pob
+  mesuriad mae'r gêm yn argraffu canolrif amserau'r fframiau a'r amser hiraf, ac
+  yn ysgrifennu'r un peth i log y system, felly gellir copïo canlyniad oddi yno.
+  Nid oes amser anghywir: diben yr amserau yw cymharu un peiriant ag un arall.
+  Nid gyda `--seed` na `--reference-scene`.
 
 ## EXIT STATUS
 

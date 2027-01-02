@@ -25,24 +25,21 @@ use core::f64::consts::{FRAC_PI_2, PI, TAU};
 use core::ops::Range;
 
 use tairix_parallel::JobRunner;
-use tairix_util::{fallible, mathf};
+use tairix_util::{earth, fallible, mathf};
 
 use crate::refraction::{refractivity, Refraction};
 use crate::vector::{cell_of, real, single, singles, Vec3};
 
 /// The Earth's radius, and the top of its atmosphere, in kilometres.
-pub(crate) const GROUND: f64 = 6360.0;
+pub(crate) const GROUND: f64 = earth::RADIUS;
 pub(crate) const TOP: f64 = 6460.0;
 /// The atmosphere's depth.
 const DEPTH: f64 = TOP - GROUND;
 
-/// The red, green and blue channels' wavelengths, in micrometres: those the
-/// scattering below is measured at.
+/// The red, green and blue channels' wavelengths, in micrometres: those what the
+/// air does to light ([`earth`]) is measured at.
 pub(crate) const WAVELENGTHS: [f64; 3] = [0.680, 0.550, 0.440];
 
-/// Rayleigh scattering at sea level, per kilometre, and its scale height.
-const RAYLEIGH: Vec3 = Vec3::new(5.802e-3, 13.558e-3, 33.1e-3);
-const RAYLEIGH_HEIGHT: f64 = 8.0;
 /// A layer of aerosol as measured: its floor and ceiling above the sea, in
 /// kilometres; the height over which its extinction falls by `e` above its
 /// floor; its extinction at 0.55 µm at its floor, per kilometre; its
@@ -104,9 +101,6 @@ const ANGSTROM_SWITCH: f64 = 0.5;
 /// Cornette–Shanks parameter that scatters with it.
 const HAZE_ASYMMETRY: f64 = 0.709;
 const MIE_G: f64 = cornette_shanks(HAZE_ASYMMETRY);
-/// Ozone's absorption at the peak of its layer, which is 30 km thick about
-/// 25 km up.
-const OZONE: Vec3 = Vec3::new(0.650e-3, 1.881e-3, 0.085e-3);
 
 /// The table sizes: the bent paths' directions and heights, the
 /// multiple-scattering table's, the sky's azimuths and elevations, and the
@@ -998,7 +992,7 @@ fn eye_radius(air: &Air) -> f64 {
 /// The air `height` kilometres up, under `haze`.
 fn medium(height: f64, haze: &Haze) -> Medium {
     let height = height.max(0.0);
-    let rayleigh = RAYLEIGH * mathf::exp(-height / RAYLEIGH_HEIGHT);
+    let rayleigh = earth::RAYLEIGH * mathf::exp(-height / earth::RAYLEIGH_HEIGHT);
     let (mut mie, mut aerosol) = (Vec3::ZERO, Vec3::ZERO);
     for (layer, extinction, scattering) in &haze.layers {
         if (layer.floor..layer.ceiling).contains(&height) {
@@ -1007,11 +1001,10 @@ fn medium(height: f64, haze: &Haze) -> Medium {
             mie += *scattering * density;
         }
     }
-    let ozone = (1.0 - (height - 25.0).abs() / 15.0).max(0.0);
     Medium {
         rayleigh,
         mie,
-        extinction: rayleigh + aerosol + OZONE * ozone,
+        extinction: rayleigh + aerosol + earth::OZONE * earth::ozone(height),
     }
 }
 

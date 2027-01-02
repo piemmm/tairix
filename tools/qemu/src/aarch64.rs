@@ -40,8 +40,7 @@ use std::process::Command;
 use tairix_fdt::Fdt;
 
 use crate::{
-    net_device_arg, netdev_arg, rtc_base_args, Board, DmaTranslation, InterruptControllers,
-    SessionKind, Spec,
+    net_device_arg, netdev_arg, rtc_base_args, Board, DmaTranslation, InterruptControllers, Spec,
 };
 
 /// Default guest RAM size in mebibytes for an aarch64 QEMU integration
@@ -214,13 +213,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
     if let Some(args) = rtc_base_args(spec) {
         argv.extend(args);
     }
-    // Headless by default (the test runner captures serial only); an
-    // interactive run instead presents QEMU's default windowed display
-    // backend so a human sees the guest's ramfb scan-out.
-    if spec.session == SessionKind::HeadlessTest {
-        argv.push("-display".into());
-        argv.push("none".into());
-    }
+    argv.extend(crate::display_backend_args(spec));
     argv.push("-serial".into());
     argv.push("stdio".into());
     // ARM semihosting is how the freestanding kernel reports PASS/FAIL.
@@ -231,10 +224,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
     argv.push(format!("{}M", spec.ram_mib()).into());
     argv.push("-smp".into());
     argv.push(spec.cpus.to_string().into());
-    if let Some(display) = spec.devices.display.device(None) {
-        argv.push("-device".into());
-        argv.push(display.into());
-    }
+    argv.extend(crate::display_device_args(spec, crate::VirtioBus::Mmio));
     // Present every virtio-mmio transport as a *modern* (virtio 1.x,
     // version 2) device, matching the riscv64 `virt` board policy.
     argv.push("-global".into());
@@ -312,7 +302,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SoundCard;
+    use crate::{SessionKind, SoundCard};
 
     /// A run and the tree it dumps resolve the model through one rule: the
     /// default offers PAN, and a board naming the baseline boots on it.
@@ -800,6 +790,26 @@ mod tests {
             .position(|a| a == "virtio-gpu-device,id=display0,xres=1024,yres=768")
             .expect("argv contains the virtio GPU");
         assert_eq!(argv[pos - 1], "-device");
+    }
+
+    /// The headless OpenGL display and the PCI function a Venus GPU needs, its
+    /// host-visible region a BAR no virtio-mmio transport carries.
+    #[test]
+    fn a_venus_gpu_is_a_function_of_the_board_s_pci_host() {
+        let mut spec = fixture_spec(1);
+        spec.devices.display = crate::Display::VirtioGpu {
+            width: 1024,
+            height: 768,
+            venus: true,
+        };
+        let argv = render(&build_argv(&spec, Path::new("/tmp/k.elf")));
+        let after = |flag: &str| {
+            let at = argv.iter().position(|a| a == flag).expect("the flag");
+            argv[at + 1].as_str()
+        };
+        assert_eq!(after("-display"), "egl-headless");
+        assert!(after("-device").starts_with("virtio-gpu-gl-pci,id=display0,xres=1024,yres=768,"));
+        assert!(!argv.iter().any(|a| a.starts_with("virtio-gpu-device")));
     }
 
     #[test]

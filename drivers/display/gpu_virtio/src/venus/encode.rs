@@ -317,6 +317,8 @@ pub(crate) struct AttachmentInfo {
     pub(crate) view: u64,
     pub(crate) resolve: Option<u64>,
     pub(crate) clear: Option<HostClear>,
+    /// Whether what it is left holding is read again.
+    pub(crate) stored: bool,
 }
 
 /// A draw's vertices and instances, as the host's direct draws name them.
@@ -330,6 +332,9 @@ pub(crate) enum DrawInfo {
     Indexed([u32; 3], i32, u32),
 }
 
+/// The bytes of a command letting an object go ([`Encoder::destroy`]).
+const DESTROY_LEN: usize = 32;
+
 /// Commands, encoded one after another.
 #[derive(Default)]
 pub(crate) struct Encoder {
@@ -337,9 +342,23 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
+    /// Room for the commands letting `objects` objects go, which then take no
+    /// more.
+    pub(crate) fn to_let_go(objects: usize) -> Result<Self, DriverError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(objects.saturating_mul(DESTROY_LEN))
+            .map_err(|_| DriverError::OutOfMemory)?;
+        Ok(Self { bytes })
+    }
+
     /// What has been encoded.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 
     /// Let go of what has been encoded, keeping its room.
@@ -698,13 +717,6 @@ impl Encoder {
         self.u64(memory)
     }
 
-    pub(crate) fn free_memory(&mut self, device: u64, memory: u64) -> Result<(), DriverError> {
-        self.command(Command::FreeMemory, false)?;
-        self.u64(device)?;
-        self.u64(memory)?;
-        self.null()
-    }
-
     /// The buffer `buffer` of `size` bytes, made for `usage`, used by its
     /// `sharing` families.
     pub(crate) fn create_buffer(
@@ -725,13 +737,6 @@ impl Encoder {
         self.null()?;
         self.present()?;
         self.u64(buffer)
-    }
-
-    pub(crate) fn destroy_buffer(&mut self, device: u64, buffer: u64) -> Result<(), DriverError> {
-        self.command(Command::DestroyBuffer, false)?;
-        self.u64(device)?;
-        self.u64(buffer)?;
-        self.null()
     }
 
     pub(crate) fn get_buffer_memory_requirements2(
@@ -1574,7 +1579,8 @@ impl Encoder {
         self.structure(Structure::ImageFormatProperties2)
     }
 
-    /// Let go of the object `id` the destroying command `command` names.
+    /// Let go of the object `id`, as `command` does: a destroying command, or
+    /// the one freeing memory.
     pub(crate) fn destroy(
         &mut self,
         command: Command,
@@ -1866,7 +1872,7 @@ impl Encoder {
     }
 
     /// Begin rendering into `colour`, `depth` and `stencil` within `area`,
-    /// every attachment in the general layout and stored.
+    /// every attachment in the general layout.
     pub(crate) fn cmd_begin_rendering(
         &mut self,
         commands: u64,
@@ -1916,8 +1922,7 @@ impl Encoder {
             self.i32(image::UNDEFINED)?;
         }
         self.i32(i32::from(attachment.clear.is_some()))?;
-        // Stored.
-        self.i32(0)?;
+        self.i32(i32::from(!attachment.stored))?;
         match attachment.clear.unwrap_or(HostClear::Colour(0, [0; 4])) {
             HostClear::Colour(kind, bits) => {
                 self.u32(0)?;

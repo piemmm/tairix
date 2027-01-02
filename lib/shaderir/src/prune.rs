@@ -4,19 +4,21 @@
 //! A word is live where a kept output, an effect or the way its lanes go reads
 //! it. Copies, and loads and stores of a lane's own memory through a constant
 //! pointer, carry liveness word for word, so one member of a structure kept
-//! keeps no other; any other instruction making a live word makes every word
-//! it reads live. An instruction kept is kept whole, so a word of it that
-//! nothing live reads may be read from where nothing is left writing it. The
-//! blocks and how they branch are left as they were.
+//! keeps no other, and are cut to the words that are live; any other
+//! instruction making a live word makes every word it reads live, and is kept
+//! whole. So nothing kept reads a word nothing is left writing. An image is
+//! told which of its answer's words are live. The blocks and how they branch
+//! are left as they were.
 
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use tairix_collections::BitVec;
+use tairix_codegen::moves::Move;
+use tairix_collections::{BitVec, RadixTree};
 
 use crate::bounded::{next_index, push};
 use crate::ir::{
-    virtual_index, Atomic, Carries, ImageOp, Inst, Order, Parts, Plan, Port, Reg, Root, Shader,
+    virtual_index, Atomic, Block, Carries, ImageOp, Inst, Order, Plan, Port, Reg, Root, Shader,
     Term, POINTER_WORDS, VIRTUAL,
 };
 use crate::lower::MAX_PROGRAM_INSTRUCTIONS;
@@ -40,35 +42,19 @@ impl Shader {
     pub fn keep_outputs(&mut self, mut keep: impl FnMut(Carries) -> bool) -> Result<(), Fault> {
         let outputs = core::mem::take(&mut self.outputs);
         self.outputs = narrowed(&outputs, |carries, _| keep(carries))?;
-        let mut steps = core::mem::take(&mut self.steps);
-        let mut images = core::mem::take(&mut self.images);
-        let parts = Parts {
-            steps: &mut steps,
-            images: &mut images,
-            plans: &self.plans,
-        };
-        let live = Live::of(self, parts);
-        self.steps = steps;
-        self.images = images;
-        let Some(live) = live? else {
+        let Some(live) = Live::of(self)? else {
             return Ok(());
         };
         self.cut(&live)
     }
 
-    /// The instructions and copies making a word `live` holds kept, and the
-    /// inputs and built-ins read.
+    /// The instructions and copies making a word `live` holds kept, what only
+    /// moves words cut to those, and the inputs and built-ins read.
     fn cut(&mut self, live: &Live) -> Result<(), Fault> {
-        let mut at = 0usize;
-        for block in &mut self.blocks {
-            block.insts.retain(|_| {
-                at += 1;
-                live.insts.get(at - 1) == Some(true)
-            });
-            for edge in block.term.edges_mut() {
-                edge.copies.retain(|copy| live.any(copy.to, copy.words));
-            }
-        }
+        let mut blocks = core::mem::take(&mut self.blocks);
+        let cut = self.cut_blocks(&mut blocks, live);
+        self.blocks = blocks;
+        cut?;
         let inputs = core::mem::take(&mut self.inputs);
         self.inputs = narrowed(&inputs, |_, words| live.any_held(words))?;
         let private_words = self.private_words;
@@ -76,6 +62,134 @@ impl Shader {
             held_words(private_words, given.root).is_none_or(|words| live.any_held(words))
         });
         Ok(())
+    }
+
+    fn cut_blocks(&mut self, blocks: &mut [Block], live: &Live) -> Result<(), Fault> {
+        let mut plans = RadixTree::new();
+        let (mut at, mut insts, mut copies) = (0usize, 0usize, 0usize);
+        for block in blocks {
+            let mut kept = Vec::new();
+            for inst in core::mem::take(&mut block.insts) {
+                if live.insts.get(at) == Some(true) {
+                    self.cut_inst(inst, live, &mut plans, |inst| {
+                        push(&mut kept, inst, MAX_PROGRAM_INSTRUCTIONS - insts)
+                    })?;
+                }
+                at += 1;
+            }
+            insts += kept.len();
+            block.insts = kept;
+            for edge in block.term.edges_mut() {
+                let mut kept = Vec::new();
+                for copy in core::mem::take(&mut edge.copies) {
+                    for (from, words) in live.runs(copy.to, copy.words)? {
+                        let copy = Move {
+                            from: copy.from.at(from),
+                            to: copy.to.at(from),
+                            words,
+                        };
+                        push(&mut kept, copy, MAX_PROGRAM_INSTRUCTIONS - copies)?;
+                    }
+                }
+                copies += kept.len();
+                edge.copies = kept;
+            }
+        }
+        Ok(())
+    }
+
+    /// What of `inst`, which is kept, makes live words, given to `out`: a run of
+    /// them at a time where it only moves words, by a plan of `plans`'s where it
+    /// takes one, each found again by how many it moves.
+    fn cut_inst(
+        &mut self,
+        inst: Inst,
+        live: &Live,
+        plans: &mut RadixTree<u32>,
+        mut out: impl FnMut(Inst) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
+        match (inst, self.moved(&inst)?) {
+            (Inst::Copy { dst, src, words }, _) => {
+                for (from, words) in live.runs(dst, words)? {
+                    let (dst, src) = (dst.at(from), src.at(from));
+                    out(Inst::Copy { dst, src, words })?;
+                }
+                Ok(())
+            }
+            (Inst::Zero { dst, words }, _) => {
+                for (from, words) in live.runs(dst, words)? {
+                    let dst = dst.at(from);
+                    out(Inst::Zero { dst, words })?;
+                }
+                Ok(())
+            }
+            (Inst::Load { dst, root, ptr, .. }, Some(held)) => {
+                for (from, words) in live.runs(dst, held.end - held.start)? {
+                    out(Inst::Load {
+                        dst: dst.at(from),
+                        root: past(root, from),
+                        ptr,
+                        plan: self.moving(words, plans)?,
+                    })?;
+                }
+                Ok(())
+            }
+            (Inst::Store { src, root, ptr, .. }, Some(held)) => {
+                for (from, words) in runs(&live.held, held) {
+                    out(Inst::Store {
+                        src: src.at(from),
+                        root: past(root, from),
+                        ptr,
+                        plan: self.moving(words, plans)?,
+                    })?;
+                }
+                Ok(())
+            }
+            (Inst::Image(at), _) => {
+                let image = self.images.get_mut(at as usize).ok_or(Fault::Malformed)?;
+                let words = 0..u32::from(image.answers());
+                let read = words.filter(|&word| live.any(image.dst.at(word), 1));
+                image.wanted = read.fold(0, |wanted, word| wanted | 1 << word);
+                out(inst)
+            }
+            _ => out(inst),
+        }
+    }
+
+    /// The plan of `plans`'s moving `words` words as they are.
+    fn moving(&mut self, words: u32, plans: &mut RadixTree<u32>) -> Result<u32, Fault> {
+        if let Some(&plan) = plans.get(u64::from(words)) {
+            return Ok(plan);
+        }
+        let plan = next_index(&self.plans)?;
+        push(
+            &mut self.plans,
+            Plan::Words(words),
+            2 * MAX_PROGRAM_INSTRUCTIONS,
+        )?;
+        plans
+            .try_insert(u64::from(words), plan)
+            .map_err(|_| Fault::OutOfMemory)?;
+        Ok(plan)
+    }
+
+    /// The words of those a lane holds — its private memory's, then the lanes' shared —
+    /// that `inst`, a load or store through a constant pointer within it, moves one for
+    /// one. `None` for any other.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Malformed`] for a guarantee of lowering's found broken.
+    pub fn moved(&self, inst: &Inst) -> Result<Option<Range<u32>>, Fault> {
+        match *inst {
+            Inst::Load {
+                root, ptr, plan, ..
+            }
+            | Inst::Store {
+                root, ptr, plan, ..
+            } => self.held(root, ptr, plan),
+            _ => Ok(None),
+        }
     }
 
     /// The held words a load or store of `plan` through `ptr` moves one for
@@ -104,6 +218,21 @@ impl Shader {
             .checked_add(offset / 4)
             .and_then(|first| Some(first..first.checked_add(words)?));
         Ok(held.filter(|held| held.end <= all.end))
+    }
+}
+
+/// `root` from its `from`th word on, which a pointer into it then lies as far past.
+fn past(root: Root, from: u32) -> Root {
+    match root {
+        Root::Private { first, words } => Root::Private {
+            first: first + from,
+            words: words - from,
+        },
+        Root::Shared { first, words } => Root::Shared {
+            first: first + from,
+            words: words - from,
+        },
+        Root::Workgroup { .. } | Root::Binding(_) | Root::PushConstants => root,
     }
 }
 
@@ -210,9 +339,9 @@ struct Live {
 impl Live {
     /// The words live once `shader`'s outputs are as they are, or `None` where
     /// finding them would take more than its bound of work.
-    fn of(shader: &Shader, parts: Parts<'_>) -> Result<Option<Self>, Fault> {
+    fn of(shader: &Shader) -> Result<Option<Self>, Fault> {
         let memory = |_| Fault::OutOfMemory;
-        let words = shader.virtuals.last().map_or(0, |v| v.first + v.words);
+        let words = shader.virtual_words();
         let held = shader
             .private_words
             .checked_add(shader.shared_words)
@@ -220,7 +349,6 @@ impl Live {
         let insts = shader.blocks.iter().map(|block| block.insts.len()).sum();
         let mut walk = Walk {
             shader,
-            parts,
             live: Self {
                 registers: BitVec::try_with_len(words as usize, false).map_err(memory)?,
                 held: BitVec::try_with_len(held as usize, false).map_err(memory)?,
@@ -248,16 +376,12 @@ impl Live {
         any_in(&self.registers, first..first.saturating_add(words))
     }
 
-    /// `words` words of `reg` live, each run newly so pending.
-    fn words(&mut self, pending: &mut Vec<Range<u32>>, reg: Reg, words: u32) -> Result<(), Fault> {
-        if reg.is_constant() || words == 0 {
-            return Ok(());
-        }
+    /// The live runs of `reg`'s `words` words: how far into them each starts, and
+    /// its words.
+    fn runs(&self, reg: Reg, words: u32) -> Result<impl Iterator<Item = (u32, u32)> + '_, Fault> {
         let first = virtual_word(reg)?;
         let end = first.checked_add(words).ok_or(Fault::Malformed)?;
-        mark(&mut self.registers, first..end, |run| {
-            push(pending, run, MAX_PROGRAM_INSTRUCTIONS)
-        })
+        Ok(runs(&self.registers, first..end))
     }
 
     /// Whether any of the held `words` is live.
@@ -270,6 +394,34 @@ impl Live {
 fn any_in(bits: &BitVec, range: Range<u32>) -> bool {
     bits.next_one(range.start as usize)
         .is_some_and(|at| at < range.end as usize)
+}
+
+/// The runs of `range`'s bits set in `bits`: how far into it each starts, and its
+/// length.
+fn runs(bits: &BitVec, range: Range<u32>) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let mut at = range.start;
+    core::iter::from_fn(move || {
+        let bit = |at: Option<usize>| at.and_then(|at| u32::try_from(at).ok());
+        let first = bit(bits.next_one(at as usize)).filter(|&first| first < range.end)?;
+        at = bit(bits.next_zero(first as usize)).map_or(range.end, |at| at.min(range.end));
+        Some((first - range.start, at - first))
+    })
+}
+
+/// `words` words of `reg` set in `registers`, each run newly so pending.
+fn read(
+    registers: &mut BitVec,
+    pending: &mut Vec<Range<u32>>,
+    (reg, words): (Reg, u32),
+) -> Result<(), Fault> {
+    if reg.is_constant() || words == 0 {
+        return Ok(());
+    }
+    let first = virtual_word(reg)?;
+    let end = first.checked_add(words).ok_or(Fault::Malformed)?;
+    mark(registers, first..end, |run| {
+        push(pending, run, MAX_PROGRAM_INSTRUCTIONS)
+    })
 }
 
 /// `reg`'s place among the virtual words.
@@ -302,9 +454,8 @@ fn mark(
 }
 
 /// The walk back from what is live to what makes it.
-struct Walk<'s, 'p> {
+struct Walk<'s> {
     shader: &'s Shader,
-    parts: Parts<'p>,
     live: Live,
     /// Every definition, a virtual register's together, from `first[v]` to
     /// `first[v + 1]`.
@@ -317,7 +468,7 @@ struct Walk<'s, 'p> {
     visits: usize,
 }
 
-impl Walk<'_, '_> {
+impl Walk<'_> {
     /// Every definition listed by the virtual register it writes, and every
     /// store to a lane's own memory.
     fn define(&mut self) -> Result<(), Fault> {
@@ -344,10 +495,9 @@ impl Walk<'_, '_> {
             for (index, inst) in (0u32..).zip(&body.insts) {
                 let writer = Writer::Inst { at, block, index };
                 let mut failed = None;
-                let mut inst = *inst;
-                inst.visit(&mut self.parts, &mut |reg, named| {
+                inst.names(shader.beside(), &mut |reg, named| {
                     if named.written && failed.is_none() {
-                        failed = list(*reg, named.words, writer).err();
+                        failed = list(reg, named.words, writer).err();
                     }
                 });
                 if let Some(fault) = failed {
@@ -358,7 +508,7 @@ impl Walk<'_, '_> {
                     root,
                     ptr,
                     plan,
-                } = inst
+                } = *inst
                 {
                     if let Some(all) = held_words(shader.private_words, root) {
                         let exact = shader.held(root, ptr, plan)?;
@@ -409,8 +559,7 @@ impl Walk<'_, '_> {
                 let effect = match *inst {
                     Inst::Store { root, .. } => held_words(shader.private_words, root).is_none(),
                     Inst::Atomic { op, order, .. } => op != Atomic::Load || order != Order::Relaxed,
-                    Inst::Image(image) => self
-                        .parts
+                    Inst::Image(image) => shader
                         .images
                         .get(image as usize)
                         .is_some_and(|image| matches!(image.op, ImageOp::Write { .. })),
@@ -512,14 +661,10 @@ impl Walk<'_, '_> {
                 self.words(ptr, POINTER_WORDS)?;
                 continue;
             }
-            let mut at = store.held.start as usize;
-            let end = store.held.end as usize;
-            while let Some(first) = self.live.held.next_one(at).filter(|&first| first < end) {
-                let past = self.live.held.next_zero(first).unwrap_or(end).min(end);
-                let from = first - store.held.start as usize;
-                let narrow = |at: usize| u32::try_from(at).map_err(|_| Fault::Budget);
-                self.words(store.src.at(narrow(from)?), narrow(past - first)?)?;
-                at = past;
+            let (live, pending) = (&mut self.live, &mut self.pending);
+            for (from, words) in runs(&live.held, store.held.clone()) {
+                let of = (store.src.at(from), words);
+                read(&mut live.registers, pending, of)?;
             }
         }
         self.stores = stores;
@@ -527,15 +672,15 @@ impl Walk<'_, '_> {
     }
 
     /// The instruction numbered `at` kept, and every word it reads live.
-    fn keep(&mut self, at: u32, mut inst: Inst) -> Result<(), Fault> {
+    fn keep(&mut self, at: u32, inst: Inst) -> Result<(), Fault> {
         if self.live.insts.set(at as usize, true) != Some(false) {
             return Ok(());
         }
-        let (live, pending) = (&mut self.live, &mut self.pending);
+        let (registers, pending) = (&mut self.live.registers, &mut self.pending);
         let mut failed = None;
-        inst.visit(&mut self.parts, &mut |reg, named| {
+        inst.names(self.shader.beside(), &mut |reg, named| {
             if !named.written && failed.is_none() {
-                failed = live.words(pending, *reg, named.words).err();
+                failed = read(registers, pending, (reg, named.words)).err();
             }
         });
         failed.map_or(Ok(()), Err)
@@ -543,7 +688,7 @@ impl Walk<'_, '_> {
 
     /// `words` words of `reg` live.
     fn words(&mut self, reg: Reg, words: u32) -> Result<(), Fault> {
-        self.live.words(&mut self.pending, reg, words)
+        read(&mut self.live.registers, &mut self.pending, (reg, words))
     }
 
     /// The held `words` live.

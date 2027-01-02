@@ -73,10 +73,7 @@ impl Asking {
             BuiltIn::SUBGROUP_LOCAL_INVOCATION_ID,
         )?;
         b.decorate(place, Decoration::FLAT, &[])?;
-        let block = b.structure(&[uint])?;
-        b.decorate(block, Decoration::BLOCK, &[])?;
-        b.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
-        let held = b.pointer(StorageClass::PUSH_CONSTANT, block)?;
+        let pushed = b.pushed(&[uint])?;
         let asking = Self {
             uint,
             boolean: b.boolean()?,
@@ -84,7 +81,7 @@ impl Asking {
             ballot: b.vector(uint, 4)?,
             subgroup: b.uint(Scope::SUBGROUP.0)?,
             place,
-            pushed: b.variable(held, StorageClass::PUSH_CONSTANT)?,
+            pushed,
             word: b.pointer(StorageClass::PUSH_CONSTANT, uint)?,
         };
         Ok((b, asking))

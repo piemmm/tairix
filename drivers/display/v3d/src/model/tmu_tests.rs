@@ -662,6 +662,41 @@ fn a_four_sample_image_is_fetched_at_its_doubled_size() {
     }
 }
 
+/// A lookup returns each channel as the half its single rounds to, two a word,
+/// and only the words it is asked for: of an integer, whose channels are no
+/// singles, none.
+#[test]
+fn a_lookup_returns_its_channels_as_halves_two_a_word() {
+    let texels: Vec<u32> = (0..16u32).map(|k| k.wrapping_mul(0x9e37_79b9)).collect();
+    let mut placed = plane(Format::Rgba8Unorm, 4, 4, &texels);
+    let (s, t) = (lanes(|lane| index(lane % 4)), lanes(|lane| index(lane / 4)));
+    let mut fetched = |returned, second| {
+        Call::new(&[p0(returned), second])
+            .with(Coordinate::T, t)
+            .run(&mut placed.memory, Issue::Fetch, s)
+    };
+    let singles = fetched(0xf, P1_FETCHED).expect("fetched");
+    let half = |channel: usize, lane: usize| {
+        u32::from(mathf::to_half(f32::from_bits(singles[channel][lane])))
+    };
+    for (returned, pairs) in [(0b11, &[0, 1][..]), (0b01, &[0]), (0b10, &[1])] {
+        let words = fetched(returned, PER_PIXEL).expect("fetched");
+        assert_eq!(words.len(), pairs.len());
+        for (word, &pair) in words.iter().zip(pairs) {
+            for (lane, &held) in word.iter().enumerate() {
+                let two = half(2 * pair, lane) | half(2 * pair + 1, lane) << 16;
+                assert_eq!(held, two, "lane {lane} of {returned:b}");
+            }
+        }
+    }
+    let mut integer = plane(Format::R32Uint, 1, 1, &[7]);
+    let call = Call::new(&[p0(1), PER_PIXEL]).with(Coordinate::T, splat(0));
+    assert_eq!(
+        call.run(&mut integer.memory, Issue::Fetch, splat(0)),
+        Err(Fault::Texel(0))
+    );
+}
+
 /// A texel buffer's row is fetched past the width field, its height field
 /// holding the high bits; a sample, which reads the width field alone, finds
 /// no row so wide.
@@ -686,7 +721,7 @@ fn a_texel_buffer_is_fetched_past_its_width_field() {
         .expect("fetched");
     assert_eq!(words[0][0], 0x5a);
     let past = Call::new(&[p0(1), P1_FETCHED]).run(&mut memory, Issue::Fetch, splat(elements));
-    assert_eq!(past, Err(Fault::Lookup(0)));
+    assert_eq!(past, Err(Fault::Texel(0)));
     put_words(
         &mut memory,
         SAMPLER,
@@ -697,7 +732,7 @@ fn a_texel_buffer_is_fetched_past_its_width_field() {
     let sampled = Call::new(&[p0(1), P1_SAMPLED])
         .with(Coordinate::B, splat(f(0.0)))
         .run(&mut memory, Issue::Level, splat(f(0.5)));
-    assert_eq!(sampled, Err(Fault::Lookup(0)));
+    assert_eq!(sampled, Err(Fault::Texel(0)));
 }
 
 /// A texel written takes its own bytes from the data words and leaves every
@@ -1380,7 +1415,7 @@ fn a_comparison_filters_what_each_texel_s_depth_passes() {
             .with(Coordinate::B, splat(f(0.0)))
             .with(Coordinate::Dref, splat(f(outside)))
             .run(&mut short.memory, Issue::Level, splat(f(0.5)));
-        assert_eq!(answered, Err(Fault::Lookup(0)), "{outside}");
+        assert_eq!(answered, Err(Fault::Texel(0)), "{outside}");
     }
     // A 4.2 compares a 16-bit 59102 as 59102 / 65536, so a reference just
     // under the half code below its own depth fails, as the Pi's answered.
@@ -1570,7 +1605,12 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
         .is_ok());
     let undefined: Vec<(&str, Call, Issue, u32)> = vec![
         ("no configuration", fetch(&[]), Issue::Fetch, 0),
-        ("16-bit returns", fetch(&[p0(1)]), Issue::Fetch, 0),
+        (
+            "halves past two words",
+            fetch(&[p0(0b100), PER_PIXEL]),
+            Issue::Fetch,
+            0,
+        ),
         (
             "no words returned",
             fetch(&[p0(0), P1_FETCHED]),
@@ -1815,12 +1855,26 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
             0,
         ),
     ];
+    // Each a lookup the TMU runs, of what this texture does not hold.
+    let past = [
+        "a fetch past the width",
+        "a fetch before the first texel",
+        "a fetch past the height",
+        "a fetch past the levels",
+        "a fetch past the layers",
+        "a reference to no depth",
+        "an offset word's high bits",
+        "a write of too many words",
+        "a write past the texture",
+    ];
     for (why, call, kind, s) in undefined {
-        assert_eq!(
-            call.run(&mut placed.memory, kind, splat(s)),
-            Err(Fault::Lookup(0)),
-            "{why}"
-        );
+        let fault = if past.contains(&why) {
+            Fault::Texel(0)
+        } else {
+            Fault::Lookup(0)
+        };
+        let ran = call.run(&mut placed.memory, kind, splat(s));
+        assert_eq!(ran, Err(fault), "{why}");
     }
     let set = |sampler: &SamplerDesc| {
         let mut memory = placed.memory.clone();
@@ -1835,7 +1889,7 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
     let unnormalised = sample(&[p0(1), P1_SAMPLED | UNNORMALIZED]);
     assert_eq!(
         unnormalised.run(&mut repeat, Issue::Level, splat(f(0.5))),
-        Err(Fault::Lookup(0)),
+        Err(Fault::Texel(0)),
         "unnormalised coordinates repeating"
     );
     let mut comparing = set(&SamplerDesc {
@@ -1844,7 +1898,7 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
     });
     assert_eq!(
         sample(&sampled).run(&mut comparing, Issue::Level, splat(f(0.5))),
-        Err(Fault::Lookup(0)),
+        Err(Fault::Texel(0)),
         "a comparison without a reference"
     );
     // A lane beside a covered one that did not write a coordinate.
@@ -1903,7 +1957,7 @@ fn a_lookup_past_its_texels_or_memory_is_a_fault() {
         .datum(splat(0));
     assert_eq!(
         short.run(&mut wide.memory, Issue::Fetch, splat(0)),
-        Err(Fault::Lookup(0))
+        Err(Fault::Texel(0))
     );
     let image = desc(Format::Rgba8UnormSrgb, ImageDimension::D2, [1, 1, 1], 1, 1);
     let mut srgb = Placed::new(image);
@@ -1914,7 +1968,7 @@ fn a_lookup_past_its_texels_or_memory_is_a_fault() {
         .datum(splat(0));
     assert_eq!(
         write.run(&mut srgb.memory, Issue::Fetch, splat(0)),
-        Err(Fault::Lookup(0))
+        Err(Fault::Texel(0))
     );
     let mut ints = Placed::new(desc(Format::R32Uint, ImageDimension::D2, [2, 2, 1], 2, 1));
     let range = whole(&ints.desc);
@@ -1934,13 +1988,13 @@ fn a_lookup_past_its_texels_or_memory_is_a_fault() {
     });
     assert_eq!(
         sample(0.5).run(&mut ints.memory, Issue::Level, splat(f(0.5))),
-        Err(Fault::Lookup(0)),
+        Err(Fault::Texel(0)),
         "integer levels blended"
     );
     ints.sampler(&SamplerDesc::LINEAR);
     assert_eq!(
         sample(0.0).run(&mut ints.memory, Issue::Level, splat(f(0.5))),
-        Err(Fault::Lookup(0)),
+        Err(Fault::Texel(0)),
         "integer texels blended"
     );
     let mut placed = plane(Format::R32Float, 2, 2, &[0; 4]);
@@ -1950,7 +2004,7 @@ fn a_lookup_past_its_texels_or_memory_is_a_fault() {
     stray.words[(STATE / 4) as usize + 5] |= 1 << 31;
     assert_eq!(
         fetch.run(&mut stray, Issue::Fetch, splat(0)),
-        Err(Fault::Lookup(0)),
+        Err(Fault::Texel(0)),
         "a stray bit"
     );
     let mut short_memory = placed.memory.clone();
@@ -2013,7 +2067,7 @@ fn a_state_misplacing_its_levels_is_a_fault() {
         placed.state(&wrong);
         assert_eq!(
             fetch.run(&mut placed.memory, Issue::Fetch, splat(0)),
-            Err(Fault::Lookup(0)),
+            Err(Fault::Texel(0)),
             "{wrong:?}"
         );
     }
@@ -2032,7 +2086,7 @@ fn a_state_misplacing_its_levels_is_a_fault() {
     });
     assert_eq!(
         slice.run(&mut volume.memory, Issue::Fetch, splat(0)),
-        Err(Fault::Lookup(0))
+        Err(Fault::Texel(0))
     );
 }
 

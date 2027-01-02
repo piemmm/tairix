@@ -984,6 +984,38 @@ fn a_listing_batch_replays_its_entries_and_how_it_ended() {
     }
 }
 
+/// Only the kernel ends a caller: a driver cannot say one was, as a call's status, how a
+/// listing ended or a refusal to serve, and one interrupted itself answers a fault.
+#[test]
+fn a_driver_never_says_its_caller_was_ended() {
+    let request = Request::Lookup {
+        dir: DIR,
+        name: b"name",
+    };
+    let interrupted = DriverError::Interrupted;
+    let bytes = reply_bytes(Op::Lookup, ServerState::default(), Err(interrupted));
+    assert_eq!(answered(&bytes, &request), Err(DriverError::DeviceFault));
+    let code = interrupted.as_i32().to_le_bytes();
+    let mut claimed = bytes;
+    claimed[4..8].copy_from_slice(&code);
+    assert_eq!(decode_reply(&claimed, &request), Err(Errno::OutOfRange));
+
+    let mut ended = listing(&[], DirEnd::Failed(interrupted));
+    let faulted = listing(&[], DirEnd::Failed(DriverError::DeviceFault));
+    assert_eq!(ended, faulted);
+    let at = ended.len() - code.len();
+    ended[at..].copy_from_slice(&code);
+    assert_eq!(decode_reply(&ended, &LIST), Err(Errno::OutOfRange));
+
+    let mut refused = ServeFrame::Refuse(interrupted).encode();
+    assert_eq!(
+        ServeFrame::decode(&refused),
+        Ok(ServeFrame::Refuse(DriverError::DeviceFault))
+    );
+    refused[4..8].copy_from_slice(&code);
+    assert_eq!(ServeFrame::decode(&refused), Err(Errno::OutOfRange));
+}
+
 #[test]
 fn an_empty_batch_that_claims_more_is_refused() {
     let mut out = vec![0u8; FSSERVE_REPLY_MAX];

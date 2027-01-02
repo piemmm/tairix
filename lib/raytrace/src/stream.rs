@@ -38,12 +38,12 @@
 use alloc::vec::Vec;
 use core::f64::consts::{PI, TAU};
 
+use tairix_fourier::{self as fourier, frequency, transposed, Complex, Fourier};
 use tairix_land::channel::{Section, GRAVITY};
 use tairix_noise::{noise2, smoothstep};
 use tairix_parallel::JobRunner;
 use tairix_util::{fallible, mathf};
 
-use crate::fourier::{self, frequency, transposed, Complex, Fourier};
 use crate::vector::{byte, real, share, single, tanh, whole};
 
 /// Water's surface tension over its density, in metres and seconds: past
@@ -1039,9 +1039,9 @@ impl Solving {
                             .copied()
                             .unwrap_or_default()
                             .conj();
-                        let bed = (here + there).scale(0.5);
+                        let bed = (here + there).times(0.5);
                         let sources =
-                            Complex::new(here.im - there.im, there.re - here.re).scale(0.5);
+                            Complex::new(here.im - there.im, there.re - here.re).times(0.5);
                         let k = mathf::hypot(k_along, k_across);
                         let first = Deep::at(k, layers.0 .0);
                         let second = if shared {
@@ -1517,7 +1517,7 @@ impl Deep {
         let gravity = (GRAVITY + TENSION * k * k) * k * tanh_kh;
         let denominator = Complex::new(gravity, 0.0) - omega2;
         let to_bed = Complex::new(-omega2.re * sech_kh, -omega2.im * sech_kh).over(denominator);
-        let lifted = Complex::new(-omega.im, omega.re).scale(speed * tanh_kh / k);
+        let lifted = Complex::new(-omega.im, omega.re).times(speed * tanh_kh / k);
         (to_bed, lifted.over(denominator))
     }
 }

@@ -5,7 +5,10 @@
 //!
 //! A host-visible memory type is stated only where it is coherent, since the
 //! renderer maps nothing and flushes nothing; a type of any property the seam
-//! does not name is left out, as is a heap of no bytes. The family stated
+//! does not name is left out, as is a heap of no bytes. A host the CPU reaches
+//! all of the memory of has a type stated that it does not reach, since what it
+//! reaches lies in the region the device shares, which holds a small part of what
+//! the device does. The family stated
 //! first runs transfers and dispatches, so the model refuses a draw before
 //! the backend is asked: one running graphics work too where the host has
 //! one, as no other copies or clears depth and stencil. Beside it is the
@@ -47,8 +50,9 @@ use tairix_util::mathf;
 
 use super::encode::{Chained, Sharing};
 use super::reply::{
-    HostExtensions, HostFeatures, HostFormatFeatures, HostImageLimits, HostMemory, HostProperties,
-    HostQueueFamily, HostRequirements, RobustAlignments, ASKED, MAX_CHAINED, MAX_CHAINED_MEMBERS,
+    Few, HostExtensions, HostFeatures, HostFormatFeatures, HostImageLimits, HostMemory,
+    HostProperties, HostQueueFamily, HostRequirements, RobustAlignments, ASKED, MAX_CHAINED,
+    MAX_CHAINED_MEMBERS,
 };
 use super::{
     extension, format_feature, memory, queue, Structure, API_VERSION, CORE_FEATURES,
@@ -460,6 +464,8 @@ pub(crate) struct Statement {
     /// Whether every render pipeline asks for its lines as rectangles: where
     /// the host's own lines are not strict.
     pub(crate) rectangular_lines: bool,
+    /// The most memories and samplers a device of the host's holds at a time.
+    pub(crate) few: Few,
     pub(crate) enables: Enables,
 }
 
@@ -796,6 +802,7 @@ pub(crate) fn narrow(host: &HostDevice<'_>) -> Result<Statement, DriverError> {
         format_lists: minor >= 2,
         device_requirements: minor >= 3,
         image_granularity: image_granularity(properties.limits.buffer_image_granularity)?,
+        few: properties.limits.few,
         rectangular_lines: drawing.is_some_and(|drawing| drawing.rectangular_lines.is_some()),
         enables,
     })
@@ -1105,7 +1112,9 @@ struct StatedMemory {
 }
 
 /// The heaps of no bytes left out, and the memory types the seam names over
-/// the rest.
+/// the rest: before them, where the CPU reaches every one the device reaches
+/// fastest, the first of those again as one it does not, whose memory takes no
+/// room of the region the device shares.
 fn memory_of(host_memory: &HostMemory) -> Result<StatedMemory, DriverError> {
     let mut heaps = ArrayVec::new();
     let mut heap_of = [None; MAX_MEMORY_HEAPS];
@@ -1121,21 +1130,40 @@ fn memory_of(host_memory: &HostMemory) -> Result<StatedMemory, DriverError> {
             })
             .map_err(full)?;
     }
-    let mut types = ArrayVec::new();
-    let mut host_types = ArrayVec::new();
-    for (host, kind) in host_memory.types.iter().enumerate() {
+    let mut stated: ArrayVec<(MemoryType, u32), MAX_MEMORY_TYPES> = ArrayVec::new();
+    for (host, kind) in (0u32..).zip(&host_memory.types) {
         let Some(properties) = stated_properties(kind.flags) else {
             continue;
         };
         let Some(&Some(heap)) = heap_of.get(kind.heap as usize) else {
             continue;
         };
-        types
-            .try_push(MemoryType { heap, properties })
+        stated
+            .try_push((MemoryType { heap, properties }, host))
             .map_err(full)?;
-        host_types
-            .try_push(u32::try_from(host).map_err(|_| DriverError::DeviceFault)?)
-            .map_err(full)?;
+    }
+    let own = MemoryProperties::DEVICE_LOCAL;
+    let mut fastest = stated
+        .iter()
+        .filter(|(kind, _)| kind.properties.contains(own));
+    let unreached = fastest
+        .clone()
+        .all(|(kind, _)| kind.properties.contains(MemoryProperties::HOST_VISIBLE))
+        .then(|| fastest.next())
+        .flatten()
+        .filter(|_| stated.len() < tairix_gpu::MAX_MEMORY_TYPES)
+        .map(|&(kind, host)| {
+            let kind = MemoryType {
+                properties: own,
+                ..kind
+            };
+            (kind, host)
+        });
+    let mut types = ArrayVec::new();
+    let mut host_types = ArrayVec::new();
+    for (kind, host) in unreached.iter().chain(&stated) {
+        types.try_push(*kind).map_err(full)?;
+        host_types.try_push(*host).map_err(full)?;
     }
     if types.is_empty() {
         return Err(DriverError::Unsupported);

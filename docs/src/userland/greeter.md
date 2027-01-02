@@ -33,7 +33,7 @@ the intersection the loader takes cannot be wider than this list:
 |---|---|
 | `CAP_DISPLAY` | hold the seat's exclusive revocable lease, configure the display service, and switch the display off while the screen sleeps |
 | `CAP_INPUT_READ` | drain the owned seat's keyboard, pointer and touch channels |
-| `CAP_SHM` | create the double-buffered frame region and grant it to the display service, so frames never cross the IPC |
+| `CAP_SHM` | map the frames the display's driver allocated for the screen, so frames never cross the IPC |
 | `CAP_CONSOLE_WRITE` | state an abnormal exit's reason on `stderr` |
 | `CAP_LOG_EMIT` | its own audit records |
 
@@ -128,7 +128,10 @@ The screen keeps no frame of its own. What a round owes is drawn straight into
 the frame the display scans next (`Presenter::present_drawn`), together with
 whatever that frame missed while another was shown, so nothing is drawn once and
 copied after. A display still reading its last frame is shown the next once that
-latches; what changed meanwhile stays owed, the ribbon's strips among it.
+latches, and one whose device did not answer in time, or is behind, is asked
+again a frame later, then less and less often, down to once a second. Nothing is
+drawn for it before then, and what changed meanwhile stays owed, the ribbon's
+strips among it.
 
 A fade is the strength that frame is *shown* at. A display whose layers take an
 opacity (`AccelCaps::per_layer_opacity`) is told a new one at each step, and no
@@ -183,11 +186,14 @@ There is one wait set, holding the seat's input, and its timeout is the
 *next* thing that actually needs doing: the instant the clock's zone next
 turns its minute (`Zone::next_minute`, a change of offset included), the
 moment a counting-down lockout's shown second turns over, the next frame
-of a running animation or of the ribbon, or the moment the display is owed its
-sleep, whichever is nearer. Under reduced motion, with no lockout running,
-that leaves one wake a minute for the clock and the one the sleep is owed at;
-a sleeping screen has no timeout at all, arms no timer, and takes no
-interrupt. There is no poll loop and no yield.
+of a running animation or of the ribbon, the next asking of a display whose
+device did not answer, or the moment the display is owed its sleep, whichever
+is nearer. Under reduced motion, with no lockout running, that leaves one wake a
+minute for the clock and the one the sleep is owed at; a sleeping screen whose
+display took its black has no timeout at all, arms no timer, and takes no
+interrupt. With no monitor there is nobody to draw for: the screen paints and
+paces nothing, and wakes once, half an hour after the last input, to erase what
+was typed. There is no poll loop and no yield.
 
 The surface animates four things — the chooser's selection mark, the travel
 between the chooser and the secret prompt, a shake on a refusal, and the veil
@@ -339,8 +345,9 @@ belong to one user, and nobody is logged in.
   A display with no power control, or one that refuses, is left showing the
   black instead (`DISPLAY_KEPT_BLACK`). Either way the display wakes on black
   rather than on the screen it went dark over.
-- **Asleep, it costs nothing.** Nothing is presented, the ribbon does not
-  move, the clock is not kept, and the park has no timeout.
+- **Asleep, it costs nothing.** Once the display has taken the black nothing is
+  presented, the ribbon does not move, the clock is not kept, and the park has
+  no timeout.
 - **The waking gesture reaches nothing.** Every record the drain reads while
   the screen sleeps is swallowed — motion still carries the pointer, so it
   comes back where the hand put it — then the display is switched back on and
@@ -418,13 +425,13 @@ authority's own records for the same login are in its `10000..11000` range.
 `cargo test -p tairix-greeter-service` exercises everything about *what the
 screen does* behind the injected seams: a keystroke reaching a verdict, a
 refusal becoming a countdown, an empty account list, the bounded and
-malformed paging walks, the park deadline (including an untouched screen
+malformed paging walks, the park deadline (including a sleeping screen
 arming no timer), the drawn pointer and its damage, the kept surface (a move
 that changes nothing paints once in total, a paint reuses the buffer it already
 holds, and the frame it leaves is what a full repaint would have drawn), the
 composition into the display's frame — at the stride it is handed with, and
-refused untouched where it cannot hold the screen — what a busy display is owed
-once it is ready, and
+refused untouched where it cannot hold the screen — what a busy or a silent
+display is owed once it takes a frame, and
 the closing fade — that it darkens monotonically to black within its budget,
 that it ends on the clock and the budget alone so a stopped clock still lets
 the login leave, that input during it is ignored, that the pointer fades with

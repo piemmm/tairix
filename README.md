@@ -89,10 +89,12 @@ for filesystems, the feature section below.
 | Desktop paced at the output's own refresh rate | ✓ virtio-gpu | ✓ virtio-gpu · ✓ Pi 4 engine | ✓ virtio-gpu | — |
 | Full-screen window laid straight from its frame onto the screen (one copy), each present's fate reported | ✓ virtio-gpu | ✓ virtio-gpu · ✓ Pi 4 HVS | ✓ virtio-gpu | — |
 | Native display engine (mode setting, several outputs, hotplug, HDMI 2.0 scrambling) | ◐ virtio-gpu | ◐ Pi 4 HVS + HDMI | ◐ virtio-gpu | — |
-| GPU served to programs (`gpu-v1` device channel) | ✓ virtio-gpu Venus | ◐ Pi 4 V3D transfers, images, compute, drawing | ▢ | — |
+| GPU served to programs (`gpu-v1` device channel) | ✓ virtio-gpu Venus | ✓ virtio-gpu Venus · ◐ Pi 4 V3D | ▢ | — |
 | A GPU's picture written straight into the window that shows it, no CPU copying it (`plans/GPU.md` GP9.17) | — | ◐ Pi 4 V3D | — | — |
 | A full-screen GPU picture scanned from where it was drawn, in frames the display lends (`plans/GPU.md` GP9.18) | — | ◐ Pi 4 V3D + HVS | — | — |
 | Shaders a program supplies at run time (WGSL compiled in the sandbox, SPIR-V validated and guarded, held to the software device by `gpucheck --shader` and its differential corpus) | ✓ virtio-gpu Venus | ◐ Pi 4 V3D compute, drawing | ▢ | — |
+| A game's 3D view drawn by a GPU, and in software where none is served (WinterSun, `plans/GPU.md` GP7) | ▢ | ✓ virtio-gpu Venus · ◐ Pi 4 V3D | ▢ | ▢ |
+| The desktop's wallpaper as a scene flown through, a GPU drawing it while every core works its sea out, and `--time` to measure a machine by it (`daymark.app`, `plans/GPU.md` GP12) | ▢ | ✓ virtio-gpu Venus · ◐ Pi 4 V3D | ▢ | — |
 | Sandboxed font service (`fontd`, glyph rendering) | ✓ floor | ✓ store | ✓ floor | ▢ |
 | Graphical login screen (`greeter.app`) | ◐ | ◐ | ◐ | ▢ |
 | Fast user switching (concurrent desktop sessions) | ▢ | ◐ | ▢ | ▢ |

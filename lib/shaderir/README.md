@@ -13,10 +13,13 @@ lowers an admitted SPIR-V entry point into it (`plans/GPU.md` GP9.2).
   virtual registers of a varying or a uniform class, every pointer rooted and
   each access chain walked into steps, each load and store planned for its
   layout, its built-ins given or carried by ports, and each edge's phi copies
-  one parallel move. `Lanes` is the back end's word on whether the lanes it
-  runs together hold one workgroup's invocations.
+  one parallel move — and what the constants decide settled: a choice, a
+  product by one or a sum with nought made a copy, a way never taken dropped,
+  and blocks only ever run one after another made one. `Lanes` is the back end's
+  word on whether the lanes it runs together hold one workgroup's invocations.
 - `Shader::keep_outputs`: the outputs a pipeline takes kept, component by
-  component, and every other dropped with whatever only it needed.
+  component, and every other dropped with whatever only it needed, each image
+  operation left told which words of its result are read.
 - `ir`: the IR — registers, scalars, the operation families, instructions,
   blocks and edges, memory roots, steps, plans, ports and the `Shader`.
 - `bounded`: building refused past a bound and refused where memory runs out,

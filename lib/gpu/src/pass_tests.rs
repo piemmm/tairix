@@ -9,8 +9,8 @@ use tairix_spirv::{Access, Component, ImageShape, Stages};
 
 use crate::device_tests::{context, queue, submit};
 use crate::render::tests::{
-    bare, corners, floats, painting, passing, pipeline, plain, rendering, target, whole, Shape,
-    Target, FILLED, ONE_SAMPLE, VEC4,
+    bare, corners, floats, painting, passing, pipeline, plain, rendering, target, unkept, whole,
+    Shape, Target, FILLED, ONE_SAMPLE, VEC4,
 };
 use crate::{
     BindSetLayout, ClearValue, ColourAttachment, ColourTarget, CommandBuffer, CompareOp, Context,
@@ -665,6 +665,96 @@ fn a_depth_attachment_only_tested_may_be_sampled_and_one_written_may_not() {
         };
         assert_eq!(drawn, expected, "depth written: {write}");
     }
+}
+
+#[test]
+fn an_image_no_pass_keeps_is_of_no_use_but_a_pass_s() {
+    let device = rendering();
+    let context = context(&device);
+    let kept = target(&context, Format::Rgba8Unorm, (8, 8), 1);
+    let transient = crate::ImageUsage::TRANSIENT;
+    let rendered = crate::ImageUsage::COLOR_ATTACHMENT;
+    let answered = |usage| {
+        let desc = crate::ImageDesc {
+            usage,
+            ..*kept.image.desc()
+        };
+        context.image_requirements(&desc).map(drop)
+    };
+    assert_eq!(answered(transient.with(rendered)), Ok(()));
+    assert_eq!(answered(transient), Err(Error::Usage));
+    for other in [
+        crate::ImageUsage::TRANSFER_SRC,
+        crate::ImageUsage::TRANSFER_DST,
+        crate::ImageUsage::SAMPLED,
+        crate::ImageUsage::STORAGE,
+    ] {
+        for uses in [other, other.with(rendered)] {
+            assert_eq!(
+                answered(transient.with(uses)),
+                Err(Error::Usage),
+                "{uses:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pass_keeps_nothing_of_an_image_no_pass_keeps() {
+    let device = rendering();
+    let context = context(&device);
+    let unkept = |format, samples| unkept(&context, format, (8, 8), samples).view;
+    let colour = unkept(Format::Rgba8Unorm, 1);
+    let sampled = unkept(Format::Rgba8Unorm, 4);
+    let kept = target(&context, Format::Rgba8Unorm, (8, 8), 4).view;
+    let depth = unkept(Format::Depth32Float, 1);
+    let both = unkept(Format::Depth32FloatStencil8, 1);
+    let grey = Load::Clear(ClearValue::Float([0.5; 4]));
+    let far = Load::Clear(ClearValue::DepthStencil {
+        depth: 1.0,
+        stencil: 0,
+    });
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 8,
+    };
+    let passed = |colour: Option<ColourAttachment<'_>>, depth: Option<(&_, Load, Load)>| {
+        let mut commands = context.command_buffer();
+        let pass = Pass {
+            colour: colour.as_slice(),
+            depth_stencil: depth.map(|(view, depth_load, stencil_load)| DepthStencilAttachment {
+                view,
+                depth_load,
+                stencil_load,
+            }),
+            area,
+        };
+        commands
+            .render_pass(&pass, |_| Ok(()))
+            .expect("a pass recorded");
+        refusal(&context, &commands)
+    };
+    let refused = Err((Some(0), Error::Usage));
+    let on = |view, load, resolve| {
+        Some(ColourAttachment {
+            view,
+            resolve,
+            load,
+        })
+    };
+    assert_eq!(passed(on(&colour, grey, None), None), Ok(()));
+    assert_eq!(passed(on(&colour, Load::Keep, None), None), refused);
+    // Averaging into it would leave what nothing reads.
+    assert_eq!(passed(on(&kept, grey, Some(&colour)), None), refused);
+    assert_eq!(passed(on(&sampled, grey, None), None), Ok(()));
+
+    assert_eq!(passed(None, Some((&depth, far, Load::Keep))), Ok(()));
+    assert_eq!(passed(None, Some((&depth, Load::Keep, far))), refused);
+    assert_eq!(passed(None, Some((&both, far, far))), Ok(()));
+    assert_eq!(passed(None, Some((&both, Load::Keep, far))), refused);
+    assert_eq!(passed(None, Some((&both, far, Load::Keep))), refused);
 }
 
 /// An image of `format` to render or copy to, `at` bytes into its allocation with

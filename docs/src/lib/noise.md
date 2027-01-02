@@ -1,8 +1,9 @@
 # tairix-noise
 
-`lib/noise` is the procedural noise the land generator (`docs/src/lib/land.md`)
-and the ray tracer (`docs/src/lib/raytrace.md`) draw their patterns from. It
-is `no_std`, allocation-free and forbids `unsafe`.
+`lib/noise` is the procedural noise the land generator (`docs/src/lib/land.md`),
+the ray tracer (`docs/src/lib/raytrace.md`) and Daymark
+(`docs/src/userland/daymark.md`) draw their patterns from. It is `no_std`,
+allocation-free and forbids `unsafe`.
 
 - **Hashed, not tabled.** A lattice point's gradient or feature is picked by
   hashing its coordinates under the pattern's seed with `lib/mix`'s
@@ -32,6 +33,9 @@ is `no_std`, allocation-free and forbids `unsafe`.
   past half way to its cell's edge. `cells3_among` finds the nearest two
   among a sparse set of features, and skips every cell whose feature cannot
   lie nearer than the second found.
+- **Tiled.** `noise2_tiled` and `cells2_tiled` hash a lattice point by where
+  it falls in a period of cells, so what is drawn over that many cells comes
+  round again: a texture's square lies beside itself without a seam.
 - **Lattice hashes.** `hash2` is `hash3` over the layer `y = 0`, and
   `noise3`'s gradients there are `noise2`'s, so a plane field and a space's
   drawn under one seed share their draws there: they are kept apart by

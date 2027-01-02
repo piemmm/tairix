@@ -1,0 +1,19 @@
+# Signed-AppInfo manifest source for `daymark`, the desktop's default wallpaper brought to
+# life: what a GPU and every core of the machine can draw between them.
+#
+# CAP_GPU has a served GPU draw it, without which it says so and ends; CAP_SHM grants the
+# window frame region and the region its bytes cross to the GPU's driver through;
+# CAP_CONSOLE_WRITE states its refusals and, for `--time`, its times; CAP_LOG_EMIT records
+# what draws it and those times; and CAP_FS_ACCESS reads the short help in its own Help/.
+# It keeps nothing, and reads no other file.
+id = "os.tairix.daymark"
+name = "daymark"
+title = "Daymark"
+version = "0.1.0"
+kind = "application"
+purpose = "The TAIRiX lighthouse from one evening to the next, drawn live by the GPU"
+author = "The TAIRiX Project"
+capabilities = ["CAP_CONSOLE_WRITE", "CAP_SHM", "CAP_GPU", "CAP_FS_ACCESS", "CAP_LOG_EMIT"]
+library = "Graphics"
+# This bundle's own 256x256 icon master in its Resources/ (plans/ICONS.md).
+library-icon = "daymark.png"

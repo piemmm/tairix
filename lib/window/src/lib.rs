@@ -28,6 +28,9 @@
 //! * [`menu`] — an application's own menu built a row at a time, a row the
 //!   bounded menu cannot hold left out rather than the whole menu.
 //!
+//! * [`standing`] — how a window stands with the desktop: the size state it was answered
+//!   with, its extent, and whether anybody can see it.
+//!
 //! * [`docapp`] — a document application: a window per document in one
 //!   process on the icon bar. The contract its engine is driven through is
 //!   host-tested here; the host that drives it — the windows, their saves and
@@ -68,12 +71,15 @@ pub mod docapp;
 pub mod document;
 #[cfg(feature = "rt")]
 pub mod frames;
+#[cfg(all(feature = "gpu", any(test, freestanding)))]
+pub mod gpu;
 #[cfg(feature = "rt")]
 pub mod mailbox;
 pub mod menu;
 pub mod notices;
 pub mod park;
 pub mod server;
+pub mod standing;
 #[cfg(all(feature = "gpu", any(test, freestanding)))]
 pub mod swapchain;
 

@@ -9,13 +9,13 @@
 //! laid out next. A backend lowers one instruction at a time and supplies
 //! the moves, jumps and returns the driver asks for.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ir::{Cond, Function, Inst, Terminator, Type, Value};
 use crate::moves::{sequence, Move};
 use crate::regalloc::{self, Allocation, Loc, RegClass};
 use crate::uses::{Folding, Uses};
-use crate::verify::reverse_postorder;
 use crate::CompileError;
 
 /// A place in the code a jump goes to.
@@ -156,6 +156,36 @@ pub(crate) trait Backend {
     ///
     /// Why it could not be.
     fn ret(&mut self, value: Option<(Loc, Type)>, alloc: &Allocation) -> Result<(), CompileError>;
+}
+
+/// The blocks the entry reaches, each after every block that dominates it.
+pub(crate) fn reverse_postorder(func: &Function) -> Vec<usize> {
+    let count = func.blocks.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut seen = vec![false; count];
+    let mut post = Vec::with_capacity(count);
+    // An explicit stack of (block, next successor to visit).
+    let mut stack = vec![(0usize, 0usize)];
+    seen[0] = true;
+    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+        let succ = func.blocks[block].term.successors().nth(*next);
+        *next += 1;
+        match succ {
+            Some((to, _)) if to.index() < count && !seen[to.index()] => {
+                seen[to.index()] = true;
+                stack.push((to.index(), 0));
+            }
+            Some(_) => {}
+            None => {
+                post.push(block);
+                stack.pop();
+            }
+        }
+    }
+    post.reverse();
+    post
 }
 
 /// Lower `func`, verified, for `machine` through `backend`.

@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 use tairix_gpu::testing::compute::{Given, SoftwareGpu};
 use tairix_gpu::testing::draw::{Pictures, Scene, SceneCount, SceneDraw, ScenePass};
 use tairix_gpu::{
-    ClearValue, ColourMask, ColourTarget, CullMode, Format, FrontFace, Load, Multisample,
-    Rasterization, Rect, Topology, Viewport,
+    ClearValue, ColourTarget, CullMode, Format, FrontFace, Load, Multisample, Rasterization, Rect,
+    Topology, Viewport,
 };
 use tairix_spirv::{Admitted, Component};
 
@@ -70,11 +70,7 @@ pub(crate) const ONE_SAMPLE: Multisample = Multisample {
 
 /// Every channel of a target of `format` written as it is given.
 pub(crate) const fn replacing(format: Format) -> ColourTarget {
-    ColourTarget {
-        format,
-        blend: None,
-        write_mask: ColourMask::ALL,
-    }
+    ColourTarget::new(format, None)
 }
 
 /// Everything of a target `extent` pixels across and down.

@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use tairix_abi::gpu::{GPU_ATTACHED_MAX, MAX_CLIENT_ATTACHMENTS};
+use tairix_abi::gpu::{GpuOp, GpuRequest, GPU_ATTACHED_MAX, GPU_COPY_MAX, MAX_CLIENT_ATTACHMENTS};
 
 use crate::device_tests::{contents, context, device, memory};
 use crate::testing::Loopback;
@@ -146,6 +146,53 @@ fn a_served_device_copies_straight_into_and_out_of_the_region_it_maps() {
         Err(Error::OutOfRange),
         "past the attachment's end, checked before the device is asked"
     );
+}
+
+/// A copy longer than one request makes crosses as several, each byte landing where it is
+/// to, and a request for more is refused: a device's server is on none of them for long.
+#[test]
+fn a_long_copy_is_several_requests() {
+    let loopback = Loopback::new(4 * MEMORY, Arc::new(tairix_parallel::Serial), None);
+    let loopback = loopback.expect("served");
+    let device = loopback.connect(1, REGION).expect("connected");
+    let context = context(&device);
+    let len = 2 * GPU_COPY_MAX + 100;
+    let memory = memory(&context, len as u64 + 8);
+    let grant = loopback.grant(1, len + 4);
+    let bytes = vec![0; len + 4];
+    let mut attached = device.attach(Granted { grant, bytes }).expect("attached");
+    loopback.write_region(grant, 4, &counting(len));
+    drop(loopback.take_journal());
+    memory.write_from(8, &attached, (4, len)).expect("written");
+    memory.read_into(8, &mut attached, (0, len)).expect("read");
+    let held = contents(&memory);
+    assert!(held[8..] == counting(len) && held[..8] == [0; 8]);
+    let mut back = vec![0u8; len];
+    loopback.read_region(grant, 0, &mut back);
+    assert_eq!(back, counting(len));
+    let steps = loopback.take_journal();
+    let copies: Vec<_> = steps
+        .iter()
+        .filter_map(|step| {
+            let request = GpuRequest::decode(&step.frame).expect("a frame");
+            matches!(request.op, GpuOp::ReadInto | GpuOp::WriteFrom).then_some(request.op)
+        })
+        .collect();
+    assert_eq!(
+        copies,
+        [[GpuOp::WriteFrom; 3], [GpuOp::ReadInto; 3]].concat()
+    );
+    // One a byte past the memory's end crosses in no part.
+    let mut more = vec![0u8; len + 1];
+    for refused in [
+        memory.write(8, &more),
+        memory.read(8, &mut more),
+        memory.write_from(8, &attached, (3, len + 1)),
+        memory.read_into(8, &mut attached, (3, len + 1)),
+    ] {
+        assert_eq!(refused, Err(Error::OutOfRange));
+    }
+    assert!(loopback.take_journal().is_empty());
 }
 
 /// A server maps no more of a grant than the bytes an attachment names, so a

@@ -132,8 +132,14 @@ This crate owns:
 - `Canvas::fill_polygon_subpixel_occluded` / `shape::fill_occluded` /
   `mesh::Occlusion` / `mesh::DepthPlane` — the same fill hidden wherever a depth buffer holds
   something nearer than the polygon's own plane of reciprocal depth: how a
-  figure is drawn behind the ground a scene drew first. The buffer is read and
-  never written.
+  figure's shadow is drawn behind the ground a scene drew first. The buffer is read
+  and never written.
+- `Canvas::fill_pieces_subpixel` / `surface::Piece` — pieces that lie beside one
+  another filled as the one shape they make, each in its own colour and each hidden
+  as an occluded fill is, so nothing behind them shows through a pixel two share.
+- `Canvas::fill_interior_subpixel` — the pixels of a rectangle that lie wholly inside
+  several outlines between them, however those overlap, and no part of any other: what
+  two shapes that cannot be filled together are laid on where they meet.
 - `mesh` — depth-tested triangle meshes, as a GPU draws one without
   multisampling: a pixel belongs to a triangle when its centre does, by the
   converter's own crossings and tie rule, so triangles sharing an edge own

@@ -401,6 +401,28 @@ impl TerrainMesh {
         )
     }
 
+    /// The normal at vertex `(i, j)` of the surface the mesh itself is, rather
+    /// than of the finer one it stands for: across the vertices beside it.
+    #[must_use]
+    pub fn own_normal(&self, i: u32, j: u32) -> [i8; 2] {
+        let last = self.side.saturating_sub(1);
+        let height = |i, j| {
+            self.vertex(i, j)
+                .map_or(0, |vertex| i64::from(vertex.height))
+        };
+        let (west, east) = (i.saturating_sub(1), (i + 1).min(last));
+        let (north, south) = (j.saturating_sub(1), (j + 1).min(last));
+        // Taken over two of its spacings, of which an edge has one.
+        let fall = |from: i64, to: i64, steps: u32| (from - to) * 2 / i64::from(steps.max(1));
+        facing(
+            (
+                fall(height(west, j), height(east, j), east - west),
+                fall(height(i, north), height(i, south), south - north),
+            ),
+            2 * i64::from(self.spacing),
+        )
+    }
+
     /// Every ground any of its quads draws.
     pub fn grounds(&self) -> impl Iterator<Item = Ground> + '_ {
         self.grounds
@@ -454,7 +476,13 @@ fn normal(around: [Elevation; 4], cells: i32) -> [i8; 2] {
     let [west, east, north, south] = around.map(|at| i64::from(at.0));
     // Rise against run, both in elevation sub-units.
     let run = 2 * i64::from(cells.max(1)) * i64::from(ELEVATION_SUB_UNITS);
-    let (x, y) = (west - east, north - south);
+    facing((west - east, north - south), run)
+}
+
+/// The normal of a surface falling `x` toward the east and `y` toward the
+/// south over `run` of ground: its east and south components, out of
+/// [`NORMAL_ONE`].
+fn facing((x, y): (i64, i64), run: i64) -> [i8; 2] {
     let length = (x * x + y * y + run * run).isqrt().max(1);
     let component = |value: i64| {
         let scaled = value * i64::from(NORMAL_ONE) / length;

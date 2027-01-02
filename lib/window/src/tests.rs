@@ -627,7 +627,7 @@ pub(crate) struct RecordingHost {
     refuse_app_bar: Option<Errno>,
     refuse_open: bool,
     refuse_popup: bool,
-    refuse_resize: Option<Errno>,
+    pub(crate) refuse_resize: Option<Errno>,
     refuse_retitle: Option<Errno>,
     refuse_sizing: Option<Errno>,
     refuse_pick: Option<Errno>,

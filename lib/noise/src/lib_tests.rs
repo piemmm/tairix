@@ -358,3 +358,48 @@ fn billowed_octaves_lie_about_a_quarter() {
     let mean = spread(count).map(|p| billow2(p.x, p.z, 5, 4)).sum::<f64>() / f64::from(count);
     assert!((mean - 0.25).abs() < 0.02, "{mean}");
 }
+
+/// Noise over a lattice that comes round is the plane's own within it, and the same again each
+/// time round, along each side by as many cells as that has.
+#[test]
+fn tiled_noise_comes_round_as_often_as_it_is_told() {
+    let (across, down) = (7, 3);
+    for p in spread(1500) {
+        let here = noise2_tiled(p.x, p.z, (across, down), 21);
+        for (x, z) in [
+            (f64::from(across), 0.0),
+            (0.0, f64::from(down)),
+            (-f64::from(across), 2.0 * f64::from(down)),
+        ] {
+            let there = noise2_tiled(p.x + x, p.z + z, (across, down), 21);
+            assert!((here - there).abs() < 1e-9, "{p:?}: {here} {there}");
+        }
+        // A cell short of its far walls the lattice has yet to come round.
+        let (x, z) = (p.x.abs(), p.z.abs());
+        if x < f64::from(across) - 1.0 && z < f64::from(down) - 1.0 {
+            let plane = noise2(x, z, 21);
+            let tiled = noise2_tiled(x, z, (across, down), 21);
+            assert!((plane - tiled).abs() < 1e-12, "{x} {z}");
+        }
+    }
+    let one = noise2_tiled(0.4, 0.3, (0, 0), 21);
+    assert!((one - noise2_tiled(5.4, -2.7, (1, 1), 21)).abs() < 1e-9);
+}
+
+/// Cells over a lattice that comes round are the same again each time round, the nearest and
+/// its wall with them.
+#[test]
+fn tiled_cells_come_round_as_often_as_they_are_told() {
+    for p in spread(800) {
+        let here = cells2_tiled(p.x, p.z, 5, 33, 0.9);
+        let there = cells2_tiled(p.x + 5.0, p.z - 10.0, 5, 33, 0.9);
+        assert_eq!(here.id, there.id, "{p:?}");
+        assert!((here.nearest - there.nearest).abs() < 1e-9, "{p:?}");
+        assert!((here.second - there.second).abs() < 1e-9, "{p:?}");
+        assert!((here.wall() - there.wall()).abs() < 1e-9, "{p:?}");
+        let (x, z) = (p.x.abs(), p.z.abs());
+        if (1.0..3.0).contains(&x) && (1.0..3.0).contains(&z) {
+            assert_eq!(cells2_tiled(x, z, 5, 33, 0.9).id, cells2(x, z, 33, 0.9).id);
+        }
+    }
+}

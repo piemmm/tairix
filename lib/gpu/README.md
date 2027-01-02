@@ -55,6 +55,13 @@ and render pipelines and `lib/raster`'s stages rasterising its passes.
 - Deadlines — every submission carries one, counted from when it is next to
   run, and one that overruns loses its own context alone, though its program is
   gone.
+- `kit` — what a program that draws needs besides a device: its context with the
+  memories and the queue it draws by (`Kit`), images and buffers with the memory
+  they lie in, a frame's bytes gathered and written at once (`Staged`), the
+  frames under way told apart (`Frames`), and pipelines laid out as the modules
+  they are made of declare (`Program`).
+- `timing` — how long frames took, the middle one and the longest, for a
+  program's own `--time`.
 
 ## Design notes
 

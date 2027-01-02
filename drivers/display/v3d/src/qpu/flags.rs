@@ -21,6 +21,18 @@ pub enum Cond {
 }
 
 impl Cond {
+    /// When the same flag says the other.
+    #[must_use]
+    pub const fn turned(self) -> Self {
+        match self {
+            Self::Always => Self::Always,
+            Self::IfA => Self::IfNa,
+            Self::IfB => Self::IfNb,
+            Self::IfNa => Self::IfA,
+            Self::IfNb => Self::IfB,
+        }
+    }
+
     /// The two-bit code of a condition other than `Always`.
     const fn code(self) -> Option<u32> {
         match self {

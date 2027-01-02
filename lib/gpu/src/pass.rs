@@ -44,7 +44,8 @@ pub const DRAW_RECORD_BYTES: u32 = 16;
 pub const INDEXED_DRAW_RECORD_BYTES: u32 = 20;
 
 /// What an attachment holds as its pass begins; it keeps what the pass
-/// renders.
+/// renders, but for one of an image no pass keeps
+/// ([`ImageUsage::TRANSIENT`]), which each clears.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Load {
     /// What it held before.
@@ -1091,6 +1092,16 @@ fn check_load(load: Load, format: Format) -> Result<(), Error> {
     }
 }
 
+/// Refuse `view`, of an image no pass keeps, where what it holds `outlasts` its
+/// pass: kept from the one before, or averaged into for whatever reads it next.
+fn check_kept<B: Backend>(view: &ViewState<B>, outlasts: bool) -> Result<(), Error> {
+    if outlasts && view.image.desc.usage.contains(ImageUsage::TRANSIENT) {
+        Err(Error::Usage)
+    } else {
+        Ok(())
+    }
+}
+
 /// What an attachment's one level and layer holds of its image.
 pub(crate) fn touched<B: Backend>(view: &ViewState<B>) -> Touched {
     let image = &view.image;
@@ -1141,9 +1152,11 @@ fn attachments<B: Backend>(
         let view = attachment((info, context), recorded.view, colour_use)?;
         agree(view)?;
         check_load(recorded.load, view.desc.format)?;
+        check_kept(view, recorded.load == Load::Keep)?;
         let resolve = match recorded.resolve {
             Some(key) => {
                 let destination = attachment((info, context), key, colour_use)?;
+                check_kept(destination, true)?;
                 resolvable(info, view, destination)?;
                 Some(Arc::clone(destination))
             }
@@ -1171,6 +1184,13 @@ fn attachments<B: Backend>(
             }
             check_load(recorded.depth, view.desc.format)?;
             check_load(recorded.stencil, view.desc.format)?;
+            let held = view.desc.format.aspects();
+            for (aspect, load) in [
+                (Aspects::DEPTH, recorded.depth),
+                (Aspects::STENCIL, recorded.stencil),
+            ] {
+                check_kept(view, held.contains(aspect) && load == Load::Keep)?;
+            }
             Some(DepthTarget {
                 view: Arc::clone(view),
                 depth: recorded.depth,

@@ -4,7 +4,7 @@ wintersun — walk a procedurally generated world
 
 ## SYNOPSIS
 
-`wintersun [--seed SEED | --reference-scene]`
+`wintersun [--seed SEED | --reference-scene | --time]`
 
 ## DESCRIPTION
 
@@ -54,8 +54,9 @@ time, as they recover. It judges over seconds rather than single frames, so a
 moment of other work on the machine costs nothing and a larger window does not
 send it to its plainest, and it never draws figures too small to read.
 
-A window larger than the software renderer can fill is drawn at up to
-2560×1440 and scaled up to the window.
+Where the machine has a GPU that can draw the game, the GPU draws it, at every
+pixel of the window. Otherwise the processor does, and a window larger than
+2560×1440 is drawn at up to that size and scaled up.
 
 ## OPTIONS
 
@@ -65,9 +66,17 @@ A window larger than the software renderer can fill is drawn at up to
   on the standard information stream, descriptor 3, so the same world can be
   opened again. Not with `--reference-scene`, which is one fixed world.
 - `--reference-scene` — draw the fixed reference scene and hold it still: one
-  realm, cast and moment, identical on every machine, so a picture of the
-  window can be checked against one drawn elsewhere. `F11` and `Escape` still
-  resize the window; nothing else moves.
+  realm, cast and moment, the same on every machine, so a picture of the window
+  can be checked against one drawn elsewhere. Two pictures the processor drew
+  are identical; one a GPU drew differs faintly along edges. `F11` and `Escape`
+  still resize the window; nothing else moves.
+- `--time` — open no window, and time how long a frame of the reference scene
+  takes to draw: by each GPU that can draw it, then by the processor, at
+  1280×720 and at 1920×1080, as the game opens on it and along the ground as far
+  as it is seen. For each it prints the middle frame and the longest, and writes
+  the same to the system log, so a result can be copied from there. No time is
+  wrong: they are for comparing one machine with another. Not with `--seed` or
+  `--reference-scene`.
 
 ## EXIT STATUS
 

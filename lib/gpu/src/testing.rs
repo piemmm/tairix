@@ -19,10 +19,10 @@ use tairix_rt::sync::Mutex;
 use crate::device::Device;
 use crate::host::Served;
 use crate::remote::{Link, Remote};
-use crate::serve::{Channel, Region, Server};
+use crate::serve::{Channel, Read, Region, Server, Written};
 use crate::software::info;
 use crate::wire::ops::ExportToken;
-use crate::{Attachable, ClientRegion, DeviceInfo, Error, Limits, NoThreads, QueueFamily};
+use crate::{Attachable, ClientRegion, DeviceInfo, Error, NoThreads, QueueFamily};
 
 pub mod compute;
 mod copier;
@@ -33,10 +33,21 @@ pub mod texel;
 /// reading once given one: a wait's timeout passes when the caller says, and
 /// work that would run on stops at its deadline after a bounded count of
 /// readings, the same count however often it is run.
-#[derive(Default)]
-struct Manual {
+#[derive(Debug, Default)]
+pub struct Manual {
     now: AtomicU64,
     step: AtomicU64,
+}
+
+impl Manual {
+    /// One whose readings are `step` nanoseconds apart, the first nought.
+    #[must_use]
+    pub const fn stepping(step: u64) -> Self {
+        Self {
+            now: AtomicU64::new(0),
+            step: AtomicU64::new(step),
+        }
+    }
 }
 
 impl MonotonicClock for Manual {
@@ -84,20 +95,21 @@ pub fn software(
     Device::software_stating(stating(memory, second)?, clock, runner, &NoThreads)
 }
 
-/// The software device of a machine of `memory` bytes stating `limits` in
-/// place of its own, its work shared across `runner` and run on the thread
-/// that readies it: a device whose bounds a harness holds a client to.
+/// The software device of a machine of `memory` bytes stating what `narrowed`
+/// leaves of its own statement, its work shared across `runner` and run on the
+/// thread that readies it: a device whose bounds, or whose want of a format, a
+/// harness holds a client to.
 ///
 /// # Errors
 ///
 /// The software device's refusal.
-pub fn software_limited(
+pub fn software_stating(
     memory: u64,
     runner: Arc<dyn JobRunner + Send>,
-    limits: Limits,
+    narrowed: impl FnOnce(&mut DeviceInfo),
 ) -> Result<Device, Error> {
     let mut stated = info(memory)?;
-    stated.limits = limits;
+    narrowed(&mut stated);
     let clock = Arc::new(Manual::default());
     Device::software_stating(stated, clock, runner, &NoThreads)
 }
@@ -234,6 +246,22 @@ impl Bytes {
         Ok(())
     }
 
+    /// Copy `data` into them at `at`, as a client's process does.
+    pub(crate) fn write(&self, at: usize, data: &[u8]) -> Result<(), Error> {
+        self.lend_mut(at, data.len(), &mut |_, bytes| {
+            bytes.copy_from_slice(data);
+            Ok(())
+        })
+    }
+
+    /// Copy `out.len()` of them at `at` out.
+    pub(crate) fn read(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        self.lend(at, out.len(), &mut |_, bytes| {
+            out.copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
     /// How many times the server read the length.
     pub(crate) fn lengths_read(&self) -> usize {
         self.lengths_read.load(Ordering::Relaxed)
@@ -246,41 +274,19 @@ impl Region for Bytes {
         self.len
     }
 
-    fn read(&self, at: usize, out: &mut [u8]) {
-        let end = at.saturating_add(out.len());
-        if let Some(bytes) = self.contents.lock().caches.bytes().get(at..end) {
-            out.copy_from_slice(bytes);
-        }
-    }
-
-    fn write(&self, at: usize, data: &[u8]) {
-        if let Ok(span) = self.span(at, data.len()) {
-            if let Some(bytes) = self.contents.lock().caches.bytes_mut(span) {
-                bytes.copy_from_slice(data);
-            }
-        }
-    }
-
-    fn lend(
-        &self,
-        at: usize,
-        len: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    fn lend(&self, at: usize, len: usize, copy: &mut Read<'_>) -> Result<(), Error> {
         let span = self.span(at, len)?;
         let contents = self.contents.lock();
-        copy(contents.caches.bytes().get(span).ok_or(Error::OutOfRange)?)
+        copy(
+            0,
+            contents.caches.bytes().get(span).ok_or(Error::OutOfRange)?,
+        )
     }
 
-    fn lend_mut(
-        &self,
-        at: usize,
-        len: usize,
-        copy: &mut dyn FnMut(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    fn lend_mut(&self, at: usize, len: usize, copy: &mut Written<'_>) -> Result<(), Error> {
         let span = self.span(at, len)?;
         let mut contents = self.contents.lock();
-        copy(contents.caches.bytes_mut(span).ok_or(Error::OutOfRange)?)
+        copy(0, contents.caches.bytes_mut(span).ok_or(Error::OutOfRange)?)
     }
 }
 
@@ -622,15 +628,15 @@ impl Loopback {
     /// would; nothing where it does not fit.
     pub fn write_region(&self, grant: u64, at: usize, data: &[u8]) {
         if let Some((_, bytes)) = self.line.region(grant) {
-            bytes.write(at, data);
+            let _ = bytes.write(at, data);
         }
     }
 
     /// Read `out.len()` bytes at `at` of the region granted as `grant`, as
-    /// the server's mapping of it holds them.
+    /// the server's mapping of it holds them; nothing where it has not so many.
     pub fn read_region(&self, grant: u64, at: usize, out: &mut [u8]) {
         if let Some((_, bytes)) = self.line.region(grant) {
-            bytes.read(at, out);
+            let _ = bytes.read(at, out);
         }
     }
 
@@ -671,13 +677,14 @@ impl Loopback {
             .map_or(0, |(_, bytes)| Arc::strong_count(&bytes).saturating_sub(2))
     }
 
-    /// Process `proc`, connected through a region of `len` bytes it grants,
-    /// each request it sends journalled.
+    /// Process `proc`, connected through a region it grants that `at_once` bytes
+    /// cross in at once, each request it sends journalled.
     ///
     /// # Errors
     ///
-    /// The runtime's refusal of its `Open`.
-    pub fn connect(self: &Arc<Self>, proc: u8, len: usize) -> Result<Device, Errno> {
+    /// As [`Device::connect`](crate::Device::connect).
+    pub fn connect(self: &Arc<Self>, proc: u8, at_once: usize) -> Result<Device, Errno> {
+        let len = crate::parts::region_for(at_once).ok_or(Errno::LengthOutOfRange)?;
         let grant = self.grant(proc, len);
         let link = Client {
             loopback: Arc::clone(self),
@@ -870,15 +877,15 @@ impl Link for Client {
         self.len
     }
 
-    fn write_region(&self, at: usize, data: &[u8]) {
+    fn write_region(&self, at: usize, data: &[u8]) -> Result<(), Error> {
         self.writes.lock().push((at, data.to_vec()));
-        self.loopback.write_region(self.grant, at, data);
+        let granted = self.loopback.line.region(self.grant);
+        granted.ok_or(Error::Stale)?.1.write(at, data)
     }
 
-    fn read_region(&self, at: usize, out: &mut [u8]) {
-        if let Some((_, bytes)) = self.loopback.line.region(self.grant) {
-            bytes.read(at, out);
-        }
+    fn read_region(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        let granted = self.loopback.line.region(self.grant);
+        granted.ok_or(Error::Stale)?.1.read(at, out)
     }
 
     // The loopback's grants are made by the test, which names one as the

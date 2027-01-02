@@ -43,10 +43,10 @@ fn window_frame(
         )
         .expect("the scene draws");
     assert!(
-        renderer.complete(),
+        renderer.describer().complete(),
         "the scene drew ground short of its detail"
     );
-    (window.pixels().to_vec(), renderer.figures())
+    (window.pixels().to_vec(), renderer.describer().figures())
 }
 
 /// A gauge at critical pressure, which admits no tile at all.
@@ -81,7 +81,11 @@ fn a_drawing_the_cache_cost_a_tile_is_refused() {
         &tairix_parallel::SERIAL,
     );
     assert_eq!(drawn, Err(ClientError::OutOfMemory));
-    assert_ne!(renderer.refused_tiles(), 0, "the cache refused the tiles");
+    assert_ne!(
+        renderer.scratch().refused_tiles(),
+        0,
+        "the cache refused the tiles"
+    );
 }
 
 /// A picture that is stable but blank would prove nothing, which is the

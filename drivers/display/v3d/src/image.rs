@@ -1,16 +1,17 @@
 //! The V3D's images, views, texel buffers and samplers as `lib/gpu` makes
 //! them (`plans/GPU.md` GP9.7 decision 5): an image laid out as the TMU
-//! derives it and zeroed where it is placed, and each view's, texel buffer's
-//! and sampler's state packed once, as it is made, for a dispatch or a draw to
-//! write beside its stream. A view a pass renders to names how the tile
-//! buffer moves its texels.
+//! derives it and zeroed where it is placed, but for one only a pass's tile
+//! buffer ever holds, and each view's, texel buffer's and sampler's state
+//! packed once, as it is made, for a dispatch or a draw to write beside its
+//! stream. A view a pass renders to names how the tile buffer moves its
+//! texels.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_gpu::{
-    level_extent, Aspects, BufferViewDesc, Error, Format, ImageDesc, ImageViewDesc, Loss,
-    MemoryRequirements, SamplerDesc,
+    level_extent, Aspects, BufferViewDesc, Error, Format, ImageDesc, ImageUsage, ImageViewDesc,
+    Loss, MemoryRequirements, SamplerDesc,
 };
 use tairix_spirv::Component;
 
@@ -68,7 +69,8 @@ impl V3dImage {
         ))
     }
 
-    /// Place it at `offset` into `memory`, zeroing every byte it spans.
+    /// Place it at `offset` into `memory`, zeroing every byte it spans but for one
+    /// no pass keeps, which none reads before it is cleared.
     ///
     /// # Errors
     ///
@@ -82,7 +84,11 @@ impl V3dImage {
         if self.address.load(Ordering::Acquire) != UNPLACED {
             return Err(Error::Unsupported);
         }
-        carve.zero(start, len).map_err(|_| Error::OutOfRange)?;
+        if self.kept() {
+            carve.zero(start, len).map_err(|_| Error::OutOfRange)?;
+        } else if start.checked_add(len).is_none_or(|end| end > carve.len()) {
+            return Err(Error::OutOfRange);
+        }
         let address = u64::from(carve.address()) + offset;
         self.address
             .compare_exchange(UNPLACED, address, Ordering::Release, Ordering::Relaxed)
@@ -98,6 +104,11 @@ impl V3dImage {
     /// What it was made of.
     pub(crate) const fn desc(&self) -> &ImageDesc {
         &self.desc
+    }
+
+    /// Whether anything reads what a pass leaves in it.
+    fn kept(&self) -> bool {
+        !self.desc.usage.contains(ImageUsage::TRANSIENT)
     }
 
     /// How it is laid out.
@@ -333,6 +344,11 @@ impl V3dView {
     /// Its image.
     pub(crate) fn image(&self) -> &V3dImage {
         &self.image
+    }
+
+    /// Whether anything reads what a pass leaves in its image.
+    pub(crate) fn kept(&self) -> bool {
+        self.image.kept()
     }
 
     /// Its first level and layer, a rendered view's one of each.

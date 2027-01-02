@@ -1,13 +1,14 @@
 //! Deterministic fuzz harness for the driver's admission of compiled
 //! programs, the trust boundary past the compile sandbox.
 //!
-//! Each round takes a compiled program — one of the pinned set's, or of a
-//! generated module of any stage (`tairix_fuzzseed::shader`) — and changes it as
-//! a subverted compiler might: words flipped, replaced, swapped or dropped,
-//! uniform entries changed, its thread count and segmenting flipped, what it
-//! says it runs as changed, and what a register holds taken from another lane,
-//! by its quad, a rotation, a spread or an election, stored for one or branched
-//! on.
+//! Each round takes a compiled program — one of the pinned set's, one that looks
+//! textures up, or one of a generated module of any stage
+//! (`tairix_fuzzseed::shader`) — and changes it as a subverted compiler might:
+//! words flipped, replaced, swapped or dropped, uniform entries changed, a
+//! lookup left a configuration word short, its thread count and segmenting
+//! flipped, what it says it runs as changed, and what a register holds taken
+//! from another lane, by its quad, a rotation, a spread or an election, stored
+//! for one or branched on.
 //! The invariants are:
 //!
 //! 1. Admission is total: nothing panics, every program admitted or refused.
@@ -18,8 +19,9 @@
 //!    row of the VPM it was not given or leaving one of its own unwritten,
 //!    loading a varying out of turn, covering a sample that is not its lane's,
 //!    or reading or writing the tile buffer but as its pipeline states: what
-//!    admission exists to rule out. A memory fault or a runaway it does not
-//!    rule out — the context's own MMU and the reset contain those.
+//!    admission exists to rule out. A memory fault, a lookup of a texel its
+//!    texture does not hold or a runaway it does not rule out — the context's
+//!    own MMU and the reset contain those.
 //! 3. It shows nothing of what a lane given nothing holds, which may be another
 //!    context's: a lane never started, one of a quad no fragment covers any of,
 //!    and, where it reads the tile back, a pixel none of its covers. What it
@@ -43,13 +45,16 @@ use std::rc::Rc;
 
 use tairix_drv_display_v3d::admit::{self, admit, Layout};
 use tairix_drv_display_v3d::compile::{compile, lanes, Refusal};
+use tairix_drv_display_v3d::image::ViewWords;
+use tairix_drv_display_v3d::layout::{ImageLayout, Shape};
 use tairix_drv_display_v3d::model::{
     listing, run, run_fragments, run_vertices, Fault, FragmentBatch, Memory, Shaded, Supply, Tiled,
     VertexBatch,
 };
 use tairix_drv_display_v3d::program::{
-    Attribute, Axis, Binding, Form, FragmentSetting, Gives, OwnBlend, Pixel, Program, Setting,
-    Tests, Threads, TileAccess, Uniform, VertexSetting, ViewportTerm, LANES,
+    Attribute, Axis, Binding, Form, FragmentSetting, Gives, OwnBlend, Pixel, Program, Record,
+    RecordKind, Setting, Tests, Threads, TileAccess, Uniform, VertexSetting, ViewField,
+    ViewportTerm, LANES, RECORD_BYTES,
 };
 use tairix_drv_display_v3d::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
@@ -57,13 +62,17 @@ use tairix_drv_display_v3d::qpu::{
     UniformTarget,
 };
 use tairix_drv_display_v3d::service::{self, CompileService, Request};
+use tairix_drv_display_v3d::texture::{texel_bytes, SamplerState, TextureState};
 use tairix_fuzzseed::shader::{generate, Profile, Stage};
 use tairix_fuzzseed::Prng;
-use tairix_gpu::Format;
+use tairix_gpu::{
+    CompareOp, Extent3d, Format, ImageDesc, ImageDimension, ImageRange, ImageUsage, ImageViewDesc,
+    SamplerDesc, ViewDimension,
+};
 use tairix_log::DiscardSink;
 use tairix_sandbox::loopback::LoopbackLauncher;
 use tairix_sandbox::{ParserSandbox, Service, Unbelieved};
-use tairix_spirv::{Admitted, Module};
+use tairix_spirv::{Admitted, BindingKind, Module};
 
 mod common;
 
@@ -91,6 +100,86 @@ const V3D: Profile = Profile {
     ..Profile::ALL
 };
 
+/// A fragment stage looking a colour and a depth up in every way one may: at the level its
+/// quad gives, as singles and as halves, a level biased and one given, a texel where it lies,
+/// the level itself and a comparison; each way's answer changed by how steep it is, and the
+/// whole written to a picture as well.
+const LOOKING: &str = r#"OpCapability Shader
+OpCapability ImageQuery
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %at %colour %seen %cast %kept
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %at Location 0
+OpDecorate %colour Location 0
+OpDecorate %seen DescriptorSet 0
+OpDecorate %seen Binding 0
+OpDecorate %cast DescriptorSet 0
+OpDecorate %cast Binding 1
+OpDecorate %kept DescriptorSet 0
+OpDecorate %kept Binding 2
+OpDecorate %b RelaxedPrecision
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%v2 = OpTypeVector %float 2
+%v4 = OpTypeVector %float 4
+%i2 = OpTypeVector %int 2
+%in2 = OpTypePointer Input %v2
+%out4 = OpTypePointer Output %v4
+%at = OpVariable %in2 Input
+%colour = OpVariable %out4 Output
+%flat = OpTypeImage %float 2D 0 0 0 1 Unknown
+%looks = OpTypeSampledImage %flat
+%to_looks = OpTypePointer UniformConstant %looks
+%seen = OpVariable %to_looks UniformConstant
+%depths = OpTypeImage %float 2D 1 0 0 1 Unknown
+%compares = OpTypeSampledImage %depths
+%to_compares = OpTypePointer UniformConstant %compares
+%cast = OpVariable %to_compares UniformConstant
+%held = OpTypeImage %float 2D 0 0 0 2 Rgba8
+%to_held = OpTypePointer UniformConstant %held
+%kept = OpVariable %to_held UniformConstant
+%one = OpConstant %float 1.0
+%nought = OpConstant %float 0.0
+%eight = OpConstant %float 8.0
+%first = OpConstant %int 0
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%p = OpLoad %v2 %at
+%t = OpLoad %looks %seen
+%d = OpLoad %compares %cast
+%a = OpImageSampleImplicitLod %v4 %t %p
+%da = OpDPdx %v4 %a
+%b = OpImageSampleImplicitLod %v4 %t %p Bias %one
+%db = OpDPdy %v4 %b
+%q = OpVectorShuffle %v2 %a %b 0 5
+%c = OpImageSampleExplicitLod %v4 %t %q Lod %one
+%dc = OpDPdx %v4 %c
+%scaled = OpVectorTimesScalar %v2 %p %eight
+%texel = OpConvertFToS %i2 %scaled
+%image = OpImage %flat %t
+%e = OpImageFetch %v4 %image %texel Lod %first
+%de = OpDPdy %v4 %e
+%lod = OpImageQueryLod %v2 %t %p
+%dlod = OpDPdx %v2 %lod
+%level = OpCompositeExtract %float %dlod 0
+%ref = OpCompositeExtract %float %c 2
+%passes = OpImageSampleDrefExplicitLod %float %d %q %ref Lod %nought
+%dpasses = OpDPdx %float %passes
+%share = OpFAdd %float %dpasses %level
+%ab = OpFAdd %v4 %da %db
+%ce = OpFAdd %v4 %dc %de
+%abce = OpFAdd %v4 %ab %ce
+%all = OpVectorTimesScalar %v4 %abce %share
+%sum = OpFAdd %v4 %all %a
+OpStore %colour %sum
+%keeps = OpLoad %held %kept
+OpImageWrite %keeps %texel %sum
+OpReturn
+OpFunctionEnd
+"#;
+
 /// A module and what its pipeline fixes of the stage of its first entry
 /// point.
 fn modules(rng: &mut Prng) -> Vec<(Admitted, Setting)> {
@@ -104,6 +193,20 @@ fn modules(rng: &mut Prng) -> Vec<(Admitted, Setting)> {
             (admitted, setting)
         })
         .collect();
+    for target in [Pixel::Words(4), Pixel::Halves { four: true }] {
+        let looking = tairix_spirv::assemble::admit(LOOKING).expect("admitted");
+        modules.push((
+            looking,
+            Setting::Fragment(FragmentSetting {
+                targets: [Some(target), None, None, None],
+                halves: true,
+                multisample: false,
+                points: false,
+                alpha_to_coverage: false,
+                tests_write: false,
+            }),
+        ));
+    }
     for k in 0..GENERATED {
         let size = SIZES[k % SIZES.len()];
         for stage in [Stage::Compute(size), Stage::Vertex, Stage::Fragment] {
@@ -200,7 +303,7 @@ fn below(rng: &mut Prng, n: usize) -> usize {
 /// A uniform entry of any kind.
 fn uniform(rng: &mut Prng) -> Uniform {
     let small = |rng: &mut Prng| u32::try_from(rng.below(4)).expect("small");
-    match rng.below(21) {
+    match rng.below(26) {
         0 => Uniform::Constant(rng.next_u32()),
         1 => Uniform::Push(small(rng) * 4),
         2 => Uniform::PushAddress,
@@ -239,7 +342,24 @@ fn uniform(rng: &mut Prng) -> Uniform {
             bytes: *rng.pick(&[2, 4, 8, 12, 16, 20]),
         },
         19 => Uniform::BoundOnBlocks,
-        _ => Uniform::Discard,
+        20 => Uniform::Discard,
+        21 => Uniform::Texture {
+            record: small(rng),
+            words: rng.below(16).to_le_bytes()[0],
+        },
+        22 => Uniform::Sampler {
+            record: small(rng),
+            halves: rng.below(2) == 0,
+            quads: rng.below(2) == 0,
+        },
+        // The same of no sampler.
+        23 => Uniform::Constant(small(rng) * 2 + u32::from(rng.below(2) == 0)),
+        24 => Uniform::Constant(LOOKUP | *rng.pick(&[0, 1 << 1, 1 << 7, 1 << 24])),
+        _ => Uniform::View {
+            binding: small(rng),
+            element: small(rng),
+            field: *rng.pick(&[ViewField::Width, ViewField::Levels, ViewField::Alpha]),
+        },
     }
 }
 
@@ -273,6 +393,10 @@ fn reformed(rng: &mut Prng, form: &mut Form) {
         },
     }
 }
+
+/// A lookup's third configuration word, of nothing but what it is; its level of detail left
+/// off, a gather, or the level asked for are a bit more each.
+const LOOKUP: u32 = 15 << 20;
 
 /// A word stored by every lane of a quad any of whose lanes is covered, and by
 /// each lane alone.
@@ -413,9 +537,89 @@ fn crossing(rng: &mut Prng, (from, reading): (Mux, Alu)) -> (Alu, Mux) {
     }
 }
 
+/// A word each lane its coverage asks for is given, kept by the lanes flag A tells of: flag
+/// A told of what they cover, and that narrowed to none in some, in either order or but one
+/// of them; then taken across the batch, and stored by each lane where no other stores.
+fn asking(rng: &mut Prng) -> Run {
+    let answer = |op, dest, [a, b]: [Option<Mux>; 2]| Alu {
+        add: Slot {
+            op,
+            dest: Some(Dest::Magic(dest)),
+            a: a.map(Input::from),
+            b: b.map(Input::from),
+            ..Slot::<AddOp>::NOP
+        },
+        ..idle()
+    };
+    let none = [None; 2];
+    let told = Alu {
+        cond: CondField::Flags(Flags {
+            add_push: Push::Z,
+            ..Flags::NONE
+        }),
+        ..answer(AddOp::Msf, Magic::Nop, none)
+    };
+    let fewer = [
+        answer(AddOp::Msf, Magic::R2, none),
+        answer(AddOp::Eidx, Magic::R3, none),
+        answer(AddOp::And, Magic::R2, [Some(Mux::R2), Some(Mux::R3)]),
+        answer(AddOp::SetMsf, Magic::Nop, [Some(Mux::R2), None]),
+    ];
+    let small = |value| ReadB::Imm(SmallImm::of_value(value).expect("a small immediate"));
+    let mut run = vec![
+        answer(AddOp::Eidx, Magic::R1, none),
+        Alu {
+            raddr_b: small(2),
+            ..answer(AddOp::Shl, Magic::R4, [Some(Mux::R1), Some(Mux::B)])
+        },
+    ];
+    match rng.below(4) {
+        0 => run.push(told),
+        1 => run.extend(fewer),
+        2 => run.extend(fewer.into_iter().chain([told])),
+        _ => run.extend([told].into_iter().chain(fewer)),
+    }
+    let loaded = register(rng);
+    let up = Rotation::up(rng.below(16).to_le_bytes()[0]).unwrap_or(Rotation::BY_R5);
+    let moved = |dest, from| Alu {
+        mul: moving(dest, Input::from(from)),
+        ..idle()
+    };
+    run.extend([
+        Alu {
+            raddr_b: small(0),
+            ..moved(Magic::Tmua, Mux::B)
+        },
+        Alu {
+            signals: Signals::LDTMU,
+            cond: CondField::SignalDest(Dest::Reg(loaded)),
+            ..idle()
+        },
+        Alu {
+            raddr_a: loaded,
+            cond: CondField::Flags(Flags {
+                mul_cond: *rng.pick(&[Cond::IfA, Cond::IfNa]),
+                ..Flags::NONE
+            }),
+            ..moved(Magic::R1, Mux::A)
+        },
+        idle(),
+        Alu {
+            raddr_b: ReadB::Rotate(up),
+            signals: Signals::ROT,
+            ..moved(Magic::R0, Mux::R1)
+        },
+        moved(Magic::Tmud, Mux::R0),
+        moved(Magic::Tmuau, Mux::R4),
+    ]);
+    let run = run.into_iter().map(Instruction::Alu).collect();
+    (run, Some(Uniform::Constant(LANES_STORE)))
+}
+
 /// What a program showing another's would do with what a register holds: take it
 /// from the lane beside, store it for one, branch by it, or take it across the
-/// batch and have a lane that was started store it.
+/// batch and have a lane that was started store it; or keep what a lane asks for no
+/// more.
 fn spying(rng: &mut Prng) -> Run {
     let from = *rng.pick(&[Mux::R0, Mux::R1, Mux::R2, Mux::R3, Mux::R4, Mux::A]);
     let mut reading = idle();
@@ -423,10 +627,11 @@ fn spying(rng: &mut Prng) -> Run {
         reading.raddr_a = register(rng);
     }
     let read = (from, reading);
-    match rng.below(6) {
+    match rng.below(7) {
         0 => (vec![beside(rng, read)], None),
         1 => storing(rng, read),
         2 => voting(rng, read),
+        3 => asking(rng),
         _ => {
             let (crosses, held) = crossing(rng, read);
             let nothing = Instruction::Alu(idle());
@@ -439,9 +644,8 @@ fn spying(rng: &mut Prng) -> Run {
     }
 }
 
-/// `run` put into `program`'s code at `at`, and what it reads of the uniform
-/// stream where it does.
-fn splice(program: &mut Program, at: usize, (run, entry): Run) {
+/// How much of the uniform stream the instructions of `program` before `at` read.
+fn read_before(program: &Program, at: usize) -> usize {
     let read: usize = program.code[..at]
         .iter()
         .filter_map(|&word| Instruction::decode(word).ok())
@@ -450,10 +654,42 @@ fn splice(program: &mut Program, at: usize, (run, entry): Run) {
             Instruction::Branch(_) => 1,
         })
         .sum();
-    let read = read.min(program.uniforms.len());
+    read.min(program.uniforms.len())
+}
+
+/// `run` put into `program`'s code at `at`, and what it reads of the uniform
+/// stream where it does.
+fn splice(program: &mut Program, at: usize, (run, entry): Run) {
+    let read = read_before(program, at);
     program.uniforms.splice(read..read, entry);
     let words = run.iter().map(|i| i.encode().expect("encodes"));
     program.code.splice(at..at, words);
+}
+
+/// A lookup of `program` left a configuration word short, and the stream the
+/// entry it read.
+fn unconfigured(rng: &mut Prng, program: &mut Program) {
+    let configures = |&word: &u64| match Instruction::decode(word) {
+        Ok(Instruction::Alu(alu)) if alu.signals == Signals::WRTMUC => Some(alu),
+        _ => None,
+    };
+    let words = program.code.iter().enumerate();
+    let found: Vec<(usize, Alu)> = words
+        .filter_map(|(at, word)| Some((at, configures(word)?)))
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    let (at, alu) = *rng.pick(&found);
+    let read = read_before(program, at);
+    if read < program.uniforms.len() {
+        program.uniforms.remove(read);
+    }
+    let without = Alu {
+        signals: Signals::NONE,
+        ..alu
+    };
+    program.code[at] = Instruction::Alu(without).encode().expect("encodes");
 }
 
 /// `program` changed a few ways at once.
@@ -461,7 +697,7 @@ fn mutate(rng: &mut Prng, program: &Program) -> Program {
     let mut out = program.clone();
     for _ in 0..=rng.below(4) {
         let len = out.code.len();
-        match rng.below(11) {
+        match rng.below(12) {
             0 | 1 => {
                 let at = below(rng, len);
                 if let Some(word) = out.code.get_mut(at) {
@@ -501,6 +737,7 @@ fn mutate(rng: &mut Prng, program: &Program) -> Program {
             }
             7 => out.single_segment = !out.single_segment,
             8 => reformed(rng, &mut out.form),
+            9 => unconfigured(rng, &mut out),
             _ => {
                 let from = if rng.below(2) == 0 {
                     len
@@ -515,11 +752,109 @@ fn mutate(rng: &mut Prng, program: &Program) -> Program {
     out
 }
 
-/// The memory each run starts with.
-fn blank() -> Memory {
-    Memory {
-        words: vec![0; 1 << 20],
+/// Where a program's state records lie, and the pictures they are of.
+const RECORDS: u32 = 0x7000;
+const COLOURS: u32 = 0xa000;
+const DEPTHS: u32 = 0xc000;
+
+/// The picture every image a program looks up is: of depths where it `compares`.
+fn picture(compares: bool) -> (ImageDesc, ImageLayout, u32) {
+    let (format, at) = if compares {
+        (Format::Depth32Float, DEPTHS)
+    } else {
+        (Format::Rgba8Unorm, COLOURS)
+    };
+    let desc = ImageDesc {
+        dimension: ImageDimension::D2,
+        format,
+        extent: Extent3d {
+            width: 8,
+            height: 8,
+            depth: 1,
+        },
+        mip_levels: 4,
+        array_layers: 1,
+        samples: 1,
+        usage: ImageUsage::SAMPLED,
+    };
+    let layout = ImageLayout::new(Shape {
+        texel: texel_bytes(format).expect("a texel"),
+        dimension: desc.dimension,
+        extent: desc.extent,
+        levels: desc.mip_levels,
+        layers: desc.array_layers,
+        multisampled: false,
+    })
+    .expect("laid out");
+    assert!(layout.size() <= u64::from(DEPTHS - COLOURS));
+    (desc, layout, at)
+}
+
+/// The whole of `desc`.
+fn viewed(desc: &ImageDesc) -> ImageViewDesc {
+    ImageViewDesc {
+        format: desc.format,
+        dimension: ViewDimension::D2,
+        range: ImageRange {
+            aspects: desc.format.aspects(),
+            base_level: 0,
+            levels: desc.mip_levels,
+            base_layer: 0,
+            layers: desc.array_layers,
+        },
     }
+}
+
+/// The binding of [`LOOKING`]'s written picture, each texel of which is a word.
+const KEPT: u32 = 2;
+
+/// The words a texel written through each of `program`'s bindings takes.
+fn stores(program: &Program) -> Vec<u8> {
+    let looks = !program.records.is_empty();
+    let bindings = program.bindings.iter();
+    bindings
+        .map(|b| u8::from(looks && b.number == KEPT))
+        .collect()
+}
+
+/// Whether `program` compares what it looks up of `binding`.
+fn compares(program: &Program, binding: u32) -> bool {
+    let of = |record: &Record| record.binding == binding && record.kind == RecordKind::Compared;
+    program.records.iter().any(of)
+}
+
+/// The memory each run of `program` starts with: nought, but for its state records and the
+/// pictures those are of.
+fn memory(program: &Program) -> Memory {
+    let mut memory = Memory {
+        words: vec![0; 1 << 20],
+    };
+    if program.records.is_empty() {
+        return memory;
+    }
+    let pictures = (COLOURS / 4) as usize..((DEPTHS + (DEPTHS - COLOURS)) / 4) as usize;
+    for (k, word) in (0u32..).zip(&mut memory.words[pictures]) {
+        // A colour's channels all differ, and a depth's share lies within nought and one.
+        *word = 0x3e01_0203 ^ k.wrapping_mul(0x0009_0f35) & 0x00ff_ffff;
+    }
+    for (k, record) in (0..).zip(&program.records) {
+        let compared = compares(program, record.binding);
+        let (desc, layout, at) = picture(compared);
+        let state = if record.kind == RecordKind::Sampler {
+            SamplerState::of(&SamplerDesc {
+                compare: compared.then_some(CompareOp::Less),
+                ..SamplerDesc::LINEAR
+            })
+            .pack()
+        } else {
+            TextureState::of_view((&layout, at), &desc, &viewed(&desc), record.kind)
+                .and_then(|state| state.pack())
+        };
+        let from = ((RECORDS + k * RECORD_BYTES) / 4) as usize;
+        let state = state.expect("a state of the kind the record names");
+        memory.words[from..from + state.len()].copy_from_slice(&state);
+    }
+    memory
 }
 
 /// What the model holds a run of `program` to: each binding's descriptors and
@@ -533,10 +868,19 @@ fn supply(program: &Program) -> Supply {
                 .collect()
         })
         .collect();
+    let views = (0u32..).zip(&program.bindings).map(|(b, binding)| {
+        let (desc, layout, at) = picture(compares(program, b));
+        let words = ViewWords::of_view((&layout, at), &desc, &viewed(&desc));
+        vec![words.expect("its words"); binding.count as usize]
+    });
+    let counted = |binding: &Binding| vec![false; binding.count as usize];
     Supply {
         push: vec![7; 16],
         push_address: 0x8000,
         descriptors,
+        views: views.collect(),
+        unnormalized: program.bindings.iter().map(counted).collect(),
+        records: RECORDS,
         // Two of the smallest share a batch, and leave most of it unstarted.
         workgroups: [2, 1, 1],
         workgroup_memory: 0x20_0000,
@@ -567,7 +911,7 @@ fn shaded(
     beside: f32,
 ) -> (Result<Shaded, Fault>, Memory) {
     let share = |of: usize| f32::from(u8::try_from(of).expect("small")) / 16.0;
-    let mut memory = blank();
+    let mut memory = memory(program);
     let mut tiled = Tiled {
         memory: &mut memory,
         held: |target: u8, pixel: (u32, u32), sample: Option<u8>| {
@@ -628,7 +972,7 @@ fn run_as(program: &Program, setting: &Setting, supply: &Supply, others: Others)
                 form: *form,
                 rows: form.sectors(setting.rows()) * 8,
             };
-            let mut memory = blank();
+            let mut memory = memory(program);
             let given = run_vertices(program, &mut memory, supply, &batch).map(|rows| {
                 rows[..setting.rows() as usize]
                     .iter()
@@ -693,7 +1037,7 @@ fn run_as(program: &Program, setting: &Setting, supply: &Supply, others: Others)
             (written, memory)
         }
         _ => {
-            let mut memory = blank();
+            let mut memory = memory(program);
             let ran = run(program, &mut memory, supply);
             (ran.map(|()| Vec::new()), memory)
         }
@@ -707,6 +1051,7 @@ fn check(program: &Program, setting: &Setting, other: u32) -> Result<(), admit::
     let bindings = program.bindings.clone();
     let layout = Layout {
         bindings: &bindings,
+        stores: &stores(program),
         max_workgroup_bytes: 1 << 16,
         max_scratch_bytes: 1 << 16,
         push_bytes: 256,
@@ -721,7 +1066,7 @@ fn check(program: &Program, setting: &Setting, other: u32) -> Result<(), admit::
     let (shown, memory) = left(0, 0.0);
     if let Err(fault) = &shown {
         assert!(
-            matches!(fault, Fault::Memory(_) | Fault::Runaway),
+            matches!(fault, Fault::Memory(_) | Fault::Texel(_) | Fault::Runaway),
             "admitted, then {fault:?}:\n{}",
             listing(program, fault.at().unwrap_or(0), 12)
         );
@@ -764,6 +1109,18 @@ fn admission_is_total_and_what_it_admits_reads_nothing_unwritten() {
             );
         }
     }
+    let looking = corpus.iter().filter(|(p, _)| !p.records.is_empty());
+    let mut looked = 0;
+    for (program, setting) in looking {
+        let given = Others {
+            lane: 0,
+            pixel: 0.0,
+        };
+        let (shown, _) = run_as(program, setting, &supply(program), given);
+        assert!(shown.is_ok(), "{shown:?} looking textures up");
+        looked += 1;
+    }
+    assert!(looked > 0, "no program looks a texture up");
     // Few of the corpus read the tile, and all of what they may not do is
     // theirs.
     let readers: Vec<usize> = (0..corpus.len())
@@ -795,8 +1152,7 @@ fn admission_is_total_and_what_it_admits_reads_nothing_unwritten() {
             break;
         }
     }
-    assert!(rounds > 0);
-    let _ = admitted;
+    assert!(admitted > 0, "none of {rounds} programs was admitted");
 }
 
 /// Answers what the worker it stands for is set to answer.
@@ -825,6 +1181,7 @@ struct Asked {
     module: Admitted,
     setting: Setting,
     bindings: Vec<Binding>,
+    stores: Vec<u8>,
     reply: Vec<u8>,
 }
 
@@ -841,6 +1198,7 @@ impl Asked {
     fn layout(&self) -> Layout<'_> {
         Layout {
             bindings: &self.bindings,
+            stores: &self.stores,
             max_workgroup_bytes: 1 << 16,
             max_scratch_bytes: 1 << 16,
             push_bytes: 256,
@@ -870,7 +1228,12 @@ fn asked(rng: &mut Prng) -> Vec<Asked> {
                     count: b.count,
                 })
                 .collect();
+            let images = point.bindings().iter();
+            let stores = images
+                .map(|b| u8::from(matches!(b.kind, BindingKind::StorageImage(_))))
+                .collect();
             let mut asked = Asked {
+                stores,
                 module,
                 setting,
                 bindings,
@@ -975,6 +1338,5 @@ fn reply_decoding_is_total_and_believes_only_what_admission_passes() {
             break;
         }
     }
-    assert!(rounds > 0);
-    let _ = believed;
+    assert!(believed > 0, "none of {rounds} answers was believed");
 }

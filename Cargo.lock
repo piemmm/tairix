@@ -1469,6 +1469,7 @@ dependencies = [
  "tairix-abi",
  "tairix-codegen",
  "tairix-disasm",
+ "tairix-flowgraph",
  "tairix-fuzzseed",
 ]
 
@@ -1738,6 +1739,35 @@ dependencies = [
  "tairix-theme",
  "tairix-timesync",
  "tairix-tz",
+ "tairix-util",
+ "tairix-window",
+]
+
+[[package]]
+name = "tairix-daymark"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
+ "tairix-collections",
+ "tairix-colour",
+ "tairix-font",
+ "tairix-fourier",
+ "tairix-fuzzseed",
+ "tairix-geometry",
+ "tairix-gpu",
+ "tairix-help",
+ "tairix-inline",
+ "tairix-log",
+ "tairix-mix",
+ "tairix-noise",
+ "tairix-parallel",
+ "tairix-procinfo",
+ "tairix-raster",
+ "tairix-rt",
+ "tairix-shaders",
+ "tairix-spirv",
+ "tairix-theme",
  "tairix-util",
  "tairix-window",
 ]
@@ -2340,6 +2370,7 @@ dependencies = [
  "tairix-dma-barrier",
  "tairix-drv-display-v3d",
  "tairix-drvrt",
+ "tairix-flowgraph",
  "tairix-fuzzseed",
  "tairix-gpu",
  "tairix-inline",
@@ -3032,6 +3063,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-flowgraph"
+version = "0.0.0"
+dependencies = [
+ "tairix-mix",
+ "tairix-util",
+]
+
+[[package]]
 name = "tairix-font"
 version = "0.0.0"
 dependencies = [
@@ -3080,6 +3119,15 @@ dependencies = [
  "tairix-fuzzseed",
  "tairix-hash",
  "tairix-unicode",
+ "tairix-util",
+]
+
+[[package]]
+name = "tairix-fourier"
+version = "0.0.0"
+dependencies = [
+ "tairix-mix",
+ "tairix-parallel",
  "tairix-util",
 ]
 
@@ -4860,6 +4908,7 @@ dependencies = [
  "tairix-collections",
  "tairix-colour",
  "tairix-countryside",
+ "tairix-fourier",
  "tairix-hash",
  "tairix-land",
  "tairix-mix",
@@ -5799,6 +5848,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-crc16",
+ "tairix-fourier",
  "tairix-fuzzseed",
  "tairix-inline",
  "tairix-sound",
@@ -5840,6 +5890,7 @@ name = "tairix-spirv"
 version = "0.0.0"
 dependencies = [
  "tairix-collections",
+ "tairix-flowgraph",
  "tairix-fuzzseed",
  "tairix-spirv",
  "tairix-util",
@@ -6646,6 +6697,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-test-daymark-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-appload",
+ "tairix-daymark",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-witness",
+ "tairix-kernel-core",
+ "tairix-log",
+ "tairix-test-board-wire",
+]
+
+[[package]]
 name = "tairix-test-desktop-hover-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
@@ -6920,6 +6987,7 @@ dependencies = [
  "tairix-abi",
  "tairix-drv-fs-arxfs",
  "tairix-drv-fs-fat32",
+ "tairix-fuzzseed",
  "tairix-partition",
  "tairix-syshelp",
  "tairix-test-arxfs-image",
@@ -9690,10 +9758,15 @@ name = "tairix-test-v3d-check"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-daymark",
  "tairix-drv-display-v3d",
  "tairix-drvrt",
  "tairix-gpu",
  "tairix-gpucheck",
+ "tairix-parallel",
+ "tairix-reclaim",
+ "tairix-wintersun-app",
+ "tairix-wintersun-figure",
 ]
 
 [[package]]
@@ -10605,10 +10678,12 @@ dependencies = [
  "tairix-appconf",
  "tairix-appdata",
  "tairix-buildcfg",
+ "tairix-collections",
  "tairix-controls",
  "tairix-font",
  "tairix-fuzzseed",
  "tairix-geometry",
+ "tairix-gpu",
  "tairix-hash",
  "tairix-help",
  "tairix-icon",
@@ -10620,6 +10695,8 @@ dependencies = [
  "tairix-raster",
  "tairix-reclaim",
  "tairix-rt",
+ "tairix-shaders",
+ "tairix-spirv",
  "tairix-theme",
  "tairix-util",
  "tairix-window",
@@ -10818,6 +10895,7 @@ dependencies = [
  "tairix-crc32",
  "tairix-crypto",
  "tairix-cursor",
+ "tairix-daymark",
  "tairix-desktop-session",
  "tairix-devids",
  "tairix-devmatch",
@@ -10946,6 +11024,7 @@ dependencies = [
  "tairix-test-board-wire",
  "tairix-test-cinder-qemu-aarch64",
  "tairix-test-datetime-elevate-qemu-aarch64",
+ "tairix-test-daymark-qemu-aarch64",
  "tairix-test-desktop-hover-qemu-aarch64",
  "tairix-test-desktop-pressure-qemu-aarch64",
  "tairix-test-encrypted-root-image",

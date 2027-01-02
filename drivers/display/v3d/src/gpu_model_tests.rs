@@ -222,8 +222,9 @@ fn a_register_touched_while_held_or_through_windows_given_back_is_a_breach() {
     assert_eq!(model.breaches(), [Breach::Unmapped]);
 }
 
-/// Work starts on caches invalidated since the CPU last wrote and since what
-/// ended last did: once serves everything started until either writes again.
+/// Work starts on caches invalidated since what ended last wrote, and since the CPU last
+/// wrote anything it reads: once serves everything started until either writes again, and
+/// what the CPU writes of another job's memory beside it is nothing to it.
 #[test]
 fn a_job_started_on_caches_not_invalidated_is_a_breach() {
     let stale = |then: fn(&mut Bench)| {
@@ -235,7 +236,17 @@ fn a_job_started_on_caches_not_invalidated_is_a_breach() {
         bench.model.breaches().contains(&Breach::StaleCaches)
     };
     assert!(!stale(|_| ()), "what one start was invalidated for");
-    assert!(stale(|bench| bench.target.write(0, &[1]).expect("written")));
+    // Its own list, written again as it was.
+    assert!(stale(|bench| {
+        let mut first = [0];
+        let at = LISTS_OFFSET as usize;
+        bench.arena.read(at, &mut first).expect("read");
+        bench.arena.write(at, &first).expect("written");
+    }));
+    assert!(!stale(|bench| bench
+        .target
+        .write(0, &[1])
+        .expect("written")));
     let ended = |bench: &mut Bench| assert_eq!(bench.taken(), regs::INT_CSDDONE);
     assert!(stale(ended));
 }

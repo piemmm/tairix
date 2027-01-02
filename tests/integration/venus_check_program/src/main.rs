@@ -1,10 +1,11 @@
 //! The Venus check's `Run` program: bound to the virtio GPU in place of the
 //! display driver, it brings the device up as that driver does, drives the
 //! engine's 3D work against the device, then makes the driver's Venus backend
-//! a GPU as the driver does and holds it to the software device with
-//! `gpucheck`'s work, every step of it stated — the image work, the render
-//! work and its four-sample pass — records the verdict, or that the GPU was
-//! not served and why, and serves the seat's display.
+//! a GPU as the driver does, lets more memory go at once than the device's
+//! queue holds, and holds the GPU to the software device with `gpucheck`'s
+//! work, every step of it stated — the image work, the render work and its
+//! four-sample pass — records the verdict, or that the GPU was not served and
+//! why, and serves the seat's display, dark.
 //!
 //! On the host it is an inert stub so the workspace build, clippy and fmt
 //! still cover the file.
@@ -24,6 +25,7 @@ mod program {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use tairix_abi::driver::display::{Display, DisplayPower};
     use tairix_abi::driver::{DeviceWake, MemoryWindow, RegionCaching};
     use tairix_abi::DriverError;
     use tairix_abi::WindowError;
@@ -34,7 +36,7 @@ mod program {
     use tairix_drv_display_gpu_virtio::wire::BlobSpec;
     use tairix_drv_display_gpu_virtio::{Done, Stream};
     use tairix_drvrt::serve::log_event;
-    use tairix_gpu::Device;
+    use tairix_gpu::{Allocation, AllocationDesc, ContextDesc, Device, Error};
     use tairix_gpucheck::record::differed;
     use tairix_gpucheck::{compare, reference, reference_width, work, SUBGROUPS};
     use tairix_inline::ArrayVec;
@@ -240,6 +242,34 @@ mod program {
         );
     }
 
+    /// More memories than the device's queue has room for the unmaps of, and
+    /// the bytes of each: together most of the host-visible region.
+    const MANY: usize = 160;
+    const EACH: u64 = 256 << 10;
+
+    /// Let [`MANY`] memories the CPU reaches go at once, then make one that
+    /// needs the room of them all: it is had only once the device has unmapped
+    /// every one, and while the driver waits for that nothing else is asked of
+    /// the device.
+    fn lets_go_at_once(device: &Device) -> Result<(), Error> {
+        let memory_type = device.info().host_memory().ok_or(Error::NoSuchMemoryType)?;
+        let of = |size| AllocationDesc { size, memory_type };
+        let context = device.create_context(&ContextDesc::default())?;
+        let many: Vec<Allocation> = (0..MANY)
+            .map(|_| context.allocate(&of(EACH)))
+            .collect::<Result<_, _>>()?;
+        drop(many);
+        let next = context.allocate(&of(MANY as u64 * EACH))?;
+        let mut read = [0u8; 4];
+        next.write(0, &[1, 2, 3, 4])?;
+        next.read(0, &mut read)?;
+        if read == [1, 2, 3, 4] {
+            Ok(())
+        } else {
+            Err(Error::Malformed)
+        }
+    }
+
     /// Hold the driver's Venus backend, made a GPU as the driver makes one,
     /// to the software device, and record the verdict; `caching` is how the
     /// device mapped the first blob.
@@ -261,6 +291,8 @@ mod program {
             Err(why) => Err(format!("the software device could not be made: {why}")),
         };
         let differences = expected.and_then(|expected| {
+            lets_go_at_once(&device)
+                .map_err(|refused| format!("memory let go at once was followed by {refused}"))?;
             let answered = work(&device).map_err(|refused| format!("refused {refused}"))?;
             if answered.images.is_none() {
                 return Err("the GPU states less than the image work uses".into());
@@ -308,7 +340,9 @@ mod program {
         });
     }
 
-    /// The check, then the seat's display served for the life of the process.
+    /// The check, then the seat's display served for the life of the process,
+    /// dark: the log's rows, shown, would keep the device busy and hide a
+    /// driver waiting on it for an answer only later work brings.
     struct VenusCheck;
 
     impl Drive for VenusCheck {
@@ -318,6 +352,12 @@ mod program {
             host: &'h Host,
             wakes: &[DeviceWake],
         ) -> i32 {
+            if let Err(why) = gpu.set_power(DisplayPower::Off) {
+                record(&Failed {
+                    step: "darken the display",
+                    why,
+                });
+            }
             // Room for the node's wakes and the desk's.
             let mut all = ArrayVec::<DeviceWake, 4>::new();
             let _ = all.try_extend_from_slice(wakes);

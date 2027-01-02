@@ -7,7 +7,6 @@ mod body;
 mod cfg;
 mod declare;
 mod decorate;
-mod dominance;
 mod entry;
 mod fold;
 pub(crate) mod glsl;
@@ -55,8 +54,10 @@ pub use specialize::{Constant, ConstantId, SpecError, SpecValue, Specialized, MA
 pub use types::{MAX_MATRIX_COLUMNS, MAX_VECTOR_COMPONENTS};
 pub use view::{ImageType, Member, Scalar, Type, TypeId};
 
+use tairix_flowgraph::Fault;
+
 use crate::enumerant::{Capability, Decoration, ExecutionMode, StorageClass};
-use tairix_util::fallible::held;
+use tairix_util::fallible::{self, held};
 
 use crate::{Id, Instruction, Kind, Module, Op};
 
@@ -203,6 +204,15 @@ pub struct Refusal {
     pub word: u32,
     /// What was wrong.
     pub rule: Rule,
+}
+
+impl From<Fault> for Refusal {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Stray => Rule::Block.module(),
+            Fault::OutOfMemory => Rule::OutOfMemory.module(),
+        }
+    }
 }
 
 /// A fixed bound a module exceeded.
@@ -636,10 +646,8 @@ pub(crate) fn with_capacity<T>(capacity: usize) -> Result<Vec<T>, Refusal> {
 /// Make `list` exactly `len` copies of `value`, in the memory it holds where
 /// that suffices, failing closed.
 pub(crate) fn refill<T: Clone>(list: &mut Vec<T>, len: usize, value: T) -> Result<(), Refusal> {
-    list.clear();
-    reserve(list, len)?;
-    list.resize(len, value);
-    Ok(())
+    let filled = fallible::refill(list, len, value);
+    filled.then_some(()).ok_or(Rule::OutOfMemory.module())
 }
 
 /// Push `item`, reserving first so growth fails closed.

@@ -20,6 +20,11 @@
 //!    every device computes alike, leaves its output as the software device
 //!    does, and gives of each vertex or writes of each pixel what the software
 //!    device draws, to the bit.
+//! 5. All of that holds whichever of its ways the compiler tries a program
+//!    in, and not of the one it answers alone.
+//! 6. The first three hold of a fragment stage giving its colour as floats for
+//!    whatever pipeline it is part of: its target's pixels of any kind, blended by
+//!    the program over what the tile holds or not, of one sample or four.
 //!
 //! Runs a fixed sweep under plain `cargo test`; keeps drawing from the logged
 //! seed until `TAIRIX_FUZZ_BUDGET_SECS` elapses under `cargo xtask fuzz`.
@@ -27,16 +32,16 @@
 use std::fmt::Write;
 
 use tairix_drv_display_v3d::admit::{admit, Layout, Refusal as AdmitRefusal};
-use tairix_drv_display_v3d::compile::{compile, lanes, Refusal};
+use tairix_drv_display_v3d::compile::{compile, compile_as, lanes, Refusal, WAYS};
 use tairix_drv_display_v3d::model::{
-    listing, run, run_fragments, run_vertices, Fault, FragmentBatch, Memory, Supply, VertexBatch,
-    QPUS,
+    listing, run, run_fragments, run_vertices, Fault, FragmentBatch, Memory, Supply, Tiled,
+    VertexBatch, QPUS,
 };
 use tairix_drv_display_v3d::program::{
-    Attribute, Form, FragmentSetting, Gives, Pixel, Program, Setting, Uniform, VertexSetting,
-    DISCARD_BYTES, LANES, SHADED_ROWS, THREAD_SLOTS,
+    Attribute, Form, FragmentSetting, Gives, OwnBlend, Pixel, Program, Setting, Uniform,
+    VertexSetting, DISCARD_BYTES, LANES, SHADED_ROWS, THREAD_SLOTS,
 };
-use tairix_fuzzseed::shader::{generate, mutant, Profile, Stage, OWN_WORDS, SIDE};
+use tairix_fuzzseed::shader::{generate, in_floats, mutant, Profile, Stage, OWN_WORDS, SIDE};
 use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::compute::{Given, Held, SoftwareGpu};
 use tairix_gpu::testing::draw::{Pictures, Scene, SceneCount, SceneDraw, ScenePass};
@@ -45,6 +50,10 @@ use tairix_gpu::{
     Rasterization, Rect, Topology, VertexAttribute, VertexBuffer, VertexStep, Viewport,
 };
 use tairix_spirv::{Admitted, Component, EntryPoint, Module, Varying};
+
+mod common;
+
+use common::blend;
 
 /// Rounds per sweep.
 const ROUNDS_PER_SWEEP: u32 = 24;
@@ -170,8 +179,9 @@ const ATTRIBUTES: [Attribute; 2] = [
     },
 ];
 
-/// What a pipeline of each of the generator's stages fixes of it.
-fn setting(admitted: &Admitted, stage: Stage) -> Option<Setting> {
+/// What a pipeline of each of the generator's stages fixes of it, a fragment
+/// stage's target taking the first `taken` words of its colour.
+fn setting(admitted: &Admitted, stage: Stage, taken: u8) -> Option<Setting> {
     Some(match stage {
         Stage::Compute(_) => {
             let (at, _) = entry(admitted, tairix_spirv::Stage::Compute)?;
@@ -183,13 +193,46 @@ fn setting(admitted: &Admitted, stage: Stage) -> Option<Setting> {
             gives: Gives::Shaded((0..6).map(|word| (u32::from(word) / 4, word % 4)).collect()),
         }),
         Stage::Fragment => Setting::Fragment(FragmentSetting {
-            targets: [Some(Pixel::Words(4)), None, None, None],
+            targets: [Some(Pixel::Words(taken)), None, None, None],
             halves: false,
             multisample: false,
             points: false,
             alpha_to_coverage: false,
             tests_write: true,
         }),
+    })
+}
+
+/// A pipeline a fragment stage giving a colour of floats may be part of: its target's pixels
+/// of any kind, blended by the program or not, of one sample or four.
+fn any_pipeline(rng: &mut Prng) -> Setting {
+    let pixel = match rng.below(3) {
+        0 => Pixel::Words(*rng.pick(&[1, 2, 3, 4])),
+        1 => Pixel::Halves {
+            four: rng.below(2) == 0,
+        },
+        _ => Pixel::Blended(OwnBlend {
+            blend: blend(rng),
+            normalised: rng.below(2) == 0,
+            channels: *rng.pick(&[3, 4]),
+        }),
+    };
+    Setting::Fragment(FragmentSetting {
+        targets: [Some(pixel), None, None, None],
+        halves: !matches!(pixel, Pixel::Words(_)),
+        multisample: rng.below(2) == 0,
+        points: false,
+        alpha_to_coverage: rng.below(4) == 0,
+        tests_write: rng.below(2) == 0,
+    })
+}
+
+/// What a tile holds of a pixel's sample: each channel a part of one, and past it both ways.
+fn held((x, y): (u32, u32), sample: Option<u8>) -> [f32; 4] {
+    let at = x * 5 + y * 3 + u32::from(sample.unwrap_or(0));
+    std::array::from_fn(|channel| {
+        let step = u8::try_from((at + 7 * u32::try_from(channel).expect("small")) % 13);
+        f32::from(step.expect("small")) / 4.0 - 1.0
     })
 }
 
@@ -218,16 +261,21 @@ fn agrees(point: &EntryPoint, setting: &Setting) -> bool {
         ),
         Setting::Fragment(_) => (
             &[(0, Component::Uint), (1, Component::Float)],
-            &[(0, Component::Uint)],
+            &[(0, Component::Uint), (0, Component::Float)],
         ),
     };
     point.inputs().iter().all(|varying| of(varying, read))
         && point.outputs().iter().all(|varying| of(varying, given))
 }
 
-/// `admitted`'s entry point of `setting`'s stage lowered and compiled, or
-/// `None` where it has none a pipeline fixing it takes.
-fn compiled(admitted: &Admitted, setting: &Setting) -> Option<Result<Program, Refusal>> {
+/// `admitted`'s entry point of `setting`'s stage lowered and compiled, in the
+/// `way`th of the compiler's ways where one is given, or `None` where it has none
+/// a pipeline fixing it takes, or that way has not the registers for it.
+fn compiled(
+    admitted: &Admitted,
+    setting: &Setting,
+    way: Option<usize>,
+) -> Option<Result<Program, Refusal>> {
     let (_, point) = entry(admitted, setting.stage())?;
     if !agrees(point, setting) {
         return None;
@@ -237,11 +285,15 @@ fn compiled(admitted: &Admitted, setting: &Setting) -> Option<Result<Program, Re
         Setting::Compute(size) => *size,
         _ => [1; 3],
     };
-    Some(
-        tairix_shaderir::lower(admitted, point, &specialized, size, lanes(setting))
-            .map_err(Refusal::from)
-            .and_then(|shader| compile(shader, point, setting)),
-    )
+    let shader = tairix_shaderir::lower(admitted, point, &specialized, size, lanes(setting));
+    let shader = match shader {
+        Ok(shader) => shader,
+        Err(fault) => return Some(Err(fault.into())),
+    };
+    match way {
+        Some(way) => compile_as(way, shader, point, setting).transpose(),
+        None => Some(compile(shader, point, setting)),
+    }
 }
 
 /// Whether a write to `byte` is one `program` may make: a generated module
@@ -329,7 +381,16 @@ fn ran(
                 }
             }
         }
-        (Setting::Fragment(_), Form::Fragment(form)) => {
+        (Setting::Fragment(setting), Form::Fragment(form)) => {
+            let samples = |(x, y): (u32, u32)| match setting.multisample {
+                _ if !is_covered((x, y)) => 0,
+                true => u8::try_from(1 + (x * 7 + y * 3) % 15).expect("four samples"),
+                false => 1,
+            };
+            let memory = &mut Tiled {
+                memory,
+                held: |_, pixel, sample| Some(held(pixel, sample)),
+            };
             drawn.resize((SIDE * SIDE) as usize, None);
             for batch in covered_quads().chunks(lanes / 4) {
                 // A batch of fewer quads has none past them.
@@ -344,7 +405,7 @@ fn ran(
                     supply,
                     &FragmentBatch {
                         pixels,
-                        coverage: pixels.map(|pixel| u8::from(is_covered(pixel))),
+                        coverage: pixels.map(samples),
                         centre_w: [1.0; LANES as usize],
                         centroid_w: [1.0; LANES as usize],
                         depth: [0.25; LANES as usize],
@@ -383,6 +444,7 @@ fn check(program: &Program, setting: &Setting, inputs: &Inputs, generated: bool)
     let bindings = program.bindings.clone();
     let layout = Layout {
         bindings: &bindings,
+        stores: &[],
         max_workgroup_bytes: REGION_BYTES / WORKGROUP_SLOTS,
         max_scratch_bytes: SCRATCH_BOUND,
         push_bytes: 16,
@@ -449,10 +511,14 @@ fn check(program: &Program, setting: &Setting, inputs: &Inputs, generated: bool)
     let drawn = match ran(program, setting, &mut memory, &supply) {
         Ok(drawn) => drawn,
         Err(Fault::Runaway) if !generated => Vec::new(),
-        Err(fault) => panic!(
-            "admitted, then {fault:?} on the model:\n{}",
-            listing(program, fault.at().unwrap_or(0), 40)
-        ),
+        Err(fault) => {
+            let whole = (program.code.len() - 1, usize::MAX);
+            let (at, before) = fault.at().map_or(whole, |at| (at, 40));
+            panic!(
+                "admitted, then {fault:?} on the model:\n{}",
+                listing(program, at, before)
+            )
+        }
     };
     for (at, (&now, &before)) in memory.words.iter().zip(&inputs.memory).enumerate() {
         let byte = u32::try_from(at * 4).expect("a small address");
@@ -738,9 +804,9 @@ OpFunctionEnd
 "#;
 
 /// What the model left held to what the software device does: the output
-/// buffer, each vertex's words, and each pixel's a fragment was kept of, one
-/// discarded or uncovered leaving its target as it was cleared.
-fn same(model: &Left, software: &Left, stage: Stage, inputs: &Inputs, text: &str) {
+/// buffer, and the first `words` of each vertex's and of each pixel's a fragment
+/// was kept of, one discarded or uncovered leaving its target as it was cleared.
+fn same(model: &Left, software: &Left, words: usize, inputs: &Inputs, text: &str) {
     let unlike = |a: &[u32], b: &[u32]| a.iter().zip(b).position(|(a, b)| a != b);
     if let Some(at) = unlike(&model.output, &software.output) {
         panic!(
@@ -748,8 +814,6 @@ fn same(model: &Left, software: &Left, stage: Stage, inputs: &Inputs, text: &str
             model.output[at], software.output[at], inputs.groups
         );
     }
-    // A fragment's target holds four words of what it ends with.
-    let words = if stage == Stage::Vertex { 6 } else { 4 };
     for (at, (model, software)) in model.drawn.iter().zip(&software.drawn).enumerate() {
         let (model, software) = (model.unwrap_or_default(), software.unwrap_or_default());
         if let Some(word) = unlike(&model[..words], &software[..words]) {
@@ -771,24 +835,39 @@ fn run_round(rng: &mut Prng, gpu: &SoftwareGpu, stage: Stage) {
         .unwrap_or_else(|refusal| panic!("{refusal:?} refused the generated module\n{text}"));
     let inputs = Inputs::draw(rng);
     let module = admitted.module().bytes().to_vec();
-    let fixed = setting(&admitted, stage).expect("its own stage");
-    match compiled(&admitted, &fixed) {
-        Some(Ok(program)) => {
-            let left = check(&program, &fixed, &inputs, true);
-            if exact {
-                let left = left.unwrap_or_else(|| panic!("not admitted:\n{text}"));
-                same(
-                    &left,
-                    &on_software(gpu, admitted, stage, &inputs),
-                    stage,
-                    &inputs,
-                    &text,
-                );
-            }
+    let taken = rng.pick(&[1, 2, 3, 4]).to_owned();
+    let fixed = setting(&admitted, stage, taken).expect("its own stage");
+    let another = rng.below(WAYS);
+    let mut left = Vec::new();
+    for way in [None, Some(another)] {
+        match compiled(&admitted, &fixed, way) {
+            Some(Ok(program)) => left.push(check(&program, &fixed, &inputs, true)),
+            Some(Err(Refusal::Budget)) => {}
+            Some(Err(refusal)) => panic!("{refusal:?} compiling, {way:?}\n{text}"),
+            None => assert!(way.is_some(), "no entry point of {stage:?} in\n{text}"),
         }
-        Some(Err(Refusal::Budget)) => {}
-        Some(Err(refusal)) => panic!("{refusal:?} compiling\n{text}"),
-        None => panic!("no entry point of {stage:?} in\n{text}"),
+    }
+    if let Some(text) = in_floats(&text).filter(|_| stage == Stage::Fragment) {
+        let admitted = tairix_spirv::assemble::admit(&text)
+            .unwrap_or_else(|refusal| panic!("{refusal:?} refused the module in floats\n{text}"));
+        let any = any_pipeline(rng);
+        match compiled(&admitted, &any, None).expect("its own stage") {
+            Ok(program) => drop(check(&program, &any, &inputs, true)),
+            Err(Refusal::Budget) => {}
+            Err(refusal) => panic!("{refusal:?} compiling for {any:?}\n{text}"),
+        }
+    }
+    if exact && !left.is_empty() {
+        let software = on_software(gpu, admitted, stage, &inputs);
+        for left in left {
+            let left = left.unwrap_or_else(|| panic!("not admitted:\n{text}"));
+            let words = if stage == Stage::Vertex {
+                OWN_WORDS as usize
+            } else {
+                usize::from(taken)
+            };
+            same(&left, &software, words, &inputs, &text);
+        }
     }
     for _ in 0..MUTANTS_PER_ROUND {
         let bytes = mutant(rng, &module);
@@ -798,10 +877,10 @@ fn run_round(rng: &mut Prng, gpu: &SoftwareGpu, stage: Stage) {
         let Ok(admitted) = Admitted::new(module) else {
             continue;
         };
-        let Some(fixed) = setting(&admitted, stage) else {
+        let Some(fixed) = setting(&admitted, stage, taken) else {
             continue;
         };
-        match compiled(&admitted, &fixed) {
+        match compiled(&admitted, &fixed, None) {
             Some(Ok(program)) => {
                 check(&program, &fixed, &inputs, false);
             }
@@ -880,8 +959,8 @@ fn a_program_given_the_scratch_it_declares_runs_its_spills_contained() {
     // Its spills take a slot more scratch than the workgroup region gives it:
     // provisioned as it declares, it is admitted and runs contained.
     let admitted = tairix_spirv::assemble::admit(&spilling(128)).expect("admitted");
-    let fixed = setting(&admitted, Stage::Compute(16)).expect("a compute stage");
-    let program = compiled(&admitted, &fixed)
+    let fixed = setting(&admitted, Stage::Compute(16), 4).expect("a compute stage");
+    let program = compiled(&admitted, &fixed, None)
         .expect("a compute entry point")
         .expect("compiled");
     assert!(

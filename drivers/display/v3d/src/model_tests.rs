@@ -5,11 +5,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{run, Fault, Lanes, Memory, Reach, Supply, N, UNGIVEN};
-use crate::admit::tests::{end, magic, mov, nop, op, program, rf, sig, Operand};
+use crate::admit::tests::{branch, end, magic, mov, nop, op, program, rf, sig, together, Operand};
 use crate::program::{ComputeForm, Form, Threads, Uniform};
 use crate::qpu::{
-    AddOp, Alu, Cond, CondField, Dest, Flags, Input, Instruction, Magic, MulOp, Mux, Pack, Push,
-    ReadB, Rotation, Signals, Slot, Unpack,
+    AddOp, Alu, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic, MulOp, Mux,
+    Pack, Push, ReadB, Rotation, Signals, Slot, Unpack,
 };
 use crate::texture::{AccessType, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE};
 
@@ -228,18 +228,6 @@ fn moved(dest: Dest, from: Mux, up: u8, cond: Cond) -> Instruction {
             mul_cond: cond,
             ..Flags::NONE
         }),
-    })
-}
-
-/// `first`'s add operation and `second`'s multiply operation issued together,
-/// `second` naming the read addresses.
-fn together(first: Instruction, second: Instruction) -> Instruction {
-    let (Instruction::Alu(first), Instruction::Alu(second)) = (first, second) else {
-        panic!("two ALU instructions");
-    };
-    Instruction::Alu(Alu {
-        add: first.add,
-        ..second
     })
 }
 
@@ -467,4 +455,69 @@ fn a_lane_never_started_has_no_multisample_flags() {
         let started = N - usize::from(up) < 5;
         assert_eq!(seen != 0, started, "lane {}", N - usize::from(up));
     }
+}
+
+/// A thread's last three instructions run as its successor is started: they write no
+/// register, nor does an SFU's result land in one; they read none it is given and, past the
+/// first, no uniform; they hand the TMU nothing and wait for none in the last; and what the
+/// TMU answered is collected by then.
+#[test]
+fn a_thread_leaves_its_successor_nothing_as_it_ends() {
+    let acc = |from| mov(magic(Magic::R0), from, Cond::Always);
+    let load = mov(magic(Magic::Tmua), 5, Cond::Always);
+    let nowhere = Some(magic(Magic::Nop));
+    let wait = op(AddOp::TmuWt, nowhere, None, None);
+    let into = Some(Dest::Reg(rf(6)));
+    let sfu = op(AddOp::Recip, into, Some(Operand::Rf(5)), None);
+    let uniform = sig(Signals::LDUNIF, None);
+    // What comes of `inst` so many instructions past the end's first, and `before` it, from
+    // the end's first on.
+    let ended = |before: &[Instruction], at: usize, mut inst: Instruction| {
+        let mut code = vec![given(5)];
+        code.extend_from_slice(before);
+        let first = code.len();
+        code.extend(end());
+        if let (0, Instruction::Alu(alu)) = (at, &mut inst) {
+            alu.signals = alu.signals | Signals::THRSW;
+        }
+        code[first + at] = inst;
+        let mut memory = Memory { words: vec![0; 32] };
+        let fault = ran(&code, &[0x40, 0], &mut memory).err();
+        fault.map(|fault| match fault {
+            Fault::Partition(ip) => Fault::Partition(ip - first),
+            Fault::Uniforms(ip) => Fault::Uniforms(ip - first),
+            Fault::Queue(ip) => Fault::Queue(ip - first),
+            Fault::Lookup(ip) => Fault::Lookup(ip - first),
+            Fault::Unmodelled(ip) => Fault::Unmodelled(ip - first),
+            fault => fault,
+        })
+    };
+    for at in 0..3 {
+        let own = mov(Dest::Reg(rf(6)), 5, Cond::Always);
+        assert_eq!(ended(&[], at, own), Some(Fault::Partition(at)));
+        assert_eq!(ended(&[], at, acc(0)), Some(Fault::Partition(at)));
+        assert_eq!(ended(&[], at, acc(5)), None);
+        assert_eq!(ended(&[], at, load), Some(Fault::Lookup(at)));
+        let taken = (at > 0).then_some(Fault::Uniforms(at));
+        assert_eq!(ended(&[], at, uniform), taken);
+        assert_eq!(ended(&[], at, sfu), Some(Fault::Partition(at + 1)));
+        let waited = (at == 2).then_some(Fault::Unmodelled(at));
+        assert_eq!(ended(&[], at, wait), waited);
+    }
+    assert_eq!(ended(&[sfu], 1, nop()), Some(Fault::Partition(0)));
+    assert_eq!(ended(&[sfu, nop()], 1, nop()), None);
+    assert_eq!(ended(&[load], 1, nop()), Some(Fault::Queue(3)));
+}
+
+/// A branch moves the stream no further than its end, whether or not anything is read
+/// there: the QPU fetches ahead from where it lands.
+#[test]
+fn a_branch_past_the_stream_s_end_is_a_fault() {
+    let taken = |skip: u32| {
+        let mut code = vec![branch(BranchCond::Always, 0), nop(), nop(), nop()];
+        code.extend(end());
+        ran(&code, &[skip, 0], &mut Memory { words: Vec::new() })
+    };
+    assert_eq!(taken(4), Ok(()));
+    assert_eq!(taken(8), Err(Fault::Uniforms(0)));
 }

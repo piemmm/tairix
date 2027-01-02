@@ -2310,6 +2310,71 @@ const VENUS_ON_Q35: QemuTest = QemuTest {
     expect: Expect::Pass,
 };
 
+/// The `WinterSun` client vertical, which [`TESTS`] runs on two boards: one the
+/// CPU draws the game on, and one whose GPU does.
+const WINTERSUN_CLIENT: QemuTest = QemuTest {
+    package: "tairix-test-wintersun-client-qemu-aarch64",
+    binary: "tairix-test-wintersun-client-qemu-aarch64",
+    target: "aarch64-tairix-none",
+    profile: Profile::Dev,
+    cpus: 1,
+    timeout: Duration::from_secs(300),
+    ram_mib: Some(tairix_test_board_wire::WINTERSUN_CLIENT_RAM_MIB),
+    disk_sectors: None,
+    netstack_peer: NetPeerMode::None,
+    display: Display::Ramfb,
+    crypto: false,
+    fs_disk: FsDisk::AutoloadRootDisk,
+    rtc_base: None,
+    keyboard: None,
+    typed_keys: &[
+        TypedStep::text(
+            AUTOLOAD_INPUT_KEY_MARKER,
+            AUTOLOAD_INPUT_ARMED_OCCURRENCES,
+            UNLOCK_PASSPHRASE_LINE,
+        ),
+        TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
+        // The terminal's window is on screen, so its shell is already
+        // spawned and the line waits in its pty until the shell reads it.
+        TypedStep::text(WINDOW_SHOWN_MARKER, 1, WINTERSUN_COMMAND_LINE),
+        // Each key is held until the dump keyed on the same witness is on
+        // disk, so every dump holds the state before the next change.
+        TypedStep::named(WINDOW_SHOWN_MARKER, 2, &[NamedKey::F11]),
+        TypedStep::named(WINDOW_SIZED_MARKER, 1, &[NamedKey::Escape]),
+    ],
+    screendumps: &[
+        ScreendumpPlan {
+            marker: WINDOW_SHOWN_MARKER,
+            occurrences: 2,
+            suffix: WINTERSUN_OPEN_DUMP,
+            assert: assert_wintersun_open_screendump,
+        },
+        ScreendumpPlan {
+            marker: WINDOW_SIZED_MARKER,
+            occurrences: 1,
+            suffix: WINTERSUN_FULLSCREEN_DUMP,
+            assert: assert_wintersun_fullscreen_screendump,
+        },
+        ScreendumpPlan {
+            marker: WINDOW_SIZED_MARKER,
+            occurrences: 2,
+            suffix: WINTERSUN_RESTORED_DUMP,
+            assert: assert_wintersun_restored_screendump,
+        },
+        ScreendumpPlan {
+            marker: WINDOW_SIZED_MARKER,
+            occurrences: 3,
+            suffix: WINTERSUN_MAXIMIZED_DUMP,
+            assert: assert_wintersun_maximized_screendump,
+        },
+    ],
+    pointer_script: Some(wintersun_pointer_script),
+    bounded_pointer_script: false,
+    cpu: None,
+    serial: &[],
+    expect: Expect::Pass,
+};
+
 /// An enrolment [`TESTS`] runs twice, the second time with its input
 /// devices on the PCI host.
 const AUTOLOAD_INPUT_RISCV64: QemuTest = QemuTest {
@@ -8857,67 +8922,102 @@ static TESTS: &[QemuTest] = &[
     //
     // Single CPU and the same 300-second *inactivity* budget its siblings
     // carry: the longest the guest may fall silent, never a runtime deadline.
+    WINTERSUN_CLIENT,
+    // `plans/GPU.md` GP7.6: the same run on a board whose only display is a
+    // Venus GPU, which draws the game: full screen it is promoted. Each state
+    // is photographed once the game records its scene there whole, because
+    // frames short of ground still being made are shown before it, and held
+    // to the scene this host draws as nearly as two engines' pictures lie.
     QemuTest {
-        package: "tairix-test-wintersun-client-qemu-aarch64",
-        binary: "tairix-test-wintersun-client-qemu-aarch64",
-        target: "aarch64-tairix-none",
-        profile: Profile::Dev,
-        cpus: 1,
-        timeout: Duration::from_secs(300),
-        ram_mib: Some(tairix_test_board_wire::WINTERSUN_CLIENT_RAM_MIB),
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::Ramfb,
-        crypto: false,
-        fs_disk: FsDisk::AutoloadRootDisk,
-        rtc_base: None,
-        keyboard: None,
+        binary: "tairix-test-wintersun-gpu-qemu-aarch64",
+        display: VENUS_GPU,
+        fs_disk: FsDisk::VirtioGpuRootDisk,
         typed_keys: &[
             TypedStep::text(
                 AUTOLOAD_INPUT_KEY_MARKER,
-                AUTOLOAD_INPUT_ARMED_OCCURRENCES,
+                AUTOLOAD_INPUT_ARMED_OCCURRENCES + 1,
                 UNLOCK_PASSPHRASE_LINE,
             ),
             TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
-            // The terminal's window is on screen, so its shell is already
-            // spawned and the line waits in its pty until the shell reads it.
             TypedStep::text(WINDOW_SHOWN_MARKER, 1, WINTERSUN_COMMAND_LINE),
-            // Each key is held until the dump keyed on the same witness is on
-            // disk, so every dump holds the state before the next change.
-            TypedStep::named(WINDOW_SHOWN_MARKER, 2, &[NamedKey::F11]),
-            TypedStep::named(WINDOW_SIZED_MARKER, 1, &[NamedKey::Escape]),
+            TypedStep::named(WINTERSUN_SCENE_MARKER, 1, &[NamedKey::F11]),
+            TypedStep::named(WINTERSUN_SCENE_MARKER, 2, &[NamedKey::Escape]),
+        ],
+        screendumps: &[
+            ScreendumpPlan {
+                marker: WINTERSUN_SCENE_MARKER,
+                occurrences: 1,
+                suffix: WINTERSUN_OPEN_DUMP,
+                assert: assert_wintersun_open_screendump,
+            },
+            ScreendumpPlan {
+                marker: WINTERSUN_SCENE_MARKER,
+                occurrences: 2,
+                suffix: WINTERSUN_FULLSCREEN_DUMP,
+                assert: assert_wintersun_fullscreen_screendump,
+            },
+            ScreendumpPlan {
+                marker: WINTERSUN_SCENE_MARKER,
+                occurrences: 3,
+                suffix: WINTERSUN_RESTORED_DUMP,
+                assert: assert_wintersun_restored_screendump,
+            },
+            ScreendumpPlan {
+                marker: WINTERSUN_SCENE_MARKER,
+                occurrences: 4,
+                suffix: WINTERSUN_MAXIMIZED_DUMP,
+                assert: assert_wintersun_maximized_screendump,
+            },
+        ],
+        pointer_script: Some(wintersun_gpu_pointer_script),
+        ..WINTERSUN_CLIENT
+    },
+    // `plans/GPU.md` GP12: Daymark on a board whose only display is a Venus GPU,
+    // launched by name at a terminal's shell and held at one moment. Its window is
+    // photographed as it opened and full screen, each time on the demo's own record
+    // that the moment is on screen whole, and each picture is held to the one this
+    // host's software device draws of it, an eighth as large. `Escape`, held until
+    // the second is on disk, brings on the guest's last witness. Any program
+    // exiting nonzero once the demo has loaded fails it there and then.
+    QemuTest {
+        package: "tairix-test-daymark-qemu-aarch64",
+        binary: "tairix-test-daymark-qemu-aarch64",
+        ram_mib: Some(tairix_test_board_wire::GPU_CLIENT_RAM_MIB),
+        display: VENUS_GPU,
+        fs_disk: FsDisk::VirtioGpuRootDisk,
+        typed_keys: &[
+            TypedStep::text(
+                AUTOLOAD_INPUT_KEY_MARKER,
+                AUTOLOAD_INPUT_ARMED_OCCURRENCES + 1,
+                UNLOCK_PASSPHRASE_LINE,
+            ),
+            TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
+            TypedStep::text(WINDOW_SHOWN_MARKER, 1, DAYMARK_COMMAND_LINE),
+            TypedStep::named(DAYMARK_SHOWN_MARKER, 1, &[NamedKey::F11]),
+            TypedStep::named(DAYMARK_SHOWN_MARKER, 2, &[NamedKey::Escape]),
         ],
         screendumps: &[
             ScreendumpPlan {
                 marker: WINDOW_SHOWN_MARKER,
                 occurrences: 2,
-                suffix: WINTERSUN_OPEN_DUMP,
-                assert: assert_wintersun_open_screendump,
+                suffix: DAYMARK_MAKING_DUMP,
+                assert: assert_daymark_making_screendump,
             },
             ScreendumpPlan {
-                marker: WINDOW_SIZED_MARKER,
+                marker: DAYMARK_SHOWN_MARKER,
                 occurrences: 1,
-                suffix: WINTERSUN_FULLSCREEN_DUMP,
-                assert: assert_wintersun_fullscreen_screendump,
+                suffix: DAYMARK_OPEN_DUMP,
+                assert: assert_daymark_open_screendump,
             },
             ScreendumpPlan {
-                marker: WINDOW_SIZED_MARKER,
+                marker: DAYMARK_SHOWN_MARKER,
                 occurrences: 2,
-                suffix: WINTERSUN_RESTORED_DUMP,
-                assert: assert_wintersun_restored_screendump,
-            },
-            ScreendumpPlan {
-                marker: WINDOW_SIZED_MARKER,
-                occurrences: 3,
-                suffix: WINTERSUN_MAXIMIZED_DUMP,
-                assert: assert_wintersun_maximized_screendump,
+                suffix: DAYMARK_FULLSCREEN_DUMP,
+                assert: assert_daymark_fullscreen_screendump,
             },
         ],
-        pointer_script: Some(wintersun_pointer_script),
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
+        pointer_script: Some(terminal_pointer_script),
+        ..WINTERSUN_CLIENT
     },
     // `plans/GPU.md` GP6.5: a window a device draws, shown end to end. The
     // board's only display is a virtio GPU, the pointer on its cursor plane.
@@ -12494,9 +12594,200 @@ fn compute_wallpaper_on((width, height): (u32, u32)) -> Result<ExpectedWallpaper
     })
 }
 
+/// The line the Daymark vertical types at the terminal's shell, from its shared
+/// contract.
+const DAYMARK_COMMAND_LINE: &str = tairix_test_daymark_qemu_aarch64::COMMAND_LINE;
+
+/// The demo's record that the moment it holds is on screen whole.
+const DAYMARK_SHOWN_MARKER: &str = tairix_daymark::record::HELD_SHOWN_MESSAGE;
+
+/// The Daymark vertical's dumps: its window while its scene is made, as the moment is first
+/// shown in it, and full screen.
+const DAYMARK_MAKING_DUMP: &str = "making";
+const DAYMARK_OPEN_DUMP: &str = "open";
+const DAYMARK_FULLSCREEN_DUMP: &str = "fullscreen";
+
+/// How many of a picture's pixels across and down one of the demo's reference stands for:
+/// enough that this host's software device draws it in a moment.
+const DAYMARK_BLOCK: u32 = 8;
+
+/// The demo's moment as this host's software device draws it in `size` pixels, each of
+/// them its red, green, blue and alpha.
+fn daymark_reference(size: (u32, u32)) -> Result<Vec<[u8; 4]>, String> {
+    use std::sync::Arc;
+
+    use tairix_daymark::gpu::Engine;
+    use tairix_daymark::journey::Moment;
+    use tairix_daymark::scene::{Fineness, Frame, Scene, Wanted};
+    use tairix_gpu::kit::{flat, Kit};
+    use tairix_gpu::{ContextDesc, Format};
+    use tairix_parallel::SERIAL;
+
+    const FORMAT: Format = Format::Rgba8Unorm;
+    let fail = |what: &dyn std::fmt::Display| format!("daymark reference: {what}");
+    let refused = |error: tairix_gpu::Error| fail(&error);
+    let at = tairix_test_daymark_qemu_aarch64::MOMENT.parse();
+    let moment = Moment::at(at.map_err(|e: std::num::ParseFloatError| fail(&e))?);
+    let (scene, stock) = Scene::new(Fineness::SHOWN, &SERIAL, &mut |_| ()).map_err(|e| fail(&e))?;
+    let device = tairix_gpucheck::software(1 << 31, Arc::new(NeverMoves)).map_err(refused)?;
+    let context = device.create_context(&ContextDesc::default());
+    let context = Arc::new(context.map_err(refused)?);
+    let mut engine = Engine::new((&device, &context), FORMAT, &stock).map_err(refused)?;
+    engine.fit(engine.passes().targets(size).map_err(refused)?);
+    let canvas = engine.passes().canvas(size).map_err(refused)?;
+    let mut frame = Frame::default();
+    scene
+        .work_out(&moment, &Wanted::whole(size), &mut frame, &SERIAL)
+        .map_err(|e| fail(&e))?;
+    let onto = (canvas.view(), size);
+    engine.draw(&frame, onto, None).map_err(refused)?;
+    let kit = Kit::new(&device, &context).map_err(refused)?;
+    let held = kit.read(canvas.image(), &flat(size, FORMAT), 4);
+    Ok(held.map_err(refused)?.as_chunks().0.to_vec())
+}
+
+/// `region` of `image` shows the demo's moment in a `client` of its own, except inside
+/// `masked`: the mean of each block of its pixels lies near the one pixel this host draws
+/// for it. A block an edge crosses may lie far from it; few are crossed by one.
+fn assert_daymark_scene(
+    t: &QemuTest,
+    path: &Path,
+    image: &tairix_qemu::screendump::Image,
+    (client, region): (tairix_geometry::Rect, tairix_geometry::Rect),
+    masked: &[tairix_geometry::Rect],
+) -> Result<(), String> {
+    use tairix_geometry::{to_i32, Point, Rect};
+
+    let (wide, tall) = (client.width / DAYMARK_BLOCK, client.height / DAYMARK_BLOCK);
+    let reference = daymark_reference((wide, tall))?;
+    let screen = Rect::new(0, 0, image.width, image.height);
+    let region = region.intersection(&client).intersection(&screen);
+    let mean = |column: u32, row: u32| -> Option<[u32; 3]> {
+        let mut sums = [0u32; 3];
+        for (dx, dy) in (0..DAYMARK_BLOCK).flat_map(|y| (0..DAYMARK_BLOCK).map(move |x| (x, y))) {
+            let at = Point::new(
+                client.left() + to_i32(column * DAYMARK_BLOCK + dx),
+                client.top() + to_i32(row * DAYMARK_BLOCK + dy),
+            );
+            if !region.contains(at) || masked.iter().any(|rect| rect.contains(at)) {
+                return None;
+            }
+            let pixel = image.pixel(u32::try_from(at.x).ok()?, u32::try_from(at.y).ok()?);
+            for (sum, part) in sums.iter_mut().zip(<[u8; 3]>::from(pixel.ok()?)) {
+                *sum += u32::from(part);
+            }
+        }
+        Some(sums.map(|sum| sum / (DAYMARK_BLOCK * DAYMARK_BLOCK)))
+    };
+    let mut apart = Vec::new();
+    for (column, row) in (0..tall).flat_map(|row| (0..wide).map(move |column| (column, row))) {
+        let drawn = reference.get((row * wide + column) as usize);
+        if let Some((shown, drawn)) = mean(column, row).zip(drawn) {
+            let parts = shown.iter().zip(drawn);
+            let most = parts
+                .map(|(&shown, &drawn)| shown.abs_diff(drawn.into()))
+                .max();
+            apart.push(most.unwrap_or(0));
+        }
+    }
+    apart.sort_unstable();
+    let share = |thousandths: usize| apart.get(apart.len() * thousandths / 1000).copied();
+    let of = format!(
+        "test --qemu ({}): {} at a {}x{} client",
+        t.name(),
+        path.display(),
+        client.width,
+        client.height
+    );
+    match (share(500), share(900)) {
+        (Some(half), Some(most)) if half <= 6 && most <= 28 => Ok(()),
+        (Some(half), Some(most)) => Err(format!(
+            "{of} is not the demo's moment: half its blocks lie within {half} codes of it, and \
+             nine in ten within {most}"
+        )),
+        _ => Err(format!("{of} compared nothing")),
+    }
+}
+
+/// The demo's window in each size state the vertical puts it through.
+fn daymark_window() -> Result<ServedWindow, String> {
+    served_window(tairix_daymark::OPENS, tairix_daymark::SIZING)
+}
+
+/// While its scene is made the demo's window shows a plate saying so in its middle, and
+/// nothing else of its own.
+fn assert_daymark_making_screendump(
+    t: &QemuTest,
+    path: &Path,
+    _serial: &str,
+) -> Result<(), String> {
+    let window = daymark_window()?;
+    let client = window.restored.client.intersection(&window.work_area);
+    let image = read_screendump(t, path)?;
+    // How many pixels of so many rows of it, from one down, are as bright as words are.
+    let words = |from: i32, rows: i32| -> Result<usize, String> {
+        let mut bright = 0;
+        for y in (client.top() + from..).take(rows.unsigned_abs() as usize) {
+            for x in client.left()..client.right() {
+                let off = |at: i32| u32::try_from(at).map_err(|e| format!("off the screen: {e}"));
+                let (red, green, blue) = image.pixel(off(x)?, off(y)?)?;
+                bright += usize::from(red.min(green).min(blue) > 200);
+            }
+        }
+        Ok(bright)
+    };
+    let tall = tairix_geometry::to_i32(client.height);
+    let (said, about) = (words(tall * 2 / 5, tall / 5)?, words(tall / 8, tall / 5)?);
+    if said > 100 && about == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "test --qemu ({}): {} shows {said} pixels of words in the window's middle and {about} \
+         above it, where the demo says its scene is being made",
+        t.name(),
+        path.display()
+    ))
+}
+
+/// The demo's window shows the moment it holds.
+fn assert_daymark_open_screendump(t: &QemuTest, path: &Path, _serial: &str) -> Result<(), String> {
+    let window = daymark_window()?;
+    let image = read_screendump(t, path)?;
+    let mut masked = plate_corners(window.restored.outer).to_vec();
+    masked.push(cursor_footprint(corner_rest()));
+    let shown = (window.restored.client, window.work_area);
+    assert_daymark_scene(t, path, &image, shown, &masked)
+}
+
+/// Full screen, its frames promoted, the whole scan-out shows it.
+fn assert_daymark_fullscreen_screendump(
+    t: &QemuTest,
+    path: &Path,
+    serial: &str,
+) -> Result<(), String> {
+    let window = daymark_window()?;
+    assert_sized_witness(
+        t,
+        serial,
+        1,
+        (
+            tairix_controls::WindowSizeState::Fullscreen,
+            tairix_wm::Presentation::PROMOTED,
+        ),
+        window.fullscreen,
+    )?;
+    let image = read_screendump(t, path)?;
+    let screen = tairix_geometry::Rect::new(0, 0, image.width, image.height);
+    let masked = [cursor_footprint(corner_rest())];
+    assert_daymark_scene(t, path, &image, (window.fullscreen, screen), &masked)
+}
+
 /// The line the `WinterSun` client vertical types at the terminal's shell, from
 /// its shared contract.
 const WINTERSUN_COMMAND_LINE: &str = tairix_test_wintersun_client_qemu_aarch64::COMMAND_LINE;
+
+/// The game's record that a GPU's reference scene is on screen whole.
+const WINTERSUN_SCENE_MARKER: &str = tairix_wintersun_app::record::REFERENCE_SHOWN_MESSAGE;
 
 /// The `WinterSun` client vertical's first dump: the game's window as it opened.
 const WINTERSUN_OPEN_DUMP: &str = "open";
@@ -12507,9 +12798,9 @@ const WINTERSUN_RESTORED_DUMP: &str = "restored";
 /// The game's window maximised from its title bar.
 const WINTERSUN_MAXIMIZED_DUMP: &str = "maximized";
 
-/// The cascade slot the game's window opens in: the second, because the
-/// terminal it is launched from is the first window any client opens here.
-const WINTERSUN_CASCADE_SLOT: u64 = 1;
+/// The cascade slot a window launched from a terminal opens in: the second, because the
+/// terminal is the first window any client opens here.
+const FROM_TERMINAL_SLOT: u64 = 1;
 
 /// Where the pointer rests while a script photographs the desktop: the
 /// screen's last pixel, on no window short of a fullscreen one and past the
@@ -12520,9 +12811,9 @@ fn corner_rest() -> tairix_geometry::Point {
     tairix_geometry::Point::new(width as i32 - 1, height as i32 - 1)
 }
 
-/// The game's window in each size state the vertical puts it through, as the
+/// A client's window in each size state a vertical puts it through, as the
 /// production window manager lays it out.
-struct WintersunWindow {
+struct ServedWindow {
     /// The window as it opened, which restoring returns it to.
     restored: tairix_controls::FrameLayout,
     /// The client in fullscreen.
@@ -12539,20 +12830,28 @@ struct WintersunWindow {
     work_area: tairix_geometry::Rect,
 }
 
-/// Rebuild [`WintersunWindow`] by driving a host copy of the window manager as
-/// the session drives it for the game: the window the game asks for, decorated
-/// and resizable within the game's declared range and placed in its cascade
-/// slot by the session's own rule, then put through fullscreen, restore and
-/// the size toggle by the compositor's own transitions, each rectangle read
-/// back rather than derived here.
-fn wintersun_window() -> Result<WintersunWindow, String> {
+/// The game's window in each size state its vertical puts it through.
+fn wintersun_window() -> Result<ServedWindow, String> {
+    use tairix_wintersun_app::shell::{OPEN_HEIGHT, OPEN_WIDTH, SIZING};
+    served_window((OPEN_WIDTH, OPEN_HEIGHT), SIZING)
+}
+
+/// Rebuild a [`ServedWindow`] by driving a host copy of the window manager as the
+/// session drives it for a client launched from the terminal: the window it asks for, of
+/// `opens` logical pixels, decorated and resizable as `sizing` says and placed in its
+/// cascade slot by the session's own rule, then put through fullscreen, restore and the
+/// size toggle by the compositor's own transitions, each rectangle read back rather than
+/// derived here.
+fn served_window(
+    opens: (u32, u32),
+    sizing: tairix_abi::window_ipc::WindowSizing,
+) -> Result<ServedWindow, String> {
     use tairix_abi::desktop::{Appearance, DesktopInfo};
     use tairix_controls::{WindowControlKind, WindowSizeState};
     use tairix_desktop_session::windows::placed_outer;
-    use tairix_wintersun_app::shell::{OPEN_HEIGHT, OPEN_WIDTH, SIZING};
     use tairix_wm::{Compositor, Surface};
 
-    let fail = |what: &str| format!("wintersun window: {what}");
+    let fail = |what: &str| format!("served window: {what}");
     let theme = booted_theme();
     let scale = RECONSTRUCTION_SCALE;
     let (width, height) = ramfb_screen();
@@ -12561,30 +12860,26 @@ fn wintersun_window() -> Result<WintersunWindow, String> {
     let desktop = DesktopInfo::new(width, height, 100, Appearance::default())
         .and_then(tairix_window::Desktop::new)
         .map_err(|e| fail(&format!("desktop: {e:?}")))?;
-    let (client_w, client_h) = desktop.window_size(OPEN_WIDTH, OPEN_HEIGHT);
+    let (client_w, client_h) = desktop.window_size(opens.0, opens.1);
     let content = Surface::new(client_w, client_h).ok_or_else(|| fail("content surface"))?;
     let wm = compositor.add_window(tairix_geometry::Point::ORIGIN, content);
-    if !compositor.set_window_frame(wm, window_frame(SIZING.resizable())) {
+    if !compositor.set_window_frame(wm, window_frame(sizing.resizable())) {
         return Err(fail("the window refused its frame"));
     }
     compositor.set_window_client_size_range(
         wm,
-        (SIZING.min_width_px(), SIZING.min_height_px()),
-        (SIZING.max_width_px(), SIZING.max_height_px()),
+        (sizing.min_width_px(), sizing.min_height_px()),
+        (sizing.max_width_px(), sizing.max_height_px()),
     );
     let work_area = served_work_area(&theme);
     let bounds = compositor
         .window(wm)
         .map(tairix_wm::Window::bounds)
         .ok_or_else(|| fail("no window"))?;
-    let placed = placed_outer(
-        WINTERSUN_CASCADE_SLOT,
-        (bounds.width, bounds.height),
-        work_area,
-    );
+    let placed = placed_outer(FROM_TERMINAL_SLOT, (bounds.width, bounds.height), work_area);
     compositor.move_window(wm, placed.origin);
 
-    let frame = window_frame(SIZING.resizable());
+    let frame = window_frame(sizing.resizable());
     let layout_now = |compositor: &Compositor| {
         compositor
             .window(wm)
@@ -12614,7 +12909,7 @@ fn wintersun_window() -> Result<WintersunWindow, String> {
         return Err(fail(&format!("the size toggle went to {state:?}")));
     }
     let maximized = layout_now(&compositor)?;
-    Ok(WintersunWindow {
+    Ok(ServedWindow {
         close: control(&maximized, WindowControlKind::Close)?,
         restored,
         fullscreen,
@@ -12677,14 +12972,29 @@ fn host_compositor(
 /// typed after the size toggle would drive the furniture, not the game. The
 /// typed line, `F11` and `Escape` are keyboard steps.
 fn wintersun_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
+    wintersun_clicks(WINDOW_SIZED_MARKER, 2)
+}
+
+/// [`wintersun_pointer_script`] waiting on the game's own record that its scene
+/// is on screen whole in each state.
+fn wintersun_gpu_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
+    wintersun_clicks(WINTERSUN_SCENE_MARKER, 3)
+}
+
+/// The script: `marker` is on screen `restored` times once the window is back
+/// from full screen, and once more when it is maximised.
+fn wintersun_clicks(
+    marker: &'static str,
+    restored: u32,
+) -> Result<Vec<tairix_qemu::PointerStep>, String> {
     use tairix_qemu::MouseButton;
 
     let window = wintersun_window()?;
     let mut pen = terminal_opened()?;
     // Restored from fullscreen and photographed, so the next change is the
     // maximise; the pointer stays on the toggle through the last dump.
-    pen.click(WINDOW_SIZED_MARKER, 2, MouseButton::Primary, window.toggle);
-    pen.click(WINDOW_SIZED_MARKER, 3, MouseButton::Primary, window.close);
+    pen.click(marker, restored, MouseButton::Primary, window.toggle);
+    pen.click(marker, restored + 1, MouseButton::Primary, window.close);
     Ok(pen.steps())
 }
 
@@ -12824,14 +13134,18 @@ fn window_sized_witnesses(serial: &str) -> Vec<SizedRecord<'_>> {
     .collect()
 }
 
+/// How a window's frame the desktop laid with what is about it reached the
+/// display.
+const COMPOSITED: &str = tairix_wm::Presentation::Composited.as_str();
+
 /// The `ordinal`-th (one-based) `WINDOW_SIZED` record in `serial` names
-/// `state` at `client`'s extent, was presented by software composition, and
-/// names the same window as every record before it.
-fn assert_wintersun_sized_witness(
+/// `state` at `client`'s extent, reached the display by `path`, and names the
+/// same window as every record before it.
+fn assert_sized_witness(
     t: &QemuTest,
     serial: &str,
     ordinal: usize,
-    state: tairix_controls::WindowSizeState,
+    (state, path): (tairix_controls::WindowSizeState, &str),
     client: tairix_geometry::Rect,
 ) -> Result<(), String> {
     let witnesses = window_sized_witnesses(serial);
@@ -12839,44 +13153,50 @@ fn assert_wintersun_sized_witness(
         window: witnesses.first().map_or(0, |first| first.window),
         state: tairix_desktop_session::size_state_name(state),
         extent: (client.width, client.height),
-        path: tairix_wm::Presentation::Composited.as_str(),
+        path,
     };
     match witnesses.get(ordinal - 1) {
         Some(found) if *found == expected => Ok(()),
         found => Err(format!(
             "test --qemu ({}): size-state witness {ordinal} is {found:?}, expected {expected:?} \
-             (the game's one window, at the extent the window manager gives it, composited)",
+             (the client's one window, at the extent the window manager gives it)",
             t.name()
         )),
     }
 }
 
-/// The reference scene as the game draws it into a `width`×`height` window,
-/// drawn here by the game's own library.
+/// The reference scene in a `width`×`height` window of the game's, drawn here by
+/// its software engine: as that engine draws it for the window or, where a GPU
+/// draws the game, a pixel for each of the window's.
 fn wintersun_reference(
+    t: &QemuTest,
     width: u32,
     height: u32,
 ) -> Result<Vec<tairix_raster::color::Pixel>, String> {
     use tairix_reclaim::Unpressured;
     use tairix_wintersun_app::frame::Renderer;
-    use tairix_wintersun_app::reference::{self, World};
+    use tairix_wintersun_app::quality::RenderScale;
+    use tairix_wintersun_app::reference::{self, Shot, World};
+    use tairix_wintersun_app::view::{Reach, Reduced, Viewport};
 
     let fail = |what: &str| format!("wintersun reference {width}x{height}: {what}");
-    let mut world = World::generate(&tairix_parallel::SERIAL).map_err(|e| fail(&e.to_string()))?;
+    let drawing = |e: tairix_wintersun_app::error::ClientError| fail(&e.to_string());
+    let runner = &tairix_parallel::SERIAL;
+    let mut world = World::generate(runner).map_err(drawing)?;
     let set = tairix_wintersun_figure::motion::Set::new().map_err(|e| fail(&format!("{e:?}")))?;
     let clips = set.clips().map_err(|e| fail(&format!("{e:?}")))?;
     let mut window =
         tairix_raster::surface::Surface::new(width, height).ok_or_else(|| fail("no surface"))?;
-    world
-        .draw_window(
-            &clips,
-            &mut window,
-            &mut tairix_wintersun_app::view::Reduced::default(),
-            &mut Renderer::new(),
-            &mut reference::cache(&Unpressured),
-            &tairix_parallel::SERIAL,
-        )
-        .map_err(|e| fail(&e.to_string()))?;
+    let (renderer, tiles) = (&mut Renderer::new(), &mut reference::cache(&Unpressured));
+    if t.display.venus() {
+        let view = Viewport::reaching((width, height), RenderScale::ONE, Reach::Whole);
+        let shot = Shot::window(view.as_ref().map_err(|e| fail(&e.to_string()))?);
+        world.draw(&clips, shot, &mut window, renderer, tiles, runner)
+    } else {
+        let reduced = &mut Reduced::default();
+        world.draw_window(&clips, &mut window, reduced, renderer, tiles, runner)
+    }
+    .map_err(drawing)?;
     Ok(window.pixels().to_vec())
 }
 
@@ -12938,8 +13258,9 @@ fn plate_corners(outer: tairix_geometry::Rect) -> [tairix_geometry::Rect; 4] {
 }
 
 /// `region` of `image` shows the reference scene drawn at `client`'s extent
-/// with its top-left pixel at `client`'s, pixel for pixel, except inside
-/// `masked`.
+/// with its top-left pixel at `client`'s, except inside `masked`: to the byte
+/// where the CPU drew it, and as nearly as another engine's picture lies where
+/// a GPU did.
 fn assert_wintersun_scene(
     t: &QemuTest,
     path: &Path,
@@ -12948,42 +13269,62 @@ fn assert_wintersun_scene(
     region: tairix_geometry::Rect,
     masked: &[tairix_geometry::Rect],
 ) -> Result<(), String> {
-    let reference = wintersun_reference(client.width, client.height)?;
+    use tairix_wintersun_app::likeness::{Likeness, Tolerance};
+
+    let reference = wintersun_reference(t, client.width, client.height)?;
     let region = region
         .intersection(&client)
         .intersection(&tairix_geometry::Rect::new(0, 0, image.width, image.height));
+    let origin = (client.left(), client.top());
+    // The client's pixel at `x`, `y`, drawn here and shown there, where it is compared.
+    let pixels = |x: u32, y: u32| {
+        let at = tairix_geometry::Point::new(
+            origin.0 + tairix_geometry::to_i32(x),
+            origin.1 + tairix_geometry::to_i32(y),
+        );
+        if !region.contains(at) || masked.iter().any(|rect| rect.contains(at)) {
+            return None;
+        }
+        let drawn = *reference.get(usize::try_from(y * client.width + x).ok()?)?;
+        let (r, g, b) = image
+            .pixel(u32::try_from(at.x).ok()?, u32::try_from(at.y).ok()?)
+            .ok()?;
+        let shown = tairix_raster::color::Pixel {
+            r,
+            g,
+            b,
+            a: drawn.a,
+        };
+        Some((drawn, shown))
+    };
+    let of = format!(
+        "test --qemu ({}): {} at the game's {}x{} client at {origin:?}",
+        t.name(),
+        path.display(),
+        client.width,
+        client.height,
+    );
+    if t.display.venus() {
+        let extent = (client.width, client.height);
+        return match Likeness::between(extent, pixels) {
+            Some(likeness) if likeness.within(Tolerance::WHOLE) => Ok(()),
+            Some(likeness) => Err(format!("{of} is not the reference scene: {likeness}")),
+            None => Err(format!("{of} compared nothing")),
+        };
+    }
     let mut compared = 0u64;
     let mut differing = Vec::new();
-    for y in region.top()..region.bottom() {
-        for x in region.left()..region.right() {
-            let at = tairix_geometry::Point::new(x, y);
-            if masked.iter().any(|rect| rect.contains(at)) {
-                continue;
-            }
-            let (Ok(sx), Ok(sy), Ok(cx), Ok(cy)) = (
-                u32::try_from(x),
-                u32::try_from(y),
-                usize::try_from(x - client.left()),
-                usize::try_from(y - client.top()),
-            ) else {
-                continue;
-            };
-            let drawn = reference
-                .get(cy * client.width as usize + cx)
-                .map(|p| (p.r, p.g, p.b));
-            let shown = image.pixel(sx, sy)?;
-            compared += 1;
-            if drawn != Some(shown) {
-                differing.push((x, y, drawn, shown));
-            }
+    for (x, y) in (0..client.height).flat_map(|y| (0..client.width).map(move |x| (x, y))) {
+        let Some((drawn, shown)) = pixels(x, y) else {
+            continue;
+        };
+        compared += 1;
+        if drawn != shown {
+            differing.push((x, y, drawn, shown));
         }
     }
     if compared == 0 {
-        return Err(format!(
-            "test --qemu ({}): {} compared no pixel of the game's client",
-            t.name(),
-            path.display()
-        ));
+        return Err(format!("{of} compared no pixel"));
     }
     if differing.is_empty() {
         return Ok(());
@@ -12994,15 +13335,8 @@ fn assert_wintersun_scene(
         .map(|(x, y, drawn, shown)| format!("({x},{y}) drew {drawn:?} shows {shown:?}"))
         .collect();
     Err(format!(
-        "test --qemu ({}): {} differs from the reference scene at {} of {compared} pixels of \
-         the game's {}x{} client at ({}, {}): {}",
-        t.name(),
-        path.display(),
+        "{of} differs from the reference scene at {} of {compared} pixels: {}",
         differing.len(),
-        client.width,
-        client.height,
-        client.left(),
-        client.top(),
         first.join(", ")
     ))
 }
@@ -13028,20 +13362,28 @@ fn assert_wintersun_open_screendump(
     )
 }
 
-/// Fullscreen: the session announced the state at the scan-out's extent,
-/// composited, and the whole scan-out is the scene — no icon bar, no
-/// decoration, nothing of the desktop left showing.
+/// Fullscreen: the session announced the state at the scan-out's extent, a
+/// GPU's frames promoted and the CPU's composited, and the whole scan-out is
+/// the scene — no icon bar, no decoration, nothing of the desktop left showing.
 fn assert_wintersun_fullscreen_screendump(
     t: &QemuTest,
     path: &Path,
     serial: &str,
 ) -> Result<(), String> {
     let window = wintersun_window()?;
-    assert_wintersun_sized_witness(
+    let path_to_display = if t.display.venus() {
+        tairix_wm::Presentation::PROMOTED
+    } else {
+        COMPOSITED
+    };
+    assert_sized_witness(
         t,
         serial,
         1,
-        tairix_controls::WindowSizeState::Fullscreen,
+        (
+            tairix_controls::WindowSizeState::Fullscreen,
+            path_to_display,
+        ),
         window.fullscreen,
     )?;
     let image = read_screendump(t, path)?;
@@ -13073,11 +13415,11 @@ fn assert_wintersun_restored_screendump(
     serial: &str,
 ) -> Result<(), String> {
     let window = wintersun_window()?;
-    assert_wintersun_sized_witness(
+    assert_sized_witness(
         t,
         serial,
         2,
-        tairix_controls::WindowSizeState::Restored,
+        (tairix_controls::WindowSizeState::Restored, COMPOSITED),
         window.restored.client,
     )?;
     let restored = read_screendump(t, path)?;
@@ -13110,11 +13452,11 @@ fn assert_wintersun_maximized_screendump(
     serial: &str,
 ) -> Result<(), String> {
     let window = wintersun_window()?;
-    assert_wintersun_sized_witness(
+    assert_sized_witness(
         t,
         serial,
         3,
-        tairix_controls::WindowSizeState::Maximized,
+        (tairix_controls::WindowSizeState::Maximized, COMPOSITED),
         window.maximized.client,
     )?;
     if window.maximized.outer != window.work_area {

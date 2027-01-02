@@ -60,7 +60,7 @@ use tairix_drvrt::Recorder;
 use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::compute::{Given, SoftwareGpu};
 use tairix_gpu::testing::draw::{
-    tested_first, Drawn, Pictures, Scene, SceneCount, SceneDraw, ScenePass, Shares,
+    tested_first, Drawn, Kept, Pictures, Scene, SceneCount, SceneDraw, ScenePass, Shares,
 };
 use tairix_gpu::{
     Aspects, Blend, BlendFactor, BlendOp, ClearValue, ColourMask, ColourTarget, CompareOp,
@@ -427,7 +427,7 @@ struct OwnedScene {
 
 /// The paths the harness exists to reach beside each topology and each kind of
 /// fragment stage.
-const PATHS: [&str; 17] = [
+const PATHS: [&str; 18] = [
     "depth alone",
     "indexed",
     "read from records",
@@ -445,6 +445,7 @@ const PATHS: [&str; 17] = [
     "binned beside another's rendering",
     "moved by what an earlier draw counted",
     "several scenes queued at once",
+    "drawn into what no pass keeps",
 ];
 
 /// Each path a sweep has reached, by name.
@@ -1459,13 +1460,18 @@ impl Rig {
                 out_of_memory: u8::from(rng.below(4) == 0),
                 ..Knobs::default()
             });
+            let kept = *rng.pick(&[Kept::All, Kept::Read]);
             let scenes: Vec<OwnedScene> = (0..at_once).map(|_| scene(rng, seen)).collect();
             let borrowed: Vec<_> = scenes.iter().map(OwnedScene::borrowed).collect();
             let given = || scenes.iter().zip(&borrowed);
             let drawn: Vec<Drawn<'_>> = given()
                 .map(|(scene, borrowed)| {
                     let scene = scene.drawn(borrowed);
-                    scene.draw(&context, DEADLINE).expect("submitted")
+                    if kept == Kept::Read && scene.leaves_unread() {
+                        seen.note(PATHS[17]);
+                    }
+                    let drawn = scene.draw_keeping(&context, DEADLINE, kept);
+                    drawn.expect("submitted")
                 })
                 .collect();
             self.settle();
@@ -1477,7 +1483,7 @@ impl Rig {
             }
             for ((scene, borrowed), drawn) in given().zip(&drawn) {
                 drawn.fence().wait(Duration64::ZERO).expect("done");
-                let expected = software.draw(scene.drawn(borrowed));
+                let expected = software.draw_keeping(scene.drawn(borrowed), kept);
                 let drawn = drawn.pictures().expect("read back");
                 scene.agree(&drawn, &expected.expect("drawn by software"));
             }

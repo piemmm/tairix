@@ -2,8 +2,9 @@
 
 use super::{
     boxed_array, collected, concatenated, copied, filled, grow_to, joined, push, read_snapshot,
-    record_page, reserve, trim, try_push, written, zeroed,
+    record_page, refill, reserve, trim, try_push, written, zeroed,
 };
+use alloc::vec;
 use alloc::vec::Vec;
 use tairix_abi::Errno;
 
@@ -103,6 +104,23 @@ fn a_written_string_is_reserved_to_what_its_writer_writes() {
 #[test]
 fn a_boxed_array_holds_its_copies() {
     assert_eq!(boxed_array::<u8, 4>(5).as_deref(), Some(&[5; 4]));
+}
+
+/// A scratch refilled holds nothing of what it held, in the memory it had, and nothing at
+/// all where there is no room.
+#[test]
+fn a_scratch_is_refilled_whole_or_left_empty() {
+    let mut scratch = vec![1, 2, 3, 4];
+    let held = scratch.as_ptr();
+    assert!(refill(&mut scratch, 3, 7));
+    assert_eq!(
+        (scratch.as_slice(), scratch.as_ptr()),
+        (&[7, 7, 7][..], held)
+    );
+    assert!(refill(&mut scratch, 6, 8));
+    assert_eq!(scratch, [8; 6]);
+    assert!(!refill(&mut scratch, UNRESERVABLE, 0));
+    assert!(scratch.is_empty());
 }
 
 #[test]

@@ -20,6 +20,8 @@ test-util = []
 # The architecture the kernel attests and the processor's extensions, which
 # choose the backend.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
+# Which blocks run before which, as the checker asks.
+tairix-flowgraph = { path = "../flowgraph", version = "=0.0.0" }
 
 [dev-dependencies]
 # This crate's own fuzz harnesses, with the machine models they run code on.

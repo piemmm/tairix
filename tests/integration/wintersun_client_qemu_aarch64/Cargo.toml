@@ -22,6 +22,11 @@ path = "src/lib.rs"
 name = "tairix-test-wintersun-client-qemu-aarch64"
 path = "src/main.rs"
 
+# The same guest on a board whose GPU draws the game.
+[[bin]]
+name = "tairix-test-wintersun-gpu-qemu-aarch64"
+path = "src/gpu.rs"
+
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 tairix-appload = { path = "../../../lib/appload", version = "=0.0.0" }

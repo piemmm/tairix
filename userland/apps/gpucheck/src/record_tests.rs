@@ -3,52 +3,12 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::fmt::Write as _;
 
-use tairix_abi::{decode_log_record, encode_log_record, FieldValue, LOG_RECORD_MAX};
-use tairix_log::{Event, EventId, Level, Sink};
+use tairix_log::testing::{records, Taken};
+use tairix_log::{EventId, Level};
 
 use super::*;
-
-/// A record as the system log takes it: its level, identifier, message and
-/// fields, each value as the log shows it.
-type Taken = (u8, u32, String, Vec<(String, String)>);
-
-/// Every record taken, each of one the log's encoding holds whole.
-#[derive(Default)]
-struct Taking(RefCell<Vec<Taken>>);
-
-impl Sink for Taking {
-    fn write_event(&self, event: &Event<'_>) {
-        let fields: Vec<(&str, FieldValue<'_>)> = event
-            .fields
-            .iter()
-            .map(|field| (field.key, field.value))
-            .collect();
-        let mut bytes = [0; LOG_RECORD_MAX];
-        let level = event.level.as_u8();
-        let len = encode_log_record(&mut bytes, level, event.id.0, event.message, &fields)
-            .expect("within the log's bounds");
-        let taken = decode_log_record(&bytes[..len]).expect("a record");
-        self.0.borrow_mut().push((
-            taken.level(),
-            taken.event_id(),
-            taken.message().into(),
-            taken
-                .fields()
-                .map(|(key, value)| (key.into(), alloc::format!("{value}")))
-                .collect(),
-        ));
-    }
-}
-
-/// The records `made` makes.
-fn records(made: impl FnOnce(&Taking)) -> Vec<Taken> {
-    let taking = Taking::default();
-    made(&taking);
-    taking.0.into_inner()
-}
 
 /// One record of `level`, `id` and `message`, its fields `fields`.
 fn one(level: Level, id: EventId, message: &str, fields: &[(&str, &str)]) -> Vec<Taken> {
@@ -56,7 +16,12 @@ fn one(level: Level, id: EventId, message: &str, fields: &[(&str, &str)]) -> Vec
         .iter()
         .map(|&(key, value)| (key.into(), value.into()))
         .collect();
-    alloc::vec![(level.as_u8(), id.0, message.into(), fields)]
+    alloc::vec![Taken {
+        level,
+        id,
+        message: message.into(),
+        fields,
+    }]
 }
 
 #[test]
@@ -132,7 +97,7 @@ fn each_thing_found_is_a_record_of_its_own_kind() {
 /// each under the key its place in its record gives it.
 fn whole(taken: &[Taken]) -> String {
     let mut text = String::new();
-    for (_, _, _, fields) in taken {
+    for Taken { fields, .. } in taken {
         assert_eq!(fields[0], ("node".into(), "7".into()));
         for ((key, part), expected) in fields[1..].iter().zip(TEXT_KEYS) {
             assert_eq!(key, expected);
@@ -160,7 +125,7 @@ fn a_text_past_what_a_field_holds_is_recorded_whole() {
         let text = words(bytes);
         let taken = records(|sink| differed(sink, Some(7), &text));
         assert_eq!(whole(&taken), text, "{bytes} bytes");
-        let parts = taken.iter().flat_map(|(_, _, _, fields)| &fields[1..]);
+        let parts = taken.iter().flat_map(|taken| &taken.fields[1..]);
         let parts: Vec<&str> = parts.map(|(_, part)| part.as_str()).collect();
         let (last, before) = parts.split_last().expect("a part");
         assert!(before.iter().all(|part| part.ends_with(' ')), "{before:?}");

@@ -35,12 +35,15 @@ fn the_frames_the_digest_folds_are_real_terrain_with_the_whole_cast() {
             "frame {drawn} left transparent pixels"
         );
         assert!(
-            renderer.complete(),
+            renderer.describer().complete(),
             "frame {drawn} drew ground short of its detail"
         );
-        assert!(renderer.drawn() > 0, "frame {drawn} drew no ground");
+        assert!(
+            renderer.describer().drawn() > 0,
+            "frame {drawn} drew no ground"
+        );
         assert_eq!(
-            renderer.figures(),
+            renderer.describer().figures(),
             reference::CAST_LEN,
             "frame {drawn} lost a figure"
         );

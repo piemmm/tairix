@@ -53,7 +53,7 @@ use crate::weight::{WeightField, TOTAL};
 /// relief can punch through. Without that bound a trace of sand would
 /// stand proud across an entire grassland; with it, the height decides
 /// where two materials genuinely meet and nothing else.
-const HEIGHT_SHIFT: u32 = 2;
+pub const HEIGHT_SHIFT: u32 = 2;
 
 /// The most a material's relief can add to its score.
 ///
@@ -69,7 +69,7 @@ const MAX_HEIGHT_SCORE: u16 = (u8::MAX as u16) >> HEIGHT_SHIFT;
 /// linear blend with the height doing nothing. This is the value between
 /// them: sharp enough that gravel reads as gravel, soft enough that the
 /// transition is anti-aliased by the blend itself.
-const BLEND_DEPTH: u16 = 24;
+pub const BLEND_DEPTH: u16 = 24;
 
 /// The largest divisor a pixel's blend can produce.
 ///
@@ -257,7 +257,15 @@ impl QuadPlan {
 
     /// The grounds this quad can draw, heaviest first.
     pub fn grounds(&self) -> impl Iterator<Item = Ground> + '_ {
-        self.slots[..self.used].iter().map(|s| s.ground)
+        self.slots().map(|(ground, _)| ground)
+    }
+
+    /// Each ground drawn anywhere on the quad and its weight at each corner,
+    /// north-west, north-east, south-west and south-east, in one stable order.
+    pub fn slots(&self) -> impl Iterator<Item = (Ground, [u16; CORNERS])> + '_ {
+        self.slots[..self.used]
+            .iter()
+            .map(|slot| (slot.ground, slot.corners))
     }
 
     /// How many grounds the quad draws.

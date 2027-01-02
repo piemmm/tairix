@@ -69,10 +69,11 @@ const EVERY: [Uniform; 24] = [
     Uniform::Discard,
     Uniform::Texture {
         record: 1,
-        channels: 0b1001,
+        words: 0b1001,
     },
     Uniform::Sampler {
         record: 0,
+        halves: false,
         quads: true,
     },
     Uniform::View {

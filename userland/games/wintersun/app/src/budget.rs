@@ -43,7 +43,7 @@
 //! detail to pay for it would give the picture away for nothing.
 
 use crate::quality::Ladder;
-use crate::view::Viewport;
+use crate::view::{Reach, Viewport};
 
 /// Nanoseconds in a second.
 const NS_PER_SEC: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
@@ -128,6 +128,7 @@ pub const fn drawing_ns() -> u64 {
 pub struct FrameTimes {
     spent: [u64; Pass::ALL.len()],
     warm: u64,
+    device: u64,
 }
 
 impl FrameTimes {
@@ -137,6 +138,7 @@ impl FrameTimes {
         Self {
             spent: [0; Pass::ALL.len()],
             warm: 0,
+            device: 0,
         }
     }
 
@@ -153,6 +155,12 @@ impl FrameTimes {
         self.warm = self.warm.saturating_add(ns);
     }
 
+    /// Record that a device drew the frame in `ns`, the passes describing it on
+    /// the CPU meanwhile.
+    pub fn record_device(&mut self, ns: u64) {
+        self.device = ns;
+    }
+
     /// What a pass cost.
     #[must_use]
     pub const fn spent(&self, pass: Pass) -> u64 {
@@ -167,10 +175,13 @@ impl FrameTimes {
         self.warm
     }
 
-    /// What every pass cost together: the frame's steady cost of drawing.
+    /// The frame's steady cost of drawing: what every pass cost together, or
+    /// what a device took to draw it where that is longer, since the next frame
+    /// is described while it does.
     #[must_use]
     pub fn total(&self) -> u64 {
-        self.spent.iter().copied().fold(0, u64::saturating_add)
+        let passes = self.spent.iter().copied().fold(0, u64::saturating_add);
+        passes.max(self.device)
     }
 
     /// Whether the frame fitted, leaving the headroom the present needs.
@@ -269,6 +280,8 @@ struct Evidence {
 /// anything is watching it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Governor {
+    /// How much of a window the frames it reads are drawn over.
+    reach: Reach,
     ladder: Ladder,
     floor: Ladder,
     floored: bool,
@@ -297,16 +310,17 @@ pub struct Governor {
 
 impl Default for Governor {
     fn default() -> Self {
-        Self::new()
+        Self::new(Reach::Capped)
     }
 }
 
 impl Governor {
-    /// A governor at full quality, free to shed the whole ladder until it is
-    /// told a floor.
+    /// A governor of an engine that reaches `reach` of its window, at full
+    /// quality and free to shed the whole ladder until it is told a floor.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(reach: Reach) -> Self {
         Self {
+            reach,
             ladder: Ladder::FULL,
             floor: Ladder::new(Ladder::MAX_STEP),
             floored: false,
@@ -371,7 +385,7 @@ impl Governor {
     /// frame that itself overran and giving back only on one that fitted;
     /// only [`Self::hold`] moves it further, and only toward full.
     pub fn observe(&mut self, times: &FrameTimes, window: (u32, u32), now_ns: u64) -> bool {
-        let Some(pixels) = render_pixels(window, self.ladder) else {
+        let Some(pixels) = render_pixels(window, self.ladder, self.reach) else {
             return false;
         };
         let gap = self
@@ -459,7 +473,7 @@ impl Governor {
             self.affordable_ns = 0;
             return false;
         };
-        let Some(pixels) = render_pixels(window, finer) else {
+        let Some(pixels) = render_pixels(window, finer, self.reach) else {
             return false;
         };
         let prior = scaled(best, FINER_PERCENT, 100);
@@ -555,10 +569,10 @@ impl Governor {
     }
 }
 
-/// How many pixels a frame at `ladder` renders in `window`, or `None` for a
-/// window no frame is drawn in.
-fn render_pixels(window: (u32, u32), ladder: Ladder) -> Option<u64> {
-    let view = Viewport::new(window.0, window.1, ladder.detail().resolution.scale()).ok()?;
+/// How many pixels a frame at `ladder` renders in `window`, `reach` of it drawn
+/// pixel for pixel, or `None` for a window no frame is drawn in.
+fn render_pixels(window: (u32, u32), ladder: Ladder, reach: Reach) -> Option<u64> {
+    let view = Viewport::reaching(window, ladder.detail().resolution.scale(), reach).ok()?;
     u64::try_from(view.render_pixels()).ok().filter(|&n| n > 0)
 }
 

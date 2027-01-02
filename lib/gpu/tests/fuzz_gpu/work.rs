@@ -90,15 +90,17 @@ const AB: usize = 6;
 
 /// The images of a round, by place, and the view of each by the same place:
 /// the colour target, the depth target, the texture the textured pipeline
-/// samples, a smaller colour target, an image only sampled, and one of two
-/// levels; and an array view of the texture past them.
+/// samples, a smaller colour target, an image only sampled, one of two levels,
+/// and a depth target no pass keeps; and an array view of the texture past them.
 const C1: usize = 0;
 const D: usize = 1;
 const T: usize = 2;
 const C2: usize = 3;
 const U: usize = 4;
 const M: usize = 5;
-const TA: usize = 6;
+const H: usize = 6;
+const IMAGES: usize = 7;
+const TA: usize = IMAGES;
 
 /// The allocations of a round, by place.
 const DATA: usize = 0;
@@ -509,8 +511,8 @@ enum Exchanged {
 struct Layout {
     memory_sizes: [u64; 6],
     buffers: [(usize, u64, u64, BufferUsage); 7],
-    images: [(usize, ImageDesc); 6],
-    placements: [u64; 6],
+    images: [(usize, ImageDesc); IMAGES],
+    placements: [u64; IMAGES],
     views: Vec<(usize, ImageViewDesc)>,
     spans: Vec<(usize, Range<usize>)>,
 }
@@ -523,7 +525,7 @@ impl Layout {
             .map(|(_, desc)| world.context.image_requirements(desc).expect("an image"))
             .collect();
         let room = |image: usize| needs[image].size.next_multiple_of(needs[image].alignment);
-        let mut placements = [0; 6];
+        let mut placements = [0; IMAGES];
         let mut others = 0;
         for (image, (memory, _)) in images.iter().enumerate() {
             if *memory == OTHERS {
@@ -676,7 +678,7 @@ fn buffer_plan(
 }
 
 /// How the round's images are made, and in which memory.
-fn image_plan() -> [(usize, ImageDesc); 6] {
+fn image_plan() -> [(usize, ImageDesc); IMAGES] {
     let desc = |format, (width, height), mip_levels, usage| ImageDesc {
         dimension: ImageDimension::D2,
         format,
@@ -735,11 +737,20 @@ fn image_plan() -> [(usize, ImageDesc); 6] {
                 ImageUsage::COLOR_ATTACHMENT,
             ),
         ),
+        (
+            OTHERS,
+            desc(
+                Format::Depth32Float,
+                (WIDE, HIGH),
+                1,
+                ImageUsage::DEPTH_STENCIL_ATTACHMENT.with(ImageUsage::TRANSIENT),
+            ),
+        ),
     ]
 }
 
 /// The view of each image by its place, and the texture's array view.
-fn view_plan(images: &[(usize, ImageDesc); 6]) -> Vec<(usize, ImageViewDesc)> {
+fn view_plan(images: &[(usize, ImageDesc); IMAGES]) -> Vec<(usize, ImageViewDesc)> {
     let mut views: Vec<(usize, ImageViewDesc)> = images
         .iter()
         .enumerate()
@@ -1499,19 +1510,18 @@ impl Round {
         };
         let mut colour = vec![(C1, colour_load(rng))];
         let mut depth = depthed.then(|| {
-            let load = if rng.below(3) == 0 {
-                Load::Keep
-            } else {
-                Load::Clear(ClearValue::DepthStencil {
-                    depth: sixty_fourths(rng, (0, 64)),
-                    stencil: 0,
-                })
-            };
-            (D, load)
+            let cleared = Load::Clear(ClearValue::DepthStencil {
+                depth: sixty_fourths(rng, (0, 64)),
+                stencil: 0,
+            });
+            *rng.pick(&[(D, Load::Keep), (D, cleared), (H, cleared)])
         });
         let mut area = draw_area(rng);
         if faults.inject(rng, Error::Usage) {
             colour[0].0 = *rng.pick(&[U, D]);
+        }
+        if depthed && faults.inject(rng, Error::Usage) {
+            depth = Some((H, Load::Keep));
         }
         if faults.inject(rng, Error::Shape) {
             colour[0].0 = M;

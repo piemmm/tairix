@@ -378,6 +378,16 @@ fn by_software(gpu: &SoftwareGpu, module: Admitted, given: &[u32]) -> Vec<u32> {
         .swap_remove(1)
 }
 
+/// `words`, of what `named` answers, less the sign of a nought where that is a sum
+/// of floats: one of a nought and nothing else may be either.
+fn unsigned(named: &str, mut words: Vec<u32>) -> Vec<u32> {
+    let summed = named.contains("FAdd");
+    for word in words.iter_mut().filter(|word| summed && **word == 1 << 31) {
+        *word = 0;
+    }
+    words
+}
+
 /// Every operation leaves in every lane what the software device leaves there,
 /// to the bit, whatever a lane never started holds: over each size of
 /// workgroup, its lanes together, parted and leaving a loop.
@@ -403,10 +413,10 @@ fn every_operation_answers_each_lane_as_the_software_device_does() {
                 let module = admitted_text(&text);
                 let program = compiled_from(&module);
                 let given = words(&mut rng, size * GROUPS);
-                let expected = by_software(&gpu, module, &given);
+                let expected = unsigned(named, by_software(&gpu, module, &given));
                 for leftover in LEFTOVERS {
                     assert_eq!(
-                        left(&program, &given, leftover),
+                        unsigned(named, left(&program, &given, leftover)),
                         expected,
                         "{named}\nin workgroups of {size}, {reached:?}, over {given:x?}, {leftover:#x} left"
                     );
@@ -478,39 +488,42 @@ fn a_broadcast_moves_more_words_than_go_side_by_side() {
     }
 }
 
-/// The instructions each operation of one word adds to a kernel storing it, in
-/// whole batches: a rotation waits on what it rotates, and none here is made to
-/// wait more often than it must be.
+/// The instructions a kernel takes that stores what each operation makes of one word, in
+/// whole batches: a rotation waits on what it rotates, and none here is made to wait more
+/// often than it must be.
 #[test]
 fn an_operation_takes_few_instructions() {
     let taken = |made: &str| {
         let module = admitted_text(&kernel(LANES, Reached::Together, (made, 1)));
         compiled_from(&module).code.len()
     };
-    let bits = |of: &str| format!("%r0 = OpBitcast %uint {of}\n");
-    let truth = |of: &str| format!("%r0 = OpSelect %uint {of} %c1 %c0\n");
-    let word = |of: &str| format!("%r0 = OpCopyObject %uint {of}\n");
-    for (asked, stored, of, most) in [
+    let bits = "%r0 = OpBitcast %uint %a\n";
+    let truth = "%r0 = OpSelect %uint %a %c1 %c0\n";
+    let word = "%r0 = OpCopyObject %uint %a\n";
+    for (made, stored, most) in [
+        ("OpCopyObject %uint %u", word, 40),
+        ("OpGroupNonUniformIAdd %uint %c3 Reduce %u", word, 48),
+        ("OpGroupNonUniformIAdd %uint %c3 InclusiveScan %u", word, 50),
+        ("OpGroupNonUniformUMax %uint %c3 ExclusiveScan %u", word, 53),
+        ("OpGroupNonUniformFMin %float %c3 Reduce %f", bits, 50),
+        ("OpGroupNonUniformFAdd %float %c3 Reduce %f", bits, 57),
         (
-            "IAdd %uint %c3 Reduce %u",
-            &word as &dyn Fn(&str) -> String,
-            "%u",
-            11,
+            "OpGroupNonUniformFAdd %float %c3 InclusiveScan %f",
+            bits,
+            73,
         ),
-        ("IAdd %uint %c3 InclusiveScan %u", &word, "%u", 13),
-        ("UMax %uint %c3 ExclusiveScan %u", &word, "%u", 16),
-        ("FMin %float %c3 Reduce %f", &bits, "%f", 14),
-        ("FAdd %float %c3 Reduce %f", &bits, "%f", 18),
-        ("FAdd %float %c3 InclusiveScan %f", &bits, "%f", 33),
-        ("FMul %float %c3 ExclusiveScan %f", &bits, "%f", 45),
-        ("Any %bool %c3 %t", &truth, "%t", 12),
-        ("IMul %uint %c3 Reduce %u", &word, "%u", 17),
-        ("BroadcastFirst %uint %c3 %u", &word, "%u", 3),
-        ("Broadcast %uint %c3 %u %c5", &word, "%u", 3),
+        (
+            "OpGroupNonUniformFMul %float %c3 ExclusiveScan %f",
+            bits,
+            86,
+        ),
+        ("OpGroupNonUniformAny %bool %c3 %t", truth, 54),
+        ("OpGroupNonUniformIMul %uint %c3 Reduce %u", word, 50),
+        ("OpGroupNonUniformBroadcastFirst %uint %c3 %u", word, 41),
+        ("OpGroupNonUniformBroadcast %uint %c3 %u %c5", word, 42),
     ] {
-        let alone = taken(&stored(of));
-        let with = taken(&format!("%a = OpGroupNonUniform{asked}\n{}", stored("%a")));
-        assert!(with <= alone + most, "{asked}: {}", with - alone);
+        let taken = taken(&format!("%a = {made}\n{stored}"));
+        assert!(taken <= most, "{made}: {taken}");
     }
 }
 

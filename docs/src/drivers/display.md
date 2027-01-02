@@ -454,8 +454,8 @@ the first marked `ConsoleHost`.
 - **Presents.** Each frame is the backing of a 2D resource made at its first
   present, which transfers it whole. The device may run its control queue's
   commands in any order and answer one before it has run it (virtio 1.2
-  §2.6, §5.7.6), so every command carries `VIRTIO_GPU_FLAG_FENCE` — an
-  answer without its fence is a device fault — and a present goes in stages,
+  §2.6, §5.7.6), so every display command carries `VIRTIO_GPU_FLAG_FENCE` —
+  an answer without its fence is a device fault — and a present goes in stages,
   each published with one notify once every command before it has been
   answered: a new frame's creation, its backing, a transfer per damage
   rectangle, the scan-out switch, then a flush per rectangle beside the
@@ -470,7 +470,9 @@ the first marked `ConsoleHost`.
   however long, holds a display request back. A display request the device
   leaves unanswered keeps its slot, and no display request is sent until the
   device answers it — reminded meanwhile at most once a command's budget —
-  while 3D work goes on.
+  while 3D work goes on. A frame presented meanwhile is refused
+  `DeviceOffline`. Once the device has answered what it was late with, the next
+  frame it is late with is refused `Busy`: it is behind, not gone.
 - **3D work: Venus.** At bring-up the driver negotiates 3D commands, blob
   resources and contexts initialised for a capset where offered, and reads
   the device's capsets, at most sixteen; it takes Venus work where the device
@@ -481,13 +483,16 @@ the first marked `ConsoleHost`.
   return; its answer comes back as a `Completion` carrying the tag its sender
   gave it (`poll`, `completion`, `wait_for`), in the order sent among those
   answered together. A context or blob is named only once the device answered
-  its making; a refusal leaves nothing behind, and an answer without its
-  fence leaves what it named unusable and its id never given again. Every
-  command but a submission is fenced on the device's own timeline; a
-  submission is fenced on its context's ring (`0`–`63`, ring `0` the
-  context's CPU timeline). The host never answers a ring fence on a context
-  that is gone, so `destroy_context` is refused while a submission to the
-  context is out. A blob is host memory (`BLOB_MEM_HOST3D`), mapped at a
+  its making; a refusal leaves nothing behind, and an answer saying neither
+  leaves what it named unusable and its id never given again. Only a
+  submission is fenced, on its context's ring (`0`–`63`, ring `0` the
+  context's CPU timeline), since its work outlasts the device's taking it. A
+  command making, mapping or ending an object is answered as the device has
+  carried it out. Fenced, an unmap would not be: QEMU puts one off until no
+  processor can reach the memory, and answers a fenced one only as a later
+  command's fence is reached, which unmaps filling the queue leave no room to
+  send. The host never answers a ring fence on a context that is gone, so
+  `destroy_context` is refused while a submission to the context is out. A blob is host memory (`BLOB_MEM_HOST3D`), mapped at a
   page offset of the host-visible region that holds it whole, and the map's
   answer states the caching the driver maps its part with. A submission's
   stream is a whole number of words, at most 1 MiB, in the sender's DMA
@@ -520,8 +525,10 @@ the first marked `ConsoleHost`.
   offered; each shader capability the host runs but the subgroup ones — a
   Vulkan host forms a module's subgroups as it chooses, so the seam's cannot
   be had on it — the SPIR-V its Vulkan takes, and a host-visible memory type
-  only where it is coherent, since the
-  renderer flushes nothing; `tairix_gpu::serve` hosts it for every client. A
+  only where it is coherent, since the renderer flushes nothing. A host whose
+  every device-local type is host-visible has the first of them stated ahead of
+  the rest as one that is not, so what the CPU never reads takes no room of the
+  region; `tairix_gpu::serve` hosts the device for every client. A
   host without `robustBufferAccess2` or zero-initialized workgroup memory
   serves no GPU: the seam's one meaning for what a program reads past its
   bindings or before it wrote it needs both, and the device is made with
@@ -530,7 +537,8 @@ the first marked `ConsoleHost`.
   device and a queue for each the device states, each on a ring of its own,
   and a command pool for each family, a job's command buffer from its queue's;
   a 256 KiB shared blob holding its reply stream, an exchange area, a
-  release area and its job stream; and a feedback page. No context reaches another's memory, so
+  release area, an area for a zero-fill and its job stream; and a feedback page.
+  No context reaches another's memory, so
   the device states no `Features::SHARED_MEMORY` and refuses every export.
   Every object is made in an exchange of
   its own, answered before anything names it, because a failed creation
@@ -548,10 +556,14 @@ the first marked `ConsoleHost`.
   only once its number reads back, since the render server retires a dead
   worker's fences as if they had landed. A job holds its slot until its
   number is read, since jobs on different queues end in any order, and a
-  device-local zero-fill writes into a slot of its own, one fill at a time.
+  device-local zero-fill writes into a slot of its own, one fill at a time. That
+  fill waits behind what its client has the queue do, so it travels through an
+  area of its own, and nothing else the context asks waits with it.
   A context lost — a part refused, a number that never landed, its watchdog
   — sends nothing more, answers the work and the exchange it still holds at
-  once, refused, and ends once nothing of it is with the device. Commands
+  once, refused, and ends once nothing of it is with the device, what it was
+  waited on for included: a device need never answer a fence on a context it
+  ended, so the driver ends none it has work of. Commands
   letting objects go cross the release area on ring `0`, never behind the
   context's jobs, since whatever used those objects has finished; a memory's
   charge is given back once the device has carried out its free, and memory
@@ -559,17 +571,27 @@ the first marked `ConsoleHost`.
   what frees it on the host. A part of the region is handed out
   again only once the device is known to map nothing into it, and memory a
   blob may still name is never freed: a map or unmap refused or answered
-  unreadably leaves both kept. Control orders and waited exchanges wait for
+  unreadably leaves both kept. An allocation the region has no room for waits
+  for every part on its way back when it asked, and no other, before it is
+  refused, so memory let go is there to be had again. Control orders and waited exchanges wait for
   the device's answer untimed; only jobs, whose length a client chooses,
   carry the watchdog. An exchange whose commands or replies outrun the shared blob's
   16 KiB areas crosses a blob made for it, its stream ending by pointing the
   renderer back at the context's reply area. Every refusal of an exchange
-  but the device's comes before anything is sent, so what was made before it
-  is let go; a release that cannot be queued loses its context, whose end
-  frees everything on the host. A refusal reaches the seam as what it means
+  but the device's, or for its context's loss, comes before anything is sent, so
+  what was made before it is let go; a release that cannot be queued loses its
+  context, whose end
+  frees everything on the host. That end, and a blob's, want no memory: an
+  order keeps one place with the display loop until its answer is acted on, and
+  what makes a context or a blob leaves its place to what lets it go, its
+  context's limit paying for it. A refusal reaches the seam as what it means
   there: one the host does not do as `Error::Unsupported`, a value past what
-  the protocol carries as `Error::TooLarge`, a device fault or a device gone
-  as the context's loss, and any other as `Error::OutOfMemory`.
+  the protocol carries as `Error::TooLarge`, and a device that faulted, is gone
+  or no longer knows what it is asked of as the context's loss, which is then
+  lost; any other is `Error::OutOfMemory`, a blob or a mapping the host would not
+  make among them, and a memory or a sampler past what a device of the host's
+  holds at a time. Neither that count nor a full region refuses anything while
+  what was on its way out when it was asked for may yet make room.
 - **Compute.** A bind set is a descriptor set layout and a pool holding the
   one set, the layout let go once the set is written; a compute pipeline is
   its module, its sets' layouts and its pipeline layout, the module and the
@@ -595,7 +617,13 @@ the first marked `ConsoleHost`.
   in each service of the device, after every display command it waited for,
   since such a wait takes the interrupt a 3D answer raised. A message on a
   port (`desk_endpoint_for`) only this process may send to rouses it for the
-  desk, and an answer thread hands each answer to the work waiting on it. That thread also sends a
+  desk, and an answer thread hands each answer to the work waiting on it.
+  Orders are carried out as they came, but that one unmap alone is with the
+  device at a time and what comes behind it passes those waiting: QEMU takes
+  up nothing it is asked after an unmap until the memory is out of every
+  processor's reach, so a program letting a hundred memories go would hold the
+  display's commands up behind them all. The contexts with unmaps waiting take
+  turns, so none waits behind all that another lets go. That thread also sends a
   context's waiting work through its shared memory, so nothing that waits on
   the desk holds a lock the answer thread takes: an exchange holds the shared
   memory only while copying into or out of it.
@@ -624,7 +652,8 @@ the first marked `ConsoleHost`.
   buffer-image granularity, so no buffer beside the image shares a run with
   it. Once bound it is taken from the undefined layout to the general one it
   is kept in and cleared, in the context's utility turn, so it reads zero
-  whatever its memory held. A view is made for the uses of its image its
+  whatever its memory held; but one no pass keeps is not cleared, since nothing
+  reads it before a pass does. A view is made for the uses of its image its
   format offers; a sampler clamping to its border is made twice in one
   exchange, its border read as floats and as integers, and a binding names
   the one its texels read as; a texel buffer is a view of its memory's one
@@ -645,7 +674,8 @@ the first marked `ConsoleHost`.
   formats, its viewport, scissor, blend constant and stencil reference set by
   each draw, each target's write mask the channels the seam narrowed it to. A
   pass is one rendering instance in the general layout every image is kept
-  in, storing each attachment and resolving by the average of its samples,
+  in, storing each attachment a pass keeps and resolving by the average of its
+  samples,
   which no sRGB format is stated as, since a host may average its samples
   encoded. A draw binds its vertex buffers and indices at their sizes, its
   indices in whole ones and an empty range at its buffer's start, so a robust

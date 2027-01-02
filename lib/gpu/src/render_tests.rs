@@ -41,6 +41,26 @@ pub(crate) fn target(
     extent: (u32, u32),
     samples: u32,
 ) -> Target {
+    let read = ImageUsage::TRANSFER_SRC.with(ImageUsage::SAMPLED);
+    target_for(context, (format, extent, samples), read)
+}
+
+/// The same, one no pass keeps.
+pub(crate) fn unkept(
+    context: &Context,
+    format: Format,
+    extent: (u32, u32),
+    samples: u32,
+) -> Target {
+    target_for(context, (format, extent, samples), ImageUsage::TRANSIENT)
+}
+
+/// A target of `format`, `extent` and `samples`, and of `uses` beside a pass's.
+fn target_for(
+    context: &Context,
+    (format, extent, samples): (Format, (u32, u32), u32),
+    uses: ImageUsage,
+) -> Target {
     let aspects = format.aspects();
     let usage = if aspects == Aspects::COLOR {
         ImageUsage::COLOR_ATTACHMENT
@@ -60,9 +80,7 @@ pub(crate) fn target(
             mip_levels: 1,
             array_layers: 1,
             samples,
-            usage: usage
-                .with(ImageUsage::TRANSFER_SRC)
-                .with(ImageUsage::SAMPLED),
+            usage: usage.with(uses),
         },
     );
     let view = context
@@ -245,11 +263,7 @@ pub(crate) struct Shape<'a> {
 
 /// A plain colour target of `format`: replaced, every channel written.
 pub(crate) const fn plain(format: Format) -> ColourTarget {
-    ColourTarget {
-        format,
-        blend: None,
-        write_mask: ColourMask::ALL,
-    }
+    ColourTarget::new(format, None)
 }
 
 /// The pipeline of `vertex` and `fragment` under `layout`, its vertices of

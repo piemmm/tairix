@@ -66,7 +66,8 @@ QEMU_TARGETS="riscv64-softmmu,x86_64-softmmu,aarch64-softmmu"
 # prerequisite probe below can report it by name. `cargo xtask run` needs two
 # more: `gtk`, the window it opens (without it the build offers only headless
 # displays), and `slirp`, the user-mode network its NIC sits on. `opengl` and
-# `virglrenderer` make the Venus vertical's GPU device.
+# `virglrenderer` make the Venus vertical's GPU device, and `vnc` is what a
+# screen it draws is read through.
 QEMU_CONFIGURE_OPTS=(
     --enable-fdt
     --enable-nettle
@@ -74,6 +75,7 @@ QEMU_CONFIGURE_OPTS=(
     --enable-slirp
     --enable-opengl
     --enable-virglrenderer
+    --enable-vnc
     --disable-docs
     --disable-werror
 )
@@ -131,10 +133,17 @@ publish_path() {
 reports_pinned_version() {
     "${BINDIR}/qemu-system-riscv64" --version | grep -qF "version ${QEMU_VERSION}"
 }
+# What it prints is the answer, whatever it exits with: `-vnc help` exits 1, and
+# a `grep` that has found its line stops reading.
+says() {
+    local arch=$1
+    shift
+    "${BINDIR}/qemu-system-${arch}" "$@" || true
+}
 offers_backend() {
     local backend=$1
     shift
-    "${BINDIR}/qemu-system-riscv64" "$@" | grep -qx "$backend"
+    says riscv64 "$@" | grep -qx -- "$backend"
 }
 
 # Already provisioned? The pinned binary reporting the pinned version, built
@@ -269,8 +278,10 @@ offers_backend gtk -display help \
 offers_backend user -M none -netdev help \
     || die "built qemu offers no user network backend, so \`cargo xtask run\` has no network"
 offers_backend egl-headless -display help \
-    || die "built qemu offers no egl-headless display, which the Venus vertical runs under"
-"${BINDIR}/qemu-system-x86_64" -device help | grep -qF '"virtio-gpu-gl-pci"' \
+    || die "built qemu offers no egl-headless display, which the Venus verticals run under"
+offers_backend '  display=<str>' -vnc help \
+    || die "built qemu has no VNC server, which a screen OpenGL draws is read through"
+says x86_64 -device help | grep -qF '"virtio-gpu-gl-pci"' \
     || die "built qemu has no virtio-gpu-gl-pci, the Venus vertical's GPU"
 ldd "${BINDIR}/qemu-system-x86_64" | grep -qF "${PREFIX}/lib/libvirglrenderer.so" \
     || die "built qemu is not linked to the pinned virglrenderer in ${PREFIX}/lib"

@@ -439,9 +439,8 @@ struct WindowRecord {
     owner: ProcId,
     /// When a press first reaches the window.
     armed: Armed,
-    /// Whether it was told the desktop stopped showing it, and not yet told
-    /// the desktop shows it again.
-    covered: bool,
+    /// Whether, as it was last told, it is on show.
+    on_show: bool,
     /// The serial of the present the desktop frame being composed carries.
     latched: Option<u64>,
     /// The serial of the present the desktop frame queued on the display
@@ -606,9 +605,12 @@ pub struct SessionWindows {
     /// The hold each pick took on the window that asked for it, while it is
     /// up.
     pick_holds: BTreeMap<PickId, Hold>,
-    /// Whether the served windows were last told that nobody can see the
-    /// desktop.
+    /// Whether nobody could see the desktop, and the compositor's
+    /// [`shown_generation`](Compositor::shown_generation), when the served
+    /// windows were last told which of them are on show; `None` once another is
+    /// served.
     desktop_covered: bool,
+    shown_seen: Option<u64>,
     /// The display present the queued serials wait on: its configuration's
     /// event port and the present's number.
     awaiting: Option<(u64, u64)>,
@@ -1524,7 +1526,7 @@ impl SessionWindows {
                     | Standing::Layer
                     | Standing::OnDesktop { .. } => Armed::Always,
                 },
-                covered: self.desktop_covered,
+                on_show: true,
                 latched: None,
                 queued: None,
                 told: 0,
@@ -1534,46 +1536,43 @@ impl SessionWindows {
             },
         );
         self.by_wm.insert(wm, ipc);
-        // One opened while nobody can see the desktop is told so before its
-        // first frame, so it need draw nothing until it can be seen.
-        if self.desktop_covered {
-            self.owed.push_back(WindowEvent::Shown {
-                window_id: ipc,
-                shown: false,
-            });
-        }
+        // One opened under a hidden owner, or while nobody can see the desktop, is told so
+        // this turn, before its first frame, and need draw nothing until it can be seen.
+        self.shown_seen = None;
     }
 
-    /// The events telling the served windows the desktop has stopped
-    /// showing — `shown` false — or shows again, empty unless `shown` moved.
+    /// The events telling each served window that went off show or came back
+    /// since it was last told: on show is one the compositor shows while
+    /// anybody can see the desktop, as `desktop` says, and one it does not show
+    /// yet only because its first frame is awaited.
     ///
-    /// Each edge tells the windows on screen or yet to present their first
-    /// frame, `visible` answering whether the compositor shows one; a
-    /// minimised window already knows. Uncovering tells only windows covering
-    /// told, so one minimised meanwhile is not told it is shown.
-    pub fn follow_desktop_shown(
-        &mut self,
-        shown: bool,
-        visible: impl Fn(WindowId) -> bool,
-    ) -> Vec<WindowEvent> {
-        if shown != self.desktop_covered {
+    /// So what hid a window never matters to what brings it back: a minimised
+    /// one, the transients its owner took with it, and one minimised while the
+    /// desktop was covered are each told as they are seen again, whichever of
+    /// its family is given the keyboard.
+    pub fn follow_shown(&mut self, desktop: bool, compositor: &Compositor) -> Vec<WindowEvent> {
+        let generation = Some(compositor.shown_generation());
+        if desktop != self.desktop_covered && generation == self.shown_seen {
             return Vec::new();
         }
-        self.desktop_covered = !shown;
+        (self.desktop_covered, self.shown_seen) = (!desktop, generation);
         let mut told = Vec::new();
         for (&window_id, record) in &mut self.records {
-            let on_screen = record.first_frame == FirstFrame::Unpresented || visible(record.wm);
-            let tell = if shown {
-                core::mem::take(&mut record.covered) && on_screen
-            } else {
-                record.covered = on_screen;
-                on_screen
-            };
-            if tell {
+            let awaited = record.first_frame == FirstFrame::Unpresented;
+            let window = compositor.window(record.wm);
+            let shown = desktop && window.is_some_and(|window| awaited || window.is_visible());
+            if core::mem::replace(&mut record.on_show, shown) != shown {
                 told.push(WindowEvent::Shown { window_id, shown });
             }
         }
         told
+    }
+
+    /// Window `ipc` is told it was minimised, which says that it is off show.
+    fn note_minimized(&mut self, ipc: u64) {
+        if let Some(record) = self.records.get_mut(&ipc) {
+            record.on_show = false;
+        }
     }
 
     /// The process the kernel attested owns the served window `ipc`.
@@ -1694,7 +1693,10 @@ pub fn window_control_event(
             windows.note_close_pressed(window_id);
             Some(WindowEvent::CloseRequested { window_id })
         }
-        WindowControlKind::Minimize => Some(WindowEvent::Minimized { window_id }),
+        WindowControlKind::Minimize => {
+            windows.note_minimized(window_id);
+            Some(WindowEvent::Minimized { window_id })
+        }
         WindowControlKind::PutToBack => None,
         WindowControlKind::SizeToggle => resized.map(|(state, client)| {
             windows.note_sized(window_id, state, (client.width, client.height));
@@ -10346,7 +10348,8 @@ pub(crate) mod tests {
 
     /// Covering the desktop tells each served window on screen, or yet to
     /// present, once — a minimised one already knows — and one opened while
-    /// it is covered as it opens; uncovering tells exactly the windows told.
+    /// it is covered as it opens; uncovering tells those there are to see, and
+    /// one minimised meanwhile hears it only as it comes back.
     #[test]
     fn a_covered_desktop_tells_its_windows_once_and_uncovering_tells_them_again() {
         let (mut shell, mut compositor) = desktop();
@@ -10359,44 +10362,98 @@ pub(crate) mod tests {
         let m = mode(40, 30, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 9, &m, "app", WindowSizing::default())
             .expect("opens unpresented");
-        assert!(host.shell.minimize_window(host.compositor, minimised));
+        minimize(&mut host, minimised);
         // What the opens owed is not this test's.
         let _ = host.windows.take_owed_events();
-        let visible = |compositor: &Compositor, wm| {
-            compositor
-                .window(wm)
-                .is_some_and(tairix_wm::Window::is_visible)
-        };
-        let compositor = &*host.compositor;
-        assert!(
-            host.windows
-                .follow_desktop_shown(true, |wm| visible(compositor, wm))
-                .is_empty(),
-            "nothing moved"
-        );
-        let covered = host
-            .windows
-            .follow_desktop_shown(false, |wm| visible(compositor, wm));
         let told = |window_id, shown| WindowEvent::Shown { window_id, shown };
-        assert_eq!(covered, [told(7, false), told(9, false)]);
-        assert!(host
-            .windows
-            .follow_desktop_shown(false, |wm| visible(compositor, wm))
-            .is_empty());
+        assert_eq!(host.windows.follow_shown(true, host.compositor), []);
+        assert_eq!(
+            host.windows.follow_shown(false, host.compositor),
+            [told(7, false), told(9, false)]
+        );
+        assert_eq!(host.windows.follow_shown(false, host.compositor), []);
         host.window_opened(window_owner(1), 10, &m, "app", WindowSizing::default())
             .expect("opens while covered");
-        assert_eq!(host.windows.take_owed_events(), [told(10, false)]);
+        assert_eq!(
+            host.windows.follow_shown(false, host.compositor),
+            [told(10, false)]
+        );
         let presented = open_one(&mut host, 11);
         let _ = host.windows.take_owed_events();
-        assert!(host.shell.minimize_window(host.compositor, presented));
-        let compositor = &*host.compositor;
-        let uncovered = host
-            .windows
-            .follow_desktop_shown(true, |wm| visible(compositor, wm));
+        minimize(&mut host, presented);
         assert_eq!(
-            uncovered,
+            host.windows.follow_shown(true, host.compositor),
             [told(7, true), told(9, true), told(10, true)],
             "neither minimised window is told it is shown"
+        );
+        for (wm, window_id) in [(presented, 11), (minimised, 8)] {
+            assert!(host.shell.raise_window(host.compositor, wm));
+            assert_eq!(
+                host.windows.follow_shown(true, host.compositor),
+                [told(window_id, true)]
+            );
+        }
+    }
+
+    /// Press window `wm`'s minimise control.
+    fn minimize(host: &mut ShellWindowHost<'_>, wm: WindowId) {
+        let work_area = host.shell.work_area(host.compositor);
+        let told = window_control_event(
+            WindowControlKind::Minimize,
+            wm,
+            work_area,
+            host.shell,
+            host.compositor,
+            host.windows,
+        );
+        assert!(matches!(told, Some(WindowEvent::Minimized { .. })));
+    }
+
+    /// A window that comes back behind a dialog of its own, which takes the
+    /// keyboard, is told it is on show again all the same, and so is the dialog
+    /// that left with it. A size the screen's change gives it meanwhile does not
+    /// bring it back.
+    #[test]
+    fn a_minimised_window_is_told_it_is_back_whoever_has_the_keyboard() {
+        let (mut shell, mut compositor) = desktop();
+        let mut windows = SessionWindows::new();
+        let mut picker = RecordingSlot::default();
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
+        let owner = open_one(&mut host, 1);
+        host.dialog_opened(2, true, &dialog(1, (100, 60), DialogModality::OwnerModal))
+            .expect("opens");
+        let m = mode(100, 60, DisplayFormat::Rgba8888);
+        let frame = alloc::vec![0u8; 100 * 60 * 4];
+        host.window_presented(2, &m, &frame, &whole(&m))
+            .expect("presents");
+        let sheet = host.windows.wm_id(2).expect("live");
+        let _ = host.windows.follow_shown(true, host.compositor);
+        let told = |window_id, shown| WindowEvent::Shown { window_id, shown };
+
+        minimize(&mut host, owner);
+        assert_eq!(
+            host.windows.follow_shown(true, host.compositor),
+            [told(2, false)],
+            "the window was told as it was minimised"
+        );
+        let work_area = host.shell.work_area(host.compositor);
+        let _ = host.compositor.refit_windows(work_area);
+        assert_eq!(host.windows.follow_shown(true, host.compositor), []);
+
+        // A dialog opened meanwhile waits with its owner, and is told so before it draws.
+        host.dialog_opened(3, true, &dialog(1, (100, 60), DialogModality::Modeless))
+            .expect("opens");
+        assert_eq!(
+            host.windows.follow_shown(true, host.compositor),
+            [told(3, false)]
+        );
+
+        assert!(host.shell.raise_window(host.compositor, owner));
+        assert_eq!(host.shell.router().focused(), Some(sheet));
+        assert_eq!(
+            host.windows.follow_shown(true, host.compositor),
+            [told(1, true), told(2, true), told(3, true)]
         );
     }
 

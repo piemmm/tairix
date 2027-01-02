@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use super::{
-    is_first, is_sfu, is_vpm, issues_lookup, lookup_parameter, reads_tile, starts_work,
-    writes_tile, Refusal, Rules, Started, TileUse,
+    is_first, is_vpm, reads_tile, starts_work, writes_tile, Refusal, Rules, Started, TileUse,
 };
+use crate::lookup::{Coordinate, Issue, Lookup, Registers, Third};
 use crate::program::{
     tile_opening, Program, RecordKind, Uniform, DEFAULT_TILE_CONFIG, ENTRY_REGISTERS,
 };
@@ -20,8 +20,7 @@ use crate::qpu::{
     MulOp, Mux, Pack, Push, ReadB, Signals, Update,
 };
 use crate::texture::{
-    AccessType, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE, LOOKUP_OP, P1_FLAGS,
-    P1_PER_PIXEL, P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY, P2_OFFSETS, P2_OP,
+    AccessType, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE, P1_PER_PIXEL, P1_WORDS32,
 };
 
 /// [`State::held`]'s bit for `r5`, where a uniform and a varying's constant
@@ -44,25 +43,15 @@ const BRANCH: usize = 4;
 /// takes them make, and a bound on what an answer can cost its reader.
 const MAX_WALKS: usize = 64;
 
-/// The fields of a lookup's third configuration word the compiler sets: its
-/// level of detail off or answered, a gather's component, a gather, and
-/// four-bit offsets, beside the operation of a lookup.
-const P2_FIELDS: u32 = P2_AUTOLOD_OFF.mask()
-    | P2_LEVEL_QUERY.mask()
-    | P2_COMPONENT.mask()
-    | P2_GATHER.mask()
-    | P2_OFFSETS[0].mask()
-    | P2_OFFSETS[1].mask()
-    | P2_OFFSETS[2].mask();
-
-/// The channels a level's query answers.
-const QUERIED: u8 = 0b11;
+/// What a second configuration word naming no sampler may ask.
+const UNSAMPLED: u32 = P1_PER_PIXEL.mask() | P1_WORDS32.mask();
 
 /// Where a lookup not yet issued stands toward a reference to compare: the
 /// TMU compares only through a depth's comparing state, and only with one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Reference {
     /// Its state does not compare, and none was given.
+    #[default]
     Unowed,
     /// Its state compares, and none was given yet.
     Owed,
@@ -83,37 +72,27 @@ impl Reference {
 }
 
 /// What has been written toward a TMU access not yet issued.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Access {
     /// The words of data.
     data: u8,
     /// A lookup's configuration words.
     config: u8,
-    /// The channels its first asks returned.
-    channels: u8,
+    /// The words its first asks returned, and those a texel written through what
+    /// that names takes.
+    words: u8,
+    stores: u8,
     /// Its coordinates and parameters.
-    params: u8,
+    given: Registers,
     /// Where it stands toward a reference to compare.
     reference: Reference,
-    /// Whether its second asks it made for whole quads.
+    /// Whether its second names a sampler, asks it made for whole quads, and
+    /// its words returned holding halves.
+    sampler: bool,
     quads: bool,
-    /// Whether its third turns its own level of detail off, and whether it
-    /// asks for that level in place of the texture.
-    level_off: bool,
-    query: bool,
-}
-
-impl Access {
-    const NONE: Self = Self {
-        data: 0,
-        config: 0,
-        channels: 0,
-        params: 0,
-        reference: Reference::Unowed,
-        quads: false,
-        level_off: false,
-        query: false,
-    };
+    halves: bool,
+    /// What its third asks.
+    third: Third,
 }
 
 /// Registers and accumulators, each a bit.
@@ -187,7 +166,8 @@ impl Known {
 struct Flag {
     /// In a lane covering nothing it is the program's own.
     own: bool,
-    /// Every lane it is set in covers something.
+    /// Every lane it is set in covers something, and so is given whatever the
+    /// hardware is asked for.
     set: bool,
     /// Every lane it is clear in does.
     clear: bool,
@@ -264,9 +244,8 @@ impl Flag {
 )]
 struct State {
     rf: u64,
-    /// The accumulators, flag A and rtop written, each a bit: what a thread
-    /// switch loses. rtop is set only by an unconditional `multop`, which a
-    /// `umul24` adds.
+    /// The accumulators, flag A and rtop, which a `multop` sets and a `umul24`
+    /// adds, written, each a bit: what a thread switch loses.
     held: u8,
     /// Of those registers and accumulators, the ones each lane of which holds
     /// no sample the lane does not cover.
@@ -294,9 +273,9 @@ struct State {
     ending: u8,
     /// Whether a barrier waits for the next switch to take effect.
     barrier: bool,
-    /// The SFU operations issued one and two instructions back, each a bit:
-    /// a result lands up to two instructions after its operation.
-    sfu_recent: u8,
+    /// The register the last instruction's SFU operation is yet to reach, a bit: a
+    /// read of it waits for the result, and nothing says which of it and a write is left.
+    arriving: u64,
     /// The varyings loaded, and whether the instruction before loaded one,
     /// whose constant lands in `r5` as this one ends.
     varyings: u8,
@@ -341,7 +320,7 @@ impl State {
         self.flag.clear &= other.flag.clear;
         self.rtop_own &= other.rtop_own;
         self.just_written |= other.just_written;
-        self.sfu_recent |= other.sfu_recent;
+        self.arriving |= other.arriving;
         if self.row != other.row {
             self.row = None;
         }
@@ -472,13 +451,13 @@ pub(super) fn walk(
         just_written: 0,
         uniform: 0,
         out: 0,
-        access: Access::NONE,
+        access: Access::default(),
         last: program.single_segment,
         after_switch: false,
         switch: 0,
         ending: 0,
         barrier: false,
-        sfu_recent: 0,
+        arriving: 0,
         varyings: 0,
         landing: false,
         row: None,
@@ -593,7 +572,7 @@ impl Walk<'_> {
         if s.switch != 0 || s.ending != 0 {
             return Err(Refusal::Branch(ip));
         }
-        if self.holds_tile(s) {
+        if self.holds_tile(s) || (decided && s.tile != 0) {
             return Err(Refusal::Tile(ip));
         }
         // The hardware votes over the coverage as it stood.
@@ -608,6 +587,10 @@ impl Walk<'_> {
             return Err(Refusal::Uniforms(ip));
         }
         let uniform = i64::from(s.uniform) + i64::from(skip / 4);
+        // The QPU fetches ahead from there, whether or not anything reads it.
+        let uniform = u32::try_from(uniform)
+            .ok()
+            .filter(|&at| at as usize <= self.program.uniforms.len());
         let to = self.targets.get(ip).copied().flatten();
         s.after_switch = false;
         s.narrowed = false;
@@ -616,7 +599,7 @@ impl Walk<'_> {
         Ok(Taken {
             after: ip + BRANCH - 1,
             to: to.ok_or(Refusal::Branch(ip))?,
-            uniform: u32::try_from(uniform).map_err(|_| Refusal::Uniforms(ip))?,
+            uniform: uniform.ok_or(Refusal::Uniforms(ip))?,
             falls: decided,
         })
     }
@@ -654,10 +637,15 @@ impl Walk<'_> {
             return Err(Refusal::Undefined(ip));
         }
         end_slot(s, alu, ip)?;
-        if s.switch != 0 && is_sfu(alu.add.op) {
+        if s.switch != 0 && alu.add.op.is_sfu() {
             return Err(Refusal::Sequence(ip));
         }
-        if self.holds_tile(s) && reaches_past_lane(alu) {
+        if destinations(alu).any(|dest| s.arriving & Places::bit(dest).rf != 0) {
+            return Err(Refusal::Sequence(ip));
+        }
+        if (self.holds_tile(s) && reaches_past_lane(alu))
+            || ((s.tile != 0 || reaches_tile(alu)) && follows_coverage(alu))
+        {
             return Err(Refusal::Tile(ip));
         }
         self.vpm(s, alu, ip)?;
@@ -713,12 +701,17 @@ impl Walk<'_> {
                 mul,
             );
         }
-        if alu.mul.op == MulOp::MultOp && conds.1 == Cond::Always {
+        if alu.mul.op == MulOp::MultOp {
             s.held |= RTOP;
             s.rtop_own = mul.own;
         }
         s.just_written = accumulators(alu);
         s.narrowed = alu.add.op == AddOp::SetMsf;
+        if s.narrowed {
+            // A lane it told of may cover nothing now, and the TMU then leaves it what it
+            // last held for another.
+            (s.flag.set, s.flag.clear) = (false, false);
+        }
         self.signals(s, alu, ip)
     }
 
@@ -803,6 +796,22 @@ impl Walk<'_> {
             return Err(Refusal::Sequence(ip));
         }
         let access = &mut s.access;
+        if let Some(register) = Coordinate::of(magic) {
+            if access.config == 0 {
+                return Err(Refusal::Sequence(ip));
+            }
+            let given = access.given.with(register);
+            access.given = given.ok_or(Refusal::Operation(ip))?;
+            if register == Coordinate::Dref {
+                access.reference = access.reference.given();
+            }
+            return Ok(());
+        }
+        if let Some(issue) = Issue::of(magic) {
+            let back = self.lookup(*access, issue, cond, ip)?;
+            s.access = Access::default();
+            return self.owes(s, back, ip);
+        }
         match magic {
             Magic::Syncb => {
                 if s.out != 0 || access.data != 0 || s.barrier {
@@ -816,25 +825,14 @@ impl Walk<'_> {
                     return Err(Refusal::Queue(ip));
                 }
             }
-            magic if lookup_parameter(magic) => {
-                if access.config == 0 {
-                    return Err(Refusal::Sequence(ip));
-                }
-                access.params += 1;
-                if magic == Magic::Tmudref {
-                    access.reference = access.reference.given();
-                }
-            }
-            magic if issues_lookup(magic) => {
-                let back = self.lookup(*access, magic, cond, ip)?;
-                s.access = Access::NONE;
-                self.owes(s, back, ip)?;
-            }
             Magic::Tmua | Magic::Tmuau => {
-                if access.config != 0 || access.params != 0 {
+                if access.config != 0 || access.given.count() != 0 {
                     return Err(Refusal::Sequence(ip));
                 }
                 let data = core::mem::take(&mut access.data);
+                if u32::from(data) + 1 > self.program.threads.access_writes() {
+                    return Err(Refusal::Queue(ip));
+                }
                 let config = if magic == Magic::Tmuau {
                     let Uniform::Constant(config) = self.uniform(s, ip)? else {
                         return Err(Refusal::Uniforms(ip));
@@ -861,67 +859,73 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// The words the lookup `access` configures returns as a write of `magic`
-    /// under `cond` issues it.
-    fn lookup(&self, access: Access, magic: Magic, cond: Cond, ip: usize) -> Result<u8, Refusal> {
-        if access.config == 0 {
+    /// The words the lookup `access` describes returns, issued as `issue` under
+    /// `cond`.
+    fn lookup(&self, access: Access, issue: Issue, cond: Cond, ip: usize) -> Result<u8, Refusal> {
+        // Unasked by its second word, the hardware answers none of a quad's lanes that no
+        // fragment covers, which then hold what another context left.
+        if access.config < 2 {
             return Err(Refusal::Sequence(ip));
         }
         let refused = Refusal::Operation(ip);
-        let writes = u32::from(access.data) + u32::from(access.params) + 1;
+        let writes = u32::from(access.data) + access.given.count() + 1;
         if writes > self.program.threads.access_writes() {
             return Err(Refusal::Queue(ip));
         }
-        if matches!(access.reference, Reference::Owed | Reference::Stray) {
+        let asked = Lookup {
+            issue,
+            given: access.given,
+            writes: access.data != 0,
+            returned: access.words,
+            halves: access.halves,
+            quads: access.quads,
+            sampler: access.sampler,
+            third: access.third,
+        };
+        let compared = !matches!(access.reference, Reference::Owed | Reference::Stray);
+        if !compared || asked.shape().is_none() {
             return Err(refused);
         }
-        // A level neither given nor turned off is found from the quad's other
-        // lanes' coordinates.
-        let found = matches!(magic, Magic::Tmus | Magic::Tmuscm) && !access.level_off;
-        let queried = !access.query || (found && access.channels & !QUERIED == 0);
-        if (found && !self.rules.quads) || !queried {
-            return Err(refused);
-        }
-        // A write returns nothing; anything else every lane that computes
-        // issues, reading back what it asked for.
-        if access.data != 0 {
-            let held = access.channels == 0 && (!access.quads || self.rules.quads);
-            return if held { Ok(0) } else { Err(refused) };
-        }
-        if cond != Cond::Always || access.channels == 0 || access.quads != self.rules.quads {
-            return Err(refused);
-        }
-        u8::try_from(access.channels.count_ones()).map_err(|_| refused)
+        // A write returns nothing, and the lanes it writes issue it; anything else every
+        // lane that computes does, reading back what it asked for.
+        let whole = if asked.writes {
+            access.data == access.stores && (!access.quads || self.rules.quads)
+        } else {
+            cond == Cond::Always && access.quads == self.rules.quads
+        };
+        let back = u8::try_from(access.words.count_ones()).ok();
+        back.filter(|_| whole).ok_or(refused)
     }
 
     /// The next configuration word of a lookup.
     fn configure(&self, s: &mut State, ip: usize) -> Result<(), Refusal> {
-        if s.access.data != 0 || s.access.params != 0 {
+        if s.access.data != 0 || s.access.given.count() != 0 {
             return Err(Refusal::Sequence(ip));
         }
         let entry = self.uniform(s, ip)?;
+        let refused = Refusal::Uniforms(ip);
         let access = &mut s.access;
         match (access.config, entry) {
-            (0, Uniform::Texture { record, channels }) => {
+            (0, Uniform::Texture { record, words }) => {
                 let kind = self.program.records.get(record as usize).map(|r| r.kind);
-                access.channels = channels;
+                access.words = words;
+                let stores = self.rules.stores.get(record as usize);
+                access.stores = stores.copied().unwrap_or(0);
                 access.reference = if kind == Some(RecordKind::Compared) {
                     Reference::Owed
                 } else {
                     Reference::Unowed
                 };
             }
-            (1, Uniform::Sampler { quads, .. }) => access.quads = quads,
-            (1, Uniform::Constant(flags)) if flags & !P1_FLAGS == 0 => {
+            (1, Uniform::Sampler { quads, halves, .. }) => {
+                (access.sampler, access.quads, access.halves) = (true, quads, halves);
+            }
+            (1, Uniform::Constant(flags)) if flags & !UNSAMPLED == 0 => {
                 access.quads = P1_PER_PIXEL.get(flags) == 0;
+                access.halves = P1_WORDS32.get(flags) == 0;
             }
-            (2, Uniform::Constant(word))
-                if P2_OP.get(word) == LOOKUP_OP && word & !(P2_FIELDS | P2_OP.mask()) == 0 =>
-            {
-                access.level_off = P2_AUTOLOD_OFF.get(word) != 0;
-                access.query = P2_LEVEL_QUERY.get(word) != 0;
-            }
-            _ => return Err(Refusal::Uniforms(ip)),
+            (2, Uniform::Constant(word)) => access.third = Third::of(word).ok_or(refused)?,
+            _ => return Err(refused),
         }
         access.config += 1;
         Ok(())
@@ -987,7 +991,7 @@ impl Walk<'_> {
             } else if s.switch != 0 {
                 return Err(Refusal::Sequence(ip));
             } else if s.last {
-                if s.out != 0 || s.access != Access::NONE {
+                if s.out != 0 || s.access != Access::default() {
                     return Err(Refusal::Queue(ip));
                 }
                 s.ending = SWITCH;
@@ -1003,14 +1007,17 @@ impl Walk<'_> {
     /// switch a step nearer taking effect, and the thread, at its last, found
     /// to have done what it must.
     fn settle(&self, s: &mut State, ip: usize) -> Result<(), Refusal> {
-        let issued = matches!(self.code.get(ip), Some(Instruction::Alu(alu)) if is_sfu(alu.add.op));
-        s.sfu_recent = ((s.sfu_recent << 1) | u8::from(issued)) & 0b11;
+        let sfu = match self.code.get(ip) {
+            Some(Instruction::Alu(alu)) if alu.add.op.is_sfu() => alu.add.dest,
+            _ => None,
+        };
+        s.arriving = sfu.map_or(0, |dest| Places::bit(dest).rf);
         if s.switch != 0 {
             s.switch -= 1;
             if s.switch == 0 {
                 // A store's data never waits across a switch for its address,
                 // nor a lookup's words for its issue.
-                if s.access != Access::NONE {
+                if s.access != Access::default() {
                     return Err(Refusal::Queue(ip));
                 }
                 s.held = 0;
@@ -1059,7 +1066,12 @@ fn answers(s: &mut State, alu: &Alu, ip: usize) -> Result<(Known, Known), Refusa
             && own(alu.add.b)
             && match alu.add.op {
                 AddOp::FlaFirst | AddOp::FlnaFirst => s.flag.own,
-                AddOp::LdVpmVIn | AddOp::Revf | AddOp::FxCd | AddOp::FyCd => false,
+                AddOp::LdVpmVIn
+                | AddOp::Revf
+                | AddOp::FxCd
+                | AddOp::FyCd
+                | AddOp::XCd
+                | AddOp::YCd => false,
                 _ => true,
             },
     };
@@ -1074,7 +1086,6 @@ fn answers(s: &mut State, alu: &Alu, ip: usize) -> Result<(Known, Known), Refusa
         }
         // What was within the coverage before may not be within this.
         s.covers = Places::default();
-        (s.flag.set, s.flag.clear) = (false, false);
         return Ok((
             add,
             Known {
@@ -1104,16 +1115,55 @@ fn crosses(s: &State, alu: &Alu, (add, mul): (Known, Known), ip: usize) -> Resul
     Ok(())
 }
 
-/// The accumulators `alu` writes, each a bit.
-fn accumulators(alu: &Alu) -> u8 {
-    let loaded = match alu.cond {
+/// Where `alu` writes, by its operations and its signals, but for the constant of
+/// a varying, which lands an instruction on.
+fn destinations(alu: &Alu) -> impl Iterator<Item = Dest> {
+    let signalled = match alu.cond {
         CondField::SignalDest(dest) => Some(dest),
         CondField::Flags(_) => None,
     };
-    [alu.add.dest, alu.mul.dest, loaded]
+    let loaded = alu.signals.contains(Signals::LDUNIF);
+    let loaded = loaded.then_some(Dest::Magic(Magic::R5));
+    [alu.add.dest, alu.mul.dest, signalled, loaded]
         .into_iter()
         .flatten()
-        .fold(0, |written, dest| written | Places::bit(dest).acc)
+}
+
+/// Whether `alu` writes each register and accumulator once at most: nothing says
+/// which of two writes lands last.
+pub(super) fn writes_once(alu: &Alu) -> bool {
+    let mut written = Places::default();
+    destinations(alu).map(Places::bit).all(|at| {
+        let once = written.rf & at.rf == 0 && written.acc & at.acc == 0;
+        written.rf |= at.rf;
+        written.acc |= at.acc;
+        once
+    })
+}
+
+/// The accumulators `alu` writes, each a bit.
+fn accumulators(alu: &Alu) -> u8 {
+    destinations(alu).fold(0, |written, dest| written | Places::bit(dest).acc)
+}
+
+/// Whether `alu` reads or sets the lanes' coverage, or hands the TMU work it does
+/// by that: once the tile buffer is reached, its depth test takes samples from it.
+fn follows_coverage(alu: &Alu) -> bool {
+    matches!(alu.add.op, AddOp::Msf | AddOp::SetMsf)
+        || alu.signals.contains(Signals::WRTMUC)
+        || [alu.add.dest, alu.mul.dest]
+            .into_iter()
+            .flatten()
+            .any(|dest| matches!(dest, Dest::Magic(magic) if starts_work(magic)))
+}
+
+/// Whether `alu` reads or writes the tile buffer.
+fn reaches_tile(alu: &Alu) -> bool {
+    reads_tile(alu.signals)
+        || [alu.add.dest, alu.mul.dest]
+            .into_iter()
+            .flatten()
+            .any(|dest| matches!(dest, Dest::Magic(magic) if writes_tile(magic)))
 }
 
 /// Whether `alu` takes a value from one lane to another, or out of its thread
@@ -1159,9 +1209,8 @@ fn end_slot(s: &State, alu: &Alu, ip: usize) -> Result<(), Refusal> {
             reg.is_some_and(|reg| reg < ENTRY_REGISTERS)
         });
     let late_read = s.ending != 0 && alu.uniform_reads() > 0;
-    // An SFU result lands up to two instructions on: none may land in the
-    // end's window, where no register is written.
-    let sfu_lands = is_sfu(alu.add.op) || (ends_here && s.sfu_recent != 0);
+    // None may land in the end's window, where no register is written.
+    let sfu_lands = alu.add.op.is_sfu() || (ends_here && s.arriving != 0);
     // Nothing may be left in the TMU for the thread after it.
     let works = dests
         .into_iter()

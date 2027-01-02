@@ -15,10 +15,11 @@ use tairix_gpu::{
     SamplerType, ViewDimension,
 };
 use tairix_shaderir::ir::ImageOp;
-use tairix_spirv::Component;
+use tairix_spirv::enumerant::{Dim, ImageFormat};
+use tairix_spirv::{BindingKind, Component, ImageShape};
 
 use super::tests::{
-    admitted_text, dispatch, lowered, taken, unwritten, ASTRAY, WORKGROUP_MEMORY, ZEROS,
+    admitted_text, dispatch, lowered, stored, taken, unwritten, ASTRAY, WORKGROUP_MEMORY, ZEROS,
 };
 use crate::image::ViewWords;
 use crate::layout::{ImageLayout, Shape};
@@ -1463,11 +1464,13 @@ OpImageWrite %d %dat %value",
         };
     }
     let program = super::compile(lowered, point, &setting).expect("compiled");
+    let stores: Vec<u8> = program.bindings.iter().map(|b| stored(point, b)).collect();
     crate::admit::admit(
         &program,
         &setting,
         &crate::admit::Layout {
             bindings: &program.bindings,
+            stores: &stores,
             max_workgroup_bytes: 1 << 16,
             max_scratch_bytes: 1 << 20,
             push_bytes: 256,
@@ -1982,4 +1985,45 @@ OpStore %p %first";
     };
     assert_eq!(compiled(3), Ok(()));
     assert_eq!(compiled(2), Err(super::Refusal::Malformed));
+}
+
+/// What admission is told a texel takes is as many words as its bytes fill, of every format
+/// the compiler writes.
+#[test]
+fn a_stored_texel_s_words_are_what_its_bytes_fill() {
+    let mut written = 0;
+    for format in Format::ALL {
+        let Some(declared) = format.storage_format() else {
+            continue;
+        };
+        let shape = ImageShape {
+            dim: Dim::DIM_2D,
+            arrayed: false,
+            multisampled: false,
+            component: Component::Float,
+            format: declared,
+        };
+        for kind in [
+            BindingKind::StorageImage(shape),
+            BindingKind::StorageTexelBuffer(shape),
+        ] {
+            let words = super::stored_words(kind);
+            assert_eq!(words != 0, super::writes(declared), "{format:?}");
+            if words != 0 {
+                let bytes = texel_bytes(format).expect("a texel").get();
+                assert_eq!(u32::from(words), bytes.div_ceil(4), "{format:?}");
+                written += 1;
+            }
+        }
+        assert_eq!(super::stored_words(BindingKind::SampledImage(shape)), 0);
+    }
+    assert!(written > 40, "{written}");
+    let unsaid = ImageShape {
+        dim: Dim::DIM_2D,
+        arrayed: false,
+        multisampled: false,
+        component: Component::Float,
+        format: ImageFormat::UNKNOWN,
+    };
+    assert_eq!(super::stored_words(BindingKind::StorageImage(unsaid)), 0);
 }

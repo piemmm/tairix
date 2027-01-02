@@ -311,8 +311,7 @@ fn sole_depth() -> Result<f64, FigureError> {
         Stretch::NONE,
         Body::new(0.0, 0.0, -FOOT_DROP),
         (Body::ORIGIN, Basis::IDENTITY),
-        None,
-        None,
+        mesh::Ends::FREE,
     )?;
     let mut lowest = 0.0;
     for hoop in &hoops {
@@ -635,7 +634,7 @@ fn arm_parts(parts: &mut ArrayVec<Part, MAX_PARTS>, body: &Physique) -> Result<(
         hoop(-FOREARM_LENGTH, 2.4, 2.4).bound(1.00),
     ];
     const HAND: [Ring; 4] = [
-        hoop(0.0, 1.8, 1.4),
+        hoop(0.0, 2.4, 2.4),
         hoop(-2.5, 2.7, 2.0),
         hoop(-5.5, 2.6, 1.9),
         hoop(-7.8, 1.0, 0.8),

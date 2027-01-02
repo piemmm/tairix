@@ -38,7 +38,7 @@ use super::states::COMPARES;
 use super::{
     attribute, built_in, in_clip_space, located, module, part, Fixed, Held, Shades, SQUARE,
 };
-use crate::images::{placed, resource, NEAREST};
+use crate::images::{placed, NEAREST};
 use crate::{bytes_of, in_binding_order};
 
 /// What a texture's texels hold.
@@ -915,7 +915,7 @@ impl Part {
             format: shape.format,
         })?;
         let sampled = b.sampled_image(image)?;
-        let texture = resource(&mut b, sampled, 0)?;
+        let texture = b.resource(sampled, 0)?;
         let given = located(&mut b, (StorageClass::INPUT, v4), 0)?;
         let written = located(&mut b, (StorageClass::OUTPUT, v4uint), 0)?;
         let (void, main) = (b.void()?, b.id()?);

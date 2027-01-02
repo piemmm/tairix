@@ -42,6 +42,8 @@ pub mod report;
 pub mod segment;
 pub mod stream;
 pub mod tee;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 
 /// The typed field-value model. Re-exported from `tairix_abi` (its ABI-schema
 /// home) so `tairix_log::field::*` keeps resolving; there is one definition.

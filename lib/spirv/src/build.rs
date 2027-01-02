@@ -46,6 +46,8 @@ pub enum BuildError {
     /// An instruction was given with no block open to hold it: after a
     /// block's terminator, before the next block began.
     NoBlock,
+    /// A stage read a structure it did not declare that it is pushed.
+    Unpushed,
     /// A block was begun, or a function ended, while a block was still open.
     Unterminated,
     /// The memory a section needed could not be had.
@@ -61,6 +63,7 @@ impl fmt::Display for BuildError {
                 write!(f, "refused at word {}: {:?}", refusal.word, refusal.rule)
             }
             Self::NoBlock => f.write_str("an instruction outside any block"),
+            Self::Unpushed => f.write_str("a structure read that the stage is not pushed"),
             Self::Unterminated => f.write_str("a block left without its terminator"),
             Self::OutOfMemory => f.write_str("out of memory"),
         }
@@ -639,6 +642,84 @@ impl Builder {
         self.declare(Op::VARIABLE, Some(pointer), &[Arg::Word(class.0)])
     }
 
+    /// A variable of `ty` in `class`, bearing `decoration` with the operand
+    /// words `words`: a stage's input or output, most often, by its location
+    /// or the built-in it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::declare`].
+    pub fn decorated(
+        &mut self,
+        (class, ty): (StorageClass, Id),
+        decoration: Decoration,
+        words: &[u32],
+    ) -> Result<Id, BuildError> {
+        let pointer = self.pointer(class, ty)?;
+        let variable = self.variable(pointer, class)?;
+        self.decorate(variable, decoration, words)?;
+        Ok(variable)
+    }
+
+    /// The image, sampler or both, of type `ty`, bound at `binding` of set 0.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::declare`].
+    pub fn resource(&mut self, ty: Id, binding: u32) -> Result<Id, BuildError> {
+        self.bound((StorageClass::UNIFORM_CONSTANT, ty), binding)
+    }
+
+    /// What is held in a class as a type, bound at `binding` of set 0: a buffer's block,
+    /// most often.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::declare`].
+    pub fn bound(&mut self, held: (StorageClass, Id), binding: u32) -> Result<Id, BuildError> {
+        let variable = self.decorated(held, Decoration::DESCRIPTOR_SET, &[0])?;
+        self.decorate(variable, Decoration::BINDING, &[binding])?;
+        Ok(variable)
+    }
+
+    /// The storage buffer at `binding` of set 0 of `element`s one after another, each
+    /// `stride` bytes past the last, decorated as one the module writes none of unless
+    /// `written`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::declare`].
+    pub fn buffer(
+        &mut self,
+        (element, stride): (Id, u32),
+        (binding, written): (u32, bool),
+    ) -> Result<Id, BuildError> {
+        let array = self.runtime_array(element)?;
+        self.decorate(array, Decoration::ARRAY_STRIDE, &[stride])?;
+        let block = self.structure(&[array])?;
+        self.decorate(block, Decoration::BLOCK, &[])?;
+        self.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
+        if !written {
+            self.member_decorate(block, 0, Decoration::NON_WRITABLE, &[])?;
+        }
+        self.bound((StorageClass::STORAGE_BUFFER, block), binding)
+    }
+
+    /// What a pipeline is pushed: a word of each of the types `members`, one after another.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::declare`].
+    pub fn pushed(&mut self, members: &[Id]) -> Result<Id, BuildError> {
+        let block = self.structure(members)?;
+        self.decorate(block, Decoration::BLOCK, &[])?;
+        for (member, offset) in (0..).zip((0..).step_by(4)).take(members.len()) {
+            self.member_decorate(block, member, Decoration::OFFSET, &[offset])?;
+        }
+        let pointer = self.pointer(StorageClass::PUSH_CONSTANT, block)?;
+        self.variable(pointer, StorageClass::PUSH_CONSTANT)
+    }
+
     /// Define `function`, an id from [`Self::id`], answering `result` from
     /// parameters of the types `params`: `write` writes it, from its first
     /// block on, given the parameters' ids, and must end every block it
@@ -960,7 +1041,7 @@ impl Function<'_> {
     }
 
     /// Branch to `target` if a block is still open.
-    fn fall_to(&mut self, target: Id) -> Result<(), BuildError> {
+    pub(crate) fn fall_to(&mut self, target: Id) -> Result<(), BuildError> {
         if self.open.is_some() {
             self.emit(Op::BRANCH, &[target])?;
         }
@@ -1008,11 +1089,34 @@ impl Function<'_> {
         self.begin(merge)
     }
 
-    fn select(&mut self, merge: Id) -> Result<(), BuildError> {
+    /// Have the branch that comes next go on at `merge`, whichever way it goes.
+    pub(crate) fn select(&mut self, merge: Id) -> Result<(), BuildError> {
         self.emit_args(
             Op::SELECTION_MERGE,
             &[Arg::Id(merge), Arg::Word(SelectionControl::NONE.0)],
         )
+    }
+
+    /// Begin a loop at `header` with the block `test`, whose step is at `next` and which
+    /// goes on at `merge`.
+    pub(crate) fn open_loop(
+        &mut self,
+        header: Id,
+        test: Id,
+        (next, merge): (Id, Id),
+    ) -> Result<(), BuildError> {
+        self.emit(Op::BRANCH, &[header])?;
+        self.begin(header)?;
+        self.emit_args(
+            Op::LOOP_MERGE,
+            &[
+                Arg::Id(merge),
+                Arg::Id(next),
+                Arg::Word(LoopControl::NONE.0),
+            ],
+        )?;
+        self.emit(Op::BRANCH, &[test])?;
+        self.begin(test)
     }
 
     /// Loop while the Boolean `condition` answers holds: each time round,
@@ -1030,18 +1134,7 @@ impl Function<'_> {
         let header = self.label()?;
         let (test, inside, next, merge) =
             (self.label()?, self.label()?, self.label()?, self.label()?);
-        self.emit(Op::BRANCH, &[header])?;
-        self.begin(header)?;
-        self.emit_args(
-            Op::LOOP_MERGE,
-            &[
-                Arg::Id(merge),
-                Arg::Id(next),
-                Arg::Word(LoopControl::NONE.0),
-            ],
-        )?;
-        self.emit(Op::BRANCH, &[test])?;
-        self.begin(test)?;
+        self.open_loop(header, test, (next, merge))?;
         let holds = condition(self)?;
         self.emit(Op::BRANCH_CONDITIONAL, &[holds, inside, merge])?;
         self.begin(inside)?;

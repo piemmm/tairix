@@ -23,6 +23,10 @@ tairix_util::flags! {
         const COLOR_ATTACHMENT = 1 << 4;
         /// Rendered to as a depth or stencil attachment.
         const DEPTH_STENCIL_ATTACHMENT = 1 << 5;
+        /// Held by a pass and kept by none: an attachment alone, which each
+        /// pass clears and nothing else reads, so a device drawing in tiles
+        /// need hold it in no memory.
+        const TRANSIENT = 1 << 6;
     }
 }
 
@@ -32,8 +36,11 @@ impl ImageUsage {
         .with(Self::TRANSFER_DST)
         .with(Self::SAMPLED)
         .with(Self::STORAGE)
-        .with(Self::COLOR_ATTACHMENT)
-        .with(Self::DEPTH_STENCIL_ATTACHMENT);
+        .with(Self::RENDERED)
+        .with(Self::TRANSIENT);
+
+    /// Every use a pass renders to an image by.
+    const RENDERED: Self = Self::COLOR_ATTACHMENT.with(Self::DEPTH_STENCIL_ATTACHMENT);
 
     /// Every use a view serves.
     const VIEWED: Self = {
@@ -159,10 +166,10 @@ const fn max(a: u32, b: u32) -> u32 {
 
 impl ImageDesc {
     /// Refuse an image `device` does not make: an empty size or usage, a
-    /// shape its dimension does not have, a size past the device's, more mip
-    /// levels than its size halves through, a sample count other than one or
-    /// four or four for what cannot hold them, or a usage the device does not
-    /// state of its format.
+    /// use beside a pass's of one no pass keeps, a shape its dimension does not
+    /// have, a size past the device's, more mip levels than its size halves
+    /// through, a sample count other than one or four or four for what cannot
+    /// hold them, or a usage the device does not state of its format.
     pub(crate) fn check(&self, device: &DeviceInfo) -> Result<(), Error> {
         let limits = &device.limits;
         let Extent3d {
@@ -179,7 +186,11 @@ impl ImageDesc {
         {
             return Err(Error::Empty);
         }
-        if !ImageUsage::ALL.contains(self.usage) {
+        let unkept = ImageUsage::RENDERED.with(ImageUsage::TRANSIENT);
+        if !ImageUsage::ALL.contains(self.usage)
+            || self.usage == ImageUsage::TRANSIENT
+            || (self.usage.contains(ImageUsage::TRANSIENT) && !unkept.contains(self.usage))
+        {
             return Err(Error::Usage);
         }
         let (shaped, largest) = match self.dimension {
@@ -205,9 +216,7 @@ impl ImageDesc {
                 && self.dimension == ImageDimension::D2
                 && self.mip_levels == 1
                 && !self.usage.contains(ImageUsage::STORAGE)
-                && self.usage.intersects(
-                    ImageUsage::COLOR_ATTACHMENT.with(ImageUsage::DEPTH_STENCIL_ATTACHMENT),
-                ) => {}
+                && self.usage.intersects(ImageUsage::RENDERED) => {}
             _ => return Err(Error::Samples),
         }
         let offered = VIEW_USES

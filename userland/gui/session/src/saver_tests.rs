@@ -16,7 +16,7 @@ use tairix_abi::saver::{
 use tairix_abi::saver_ipc::{SaverDamage, SaverMessage, WallReading, SAVER_START_DEADLINE_NS};
 use tairix_abi::sysinfo::MemoryBand;
 use tairix_abi::window_ipc::{SaverOrigin, SaverStanding};
-use tairix_abi::{BundleId, DriverError, Errno, APPINFO_FLAG_FEED_MACHINE};
+use tairix_abi::{BundleId, DriverError, Errno, APPINFO_FLAG_FEED_MACHINE, NO_TIMEOUT_NS};
 use tairix_display::{DrawInPlace, Presenter};
 use tairix_log::{DiscardSink, Sink};
 use tairix_reclaim::PressureBand;
@@ -593,6 +593,59 @@ fn a_display_that_will_not_wake_keeps_the_screensaver_up_and_asks_again() {
     panel.refuse = None;
     assert_eq!(saver.dismiss(&mut comp, Some(&mut panel)), Ok(true));
     assert!(!saver.is_shown());
+}
+
+/// Regression: the input that woke a dark desktop was spent on asking a display whose
+/// device did not answer, and the screen stayed dark until more came.
+#[test]
+fn a_display_late_with_its_wake_is_asked_for_it_again_with_no_more_input() {
+    for late in [DriverError::DeviceOffline, DriverError::Busy] {
+        let mut comp = compositor();
+        let mut panel = Panel::switchable();
+        let mut saver = Saving::new(DiscardSink);
+        start_blank(&mut saver, &mut comp, 0);
+        let _ = saver.switch_display_off(&mut comp, Some(&mut panel));
+        assert_eq!(saver.park_deadline_ns(9, NO_TIMEOUT_NS), NO_TIMEOUT_NS);
+        assert!(!saver.wake_is_due(9));
+        panel.refuse = Some(late);
+        let mut now = 9;
+        for _ in 0..3 {
+            assert!(saver.woken_by(Waking::Acted, now));
+            assert_eq!(saver.wake(&mut comp, Some(&mut panel), now), Err(late));
+            let wait = saver.park_deadline_ns(now, NO_TIMEOUT_NS);
+            assert!(wait <= tairix_display::RETRY_WITHIN_NS);
+            assert!(!saver.woken_by(Waking::Acted, now + wait - 1));
+            assert!(!saver.wake_is_due(now + wait - 1));
+            now += wait;
+            assert!(saver.wake_is_due(now));
+        }
+        assert!(saver.is_dark());
+        panel.refuse = None;
+        assert_eq!(saver.wake(&mut comp, Some(&mut panel), now), Ok(true));
+        assert!(!saver.is_shown());
+        assert!(!saver.wake_is_due(now));
+    }
+}
+
+/// A wake refused for good is asked for by the next input alone, and one owed goes
+/// with the screen to whoever has it next.
+#[test]
+fn a_wake_refused_or_handed_over_is_owed_no_longer() {
+    let mut comp = compositor();
+    let mut panel = Panel::switchable();
+    let mut saver = Saving::new(DiscardSink);
+    start_blank(&mut saver, &mut comp, 0);
+    let _ = saver.switch_display_off(&mut comp, Some(&mut panel));
+    for refusal in [DriverError::DeviceOffline, DriverError::DeviceFault] {
+        panel.refuse = Some(refusal);
+        assert_eq!(saver.wake(&mut comp, Some(&mut panel), 0), Err(refusal));
+    }
+    assert_eq!(saver.park_deadline_ns(0, NO_TIMEOUT_NS), NO_TIMEOUT_NS);
+    panel.refuse = Some(DriverError::DeviceOffline);
+    let _ = saver.wake(&mut comp, Some(&mut panel), 0);
+    assert_ne!(saver.park_deadline_ns(0, NO_TIMEOUT_NS), NO_TIMEOUT_NS);
+    assert_eq!(saver.dismiss(&mut comp, None), Ok(true));
+    assert!(!saver.wake_is_due(u64::MAX));
 }
 
 /// The display is the screensaver's to wake even when its surface never came

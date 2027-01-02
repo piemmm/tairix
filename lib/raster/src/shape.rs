@@ -497,6 +497,16 @@ pub fn fill_occluded<C: Canvas + ?Sized>(
     }
 }
 
+/// The polygon [`fill`] fills for `placed`, in [`SUBPIXEL`]ths of a pixel: none
+/// where it fills nothing.
+pub fn outline<'s>(placed: &Placed, scratch: &'s mut Scratch) -> &'s [(i32, i32)] {
+    if place(placed, scratch) {
+        &scratch.device
+    } else {
+        &[]
+    }
+}
+
 /// Trace `placed`'s outline into `scratch` in device sub-pixel units,
 /// answering whether there is anything to fill.
 fn place(placed: &Placed, scratch: &mut Scratch) -> bool {

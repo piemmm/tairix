@@ -10,7 +10,8 @@ use super::FillRule;
 use crate::artwork::{Group, Layer, Node};
 use crate::color::{Color, Pixel};
 use crate::paint::{Gradient, GradientKind, GradientStop, Paint, Pattern, SpreadMethod, TileFold};
-use crate::surface::Surface;
+use crate::resample::Region;
+use crate::surface::{Canvas, Surface};
 use tairix_bezier::Affine;
 
 const RED: Color = Color::rgb(255, 0, 0);
@@ -514,6 +515,17 @@ fn wild_coordinates_neither_panic_nor_paint_outside_the_surface() {
     for rule in [FillRule::NonZero, FillRule::EvenOdd] {
         surface.fill_contours(&extremes, 1, rule, &Paint::Solid(RED));
         surface.fill_contours(&extremes, u32::MAX, rule, &Paint::Solid(RED));
+    }
+    let outlines: Vec<_> = extremes.iter().map(Vec::as_slice).collect();
+    for at in [0, 3, u32::MAX] {
+        let within = Region {
+            x: at,
+            y: at,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        let mut scratch = super::ScanScratch::new();
+        surface.fill_interior_subpixel(&outlines, within, RED, &[], &mut scratch);
     }
     // Nothing to assert about the pixels beyond that the calls returned; the
     // point is that no arithmetic overflowed and no index went out of bounds.
@@ -1027,5 +1039,239 @@ fn design_rows_cover_what_the_design_fill_lays() {
                 "({x}, {y})"
             );
         }
+    }
+}
+
+/// A straight side of an outline, in pixels, and which outline.
+type Side = (usize, (f64, f64), (f64, f64));
+
+/// The sides of `outlines`, in eighths of a pixel, that rise or fall.
+fn sides(outlines: &[Vec<(i32, i32)>]) -> Vec<Side> {
+    let pixels = |(x, y): (i32, i32)| (f64::from(x) / 8.0, f64::from(y) / 8.0);
+    let mut sides = Vec::new();
+    for (index, outline) in outlines.iter().enumerate() {
+        let after = outline.iter().cycle().skip(1);
+        for (&from, &to) in outline.iter().zip(after) {
+            if from.1 != to.1 {
+                sides.push((index, pixels(from), pixels(to)));
+            }
+        }
+    }
+    sides
+}
+
+/// The area between `least` and `most` that lies inside any of the outlines `sides` go
+/// round, each its own shape by the non-zero rule.
+///
+/// Taken between every two heights at which a side begins, ends, or meets another or the
+/// rectangle's own, between which every one runs straight and keeps its order, so what they
+/// enclose there is its height by its breadth half way down.
+fn enclosed_by_any(sides: &[Side], least: (f64, f64), most: (f64, f64)) -> f64 {
+    let at = |&(_, a, b): &Side, y: f64| a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1);
+    let slope = |&(_, a, b): &Side| (b.0 - a.0) / (b.1 - a.1);
+    let mut heights = vec![least.1, most.1];
+    for (index, side) in sides.iter().enumerate() {
+        heights.extend([side.1 .1, side.2 .1]);
+        if slope(side) != 0.0 {
+            let meets = [least.0, most.0].map(|x| side.1 .1 + (x - side.1 .0) / slope(side));
+            heights.extend(meets);
+        }
+        for other in &sides[index + 1..] {
+            let closing = slope(side) - slope(other);
+            if closing != 0.0 {
+                heights.push(least.1 + (at(other, least.1) - at(side, least.1)) / closing);
+            }
+        }
+    }
+    heights.retain(|y| (least.1..=most.1).contains(y));
+    heights.sort_by(f64::total_cmp);
+    let mut area = 0.0;
+    for pair in heights.windows(2) {
+        let middle = f64::midpoint(pair[0], pair[1]);
+        let mut crossed: Vec<(f64, usize, i32)> = sides
+            .iter()
+            .filter(|(_, a, b)| a.1.min(b.1) < middle && middle < a.1.max(b.1))
+            .map(|side| {
+                (
+                    at(side, middle),
+                    side.0,
+                    if side.1 .1 < side.2 .1 { 1 } else { -1 },
+                )
+            })
+            .collect();
+        crossed.sort_by(|one, two| one.0.total_cmp(&two.0));
+        let mut windings = vec![0; sides.last().map_or(0, |side| side.0 + 1)];
+        let mut breadth = 0.0;
+        for pair in crossed.windows(2) {
+            windings[pair[0].1] += pair[0].2;
+            if windings.iter().any(|&winding| winding != 0) {
+                let (from, to) = (pair[0].0.max(least.0), pair[1].0.min(most.0));
+                breadth += (to - from).max(0.0);
+            }
+        }
+        area += (pair[1] - pair[0]) * breadth;
+    }
+    area
+}
+
+/// Which pixels of a `size`×`size` window [`super::ScanFill::whole_row`] has wholly inside
+/// `outlines` between them, its rows asked for in the order `rows` gives them.
+fn wholes(
+    outlines: &[Vec<(i32, i32)>],
+    size: u32,
+    rows: impl Iterator<Item = u32>,
+    scratch: &mut super::ScanScratch,
+) -> Vec<Vec<bool>> {
+    let width = usize::try_from(size).expect("small");
+    let mut whole = vec![vec![false; width]; width];
+    let space = super::SampleSpace::device();
+    let Some(mut fill) = super::ScanFill::new(outlines, space, FillRule::NonZero, scratch) else {
+        return whole;
+    };
+    assert!(fill.prepare(width));
+    for row in rows {
+        let reached = fill.whole_row(row, 0, width);
+        for column in reached {
+            let alpha = fill.alphas()[column];
+            assert!(alpha == 0 || alpha == 255, "{alpha} is neither");
+            whole[usize::try_from(row).expect("small")][column] = alpha == 255;
+        }
+    }
+    whole
+}
+
+/// Outlines that overlap, cross themselves and go round either way, two of them in every
+/// other set the pieces a line cuts one shape into.
+fn some_outlines(rng: &mut tairix_fuzzseed::Prng) -> Vec<Vec<(i32, i32)>> {
+    let mut point = || {
+        let place = |at: usize| i32::try_from(at).expect("small") - 16;
+        (place(rng.below(128)), place(rng.below(128)))
+    };
+    let line: Vec<_> = (0..4).map(|_| point()).collect();
+    let mut outlines: Vec<Vec<_>> = [point(), point()]
+        .into_iter()
+        .map(|beside| line.iter().copied().chain([beside]).collect())
+        .collect();
+    outlines[1].reverse();
+    for _ in 0..rng.below(3) {
+        let mut point = || {
+            let place = |at: usize| i32::try_from(at).expect("small") - 16;
+            (place(rng.below(128)), place(rng.below(128)))
+        };
+        outlines.push((0..5).map(|_| point()).collect());
+    }
+    outlines
+}
+
+/// A pixel is whole exactly where no point of it lies outside every outline, whatever share
+/// of it each of them covers.
+#[test]
+fn whole_rows_hold_every_point_of_a_pixel_to_the_outlines() {
+    const SIZE: u32 = 12;
+    let mut rng = tairix_fuzzseed::Prng::new(0x4A1F_0B1D_5EED_0010);
+    let mut scratch = super::ScanScratch::new();
+    let (mut shared, mut over) = (0, 0);
+    for case in 0..250 {
+        let outlines = some_outlines(&mut rng);
+        let whole = wholes(&outlines, SIZE, 0..SIZE, &mut scratch);
+        let sides = sides(&outlines);
+        let placed: Vec<_> = outlines
+            .iter()
+            .map(|outline| {
+                let pixels = |&(x, y): &(i32, i32)| (f64::from(x) / 8.0, f64::from(y) / 8.0);
+                outline.iter().map(pixels).collect::<Vec<_>>()
+            })
+            .collect();
+        for (y, x) in (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (y, x))) {
+            let (left, top) = (f64::from(x), f64::from(y));
+            let inside = enclosed_by_any(&sides, (left, top), (left + 1.0, top + 1.0));
+            if whole[y as usize][x as usize] {
+                assert!(
+                    inside > 1.0 - 1.0 / 256.0,
+                    "case {case}: {inside} of ({x}, {y}) of {outlines:?}"
+                );
+                let alone = (0..outlines.len()).any(|index| {
+                    let own: Vec<_> = sides
+                        .iter()
+                        .copied()
+                        .filter(|side| side.0 == index)
+                        .collect();
+                    enclosed_by_any(&own, (left, top), (left + 1.0, top + 1.0)) > 1.0 - 1e-9
+                });
+                shared += usize::from(!alone);
+            } else {
+                // No further out than the lines either side of a crossing are apart.
+                let past = 1.0 / 16.0;
+                let least = (left - past, top - past);
+                let most = (left + 1.0 + past, top + 1.0 + past);
+                let all = (1.0 + 2.0 * past) * (1.0 + 2.0 * past);
+                assert!(
+                    enclosed_by_any(&sides, least, most) < all - 1e-9,
+                    "case {case}: ({x}, {y}) of {outlines:?}"
+                );
+                let signed = reference_alpha(&placed, x, y, FillRule::NonZero);
+                over += usize::from(signed == 255 && inside < 0.95);
+            }
+        }
+    }
+    assert!(
+        shared > 100,
+        "{shared} pixels are whole by no outline alone"
+    );
+    assert!(over > 100, "{over} pixels are more by area than they hold");
+}
+
+/// A row is the same whichever were asked for before it, and whichever of its columns it is
+/// asked for from.
+#[test]
+fn whole_rows_come_out_the_same_in_any_order_and_window() {
+    const SIZE: u32 = 12;
+    let mut rng = tairix_fuzzseed::Prng::new(0x4A1F_0B1D_5EED_0011);
+    let mut scratch = super::ScanScratch::new();
+    let mut whole = 0;
+    for _ in 0..100 {
+        let outlines = some_outlines(&mut rng);
+        let down = wholes(&outlines, SIZE, 0..SIZE, &mut scratch);
+        assert_eq!(down, wholes(&outlines, SIZE, (0..SIZE).rev(), &mut scratch));
+        let every_third = (0..SIZE).map(|row| row * 5 % SIZE);
+        assert_eq!(down, wholes(&outlines, SIZE, every_third, &mut scratch));
+        let space = super::SampleSpace::device();
+        let Some(mut fill) =
+            super::ScanFill::new(&outlines, space, FillRule::NonZero, &mut scratch)
+        else {
+            continue;
+        };
+        for (row, expected) in (0..SIZE).zip(&down) {
+            let first = rng.below(8);
+            assert!(fill.prepare(4));
+            let reached = fill.whole_row(row, u32::try_from(first).expect("small"), 4);
+            for at in 0..4 {
+                let here = reached.contains(&at) && fill.alphas()[at] == 255;
+                assert_eq!(here, expected[first + at], "row {row} from {first}");
+                whole += usize::from(here);
+            }
+        }
+    }
+    assert!(whole > 500, "{whole} pixels are little to go by");
+}
+
+/// Two shapes that hold the same half of a pixel leave it half empty, two that hold either
+/// half of it between them do not, and one that crosses itself adds both its lobes and
+/// takes nothing from another it lies over, whichever way it goes round.
+#[test]
+fn what_outlines_hold_between_them_is_whole_however_they_overlap() {
+    let scratch = &mut super::ScanScratch::new();
+    let mut row = |outlines: &[Vec<(i32, i32)>]| wholes(outlines, 4, 0..4, scratch)[1].clone();
+    let left = vec![(0, 0), (12, 0), (12, 32), (0, 32)];
+    let right = vec![(12, 0), (32, 0), (32, 32), (12, 32)];
+    assert_eq!(
+        row(&[left.clone(), left.clone()]),
+        [true, false, false, false]
+    );
+    assert_eq!(row(&[left.clone(), right]), [true; 4]);
+    let crossed = vec![(0, 0), (32, 32), (32, 0), (0, 32)];
+    let turned = crossed.iter().rev().copied().collect();
+    for crossed in [crossed, turned] {
+        assert_eq!(row(&[left.clone(), crossed]), [true, false, false, true]);
     }
 }

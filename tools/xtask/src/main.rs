@@ -73,8 +73,12 @@
 //! - `spirv`        — verifies the SPIR-V grammar tables in
 //!   `lib/spirv/src/tables.rs` against the pinned Khronos grammar in
 //!   `lib/spirv/assets/` (`--write` to regenerate)
-//! - `shaders`      — verifies the pinned shader set in `lib/shaders/spv/`
-//!   against the Rust sources that build it (`--write` to regenerate)
+//! - `shaders`      — verifies the pinned shader sets, the desktop's in
+//!   `lib/shaders/spv/` and the game's and the demo's each in its own crate's
+//!   `spv/`, against the Rust sources that build them (`--write` to regenerate)
+//! - `surfaces`     — verifies the rock, turf and clouds Daymark's scene is made
+//!   of in `userland/apps/daymark/surfaces/` against the wallpaper they are
+//!   learnt from (`--write` to regenerate)
 //! - `pcemu-vectors` — imports a vetted subset of the upstream CPU
 //!   conformance suites into `userland/apps/pcemu/assets/cpu-vectors/`
 //!   (`--import <dir>`; developer-run, never in `ci`)

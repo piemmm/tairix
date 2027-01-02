@@ -3,6 +3,8 @@
 //! and what averages a four-sample image's pixels into another where the
 //! device's own resolve would touch pixels past those asked for.
 
+use core::ops::Range;
+
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, ImageFormat,
     ImageOperands, StorageClass,
@@ -33,6 +35,9 @@ pub const COVERING: Drawn = Drawn {
     spirv: include_bytes!("../spv/draw_covering.spv"),
 };
 
+/// Its vertices.
+pub const COVERED: Range<u32> = 0..3;
+
 /// A fragment stage that writes nothing.
 pub const NOTHING: Drawn = Drawn {
     name: "draw_nothing",
@@ -56,12 +61,9 @@ fn covering() -> Result<Admitted, BuildError> {
     b.capability(Capability::SHADER)?;
     let (int, boolean, float) = (b.int(32, true)?, b.boolean()?, b.float(32)?);
     let v4 = b.vector(float, 4)?;
-    let input = b.pointer(StorageClass::INPUT, int)?;
-    let index = b.variable(input, StorageClass::INPUT)?;
-    b.decorate(index, Decoration::BUILT_IN, &[BuiltIn::VERTEX_INDEX.0])?;
-    let output = b.pointer(StorageClass::OUTPUT, v4)?;
-    let position = b.variable(output, StorageClass::OUTPUT)?;
-    b.decorate(position, Decoration::BUILT_IN, &[BuiltIn::POSITION.0])?;
+    let mut given = |class, which: BuiltIn| b.decorated(class, Decoration::BUILT_IN, &[which.0]);
+    let index = given((StorageClass::INPUT, int), BuiltIn::VERTEX_INDEX)?;
+    let position = given((StorageClass::OUTPUT, v4), BuiltIn::POSITION)?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
         let at = f.op(Op::LOAD, int, &[index])?;
@@ -97,12 +99,9 @@ fn resolve() -> Result<Admitted, BuildError> {
     b.capability(Capability::SHADER)?;
     let (int, float) = (b.int(32, true)?, b.float(32)?);
     let (v2int, v2, v4) = (b.vector(int, 2)?, b.vector(float, 2)?, b.vector(float, 4)?);
-    let input = b.pointer(StorageClass::INPUT, v4)?;
-    let place = b.variable(input, StorageClass::INPUT)?;
-    b.decorate(place, Decoration::BUILT_IN, &[BuiltIn::FRAG_COORD.0])?;
-    let output = b.pointer(StorageClass::OUTPUT, v4)?;
-    let colour = b.variable(output, StorageClass::OUTPUT)?;
-    b.decorate(colour, Decoration::LOCATION, &[0])?;
+    let at = (Decoration::BUILT_IN, &[BuiltIn::FRAG_COORD.0]);
+    let place = b.decorated((StorageClass::INPUT, v4), at.0, at.1)?;
+    let colour = b.decorated((StorageClass::OUTPUT, v4), Decoration::LOCATION, &[0])?;
     let image = b.image(&ImageType {
         sampled: float,
         dim: Dim::DIM_2D,
@@ -112,7 +111,7 @@ fn resolve() -> Result<Admitted, BuildError> {
         storage: false,
         format: ImageFormat::UNKNOWN,
     })?;
-    let source = crate::texels::resource(&mut b, image, RESOLVED)?;
+    let source = b.resource(image, RESOLVED)?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
         let at = f.op(Op::LOAD, v4, &[place])?;

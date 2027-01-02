@@ -19,7 +19,7 @@ use tairix_abi::{DriverError, RegisterWindow};
 #[cfg(any(test, feature = "mock"))]
 mod mock;
 #[cfg(any(test, feature = "mock"))]
-pub use mock::{ChainView, ConfigResponder, DeviceShim, HoldingShim, MockTransport};
+pub use mock::{BeforeAck, ChainView, ConfigResponder, DeviceShim, HoldingShim, MockTransport};
 
 /// `VIRTIO_F_VERSION_1` (virtio 1.2 §6): the device follows the modern
 /// interface rather than the legacy one.
@@ -472,13 +472,13 @@ pub trait Transport {
     /// edge — corrupting back-to-back requests. A driver calls this once
     /// per `notify_wait` + drain cycle.
     ///
-    /// The default is a no-op, correct where nothing is left raised: the
-    /// in-process `MockTransport`. The **MMIO** transport writes the
-    /// handled `InterruptStatus` bits back to `InterruptACK` (virtio 1.1
-    /// §4.2.2); the **PCI** transport over INTx reads the ISR status,
-    /// which clears it, and over MSI-X does nothing, each completion being
-    /// an edge of its own.
-    fn ack_interrupt(&mut self) {}
+    /// Answers whether the device had raised it: on a line other devices
+    /// share, a wake it had not is one of theirs. The **MMIO** transport
+    /// writes the handled `InterruptStatus` bits back to `InterruptACK`
+    /// (virtio 1.1 §4.2.2); the **PCI** transport over INTx reads the ISR
+    /// status, which clears it, and over MSI-X does nothing, each message
+    /// being the device's own and leaving nothing raised.
+    fn ack_interrupt(&mut self) -> bool;
 }
 
 /// The kernel-mapped register windows that make up a modern virtio PCI

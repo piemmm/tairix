@@ -1,6 +1,9 @@
 //! The rig: a skeleton, the parts it carries, the sockets gear hangs on, and
 //! the pass that turns a posture into painted strips.
 
+use core::f64::consts::TAU;
+use core::num::NonZeroU8;
+
 use tairix_inline::ArrayVec;
 use tairix_raster::mesh::{Depth, DepthPlane};
 use tairix_raster::surface::SUBPIXEL;
@@ -11,7 +14,7 @@ use tairix_wintersun_net::value::Facing;
 use crate::error::FigureError;
 use crate::frame::{Basis, Body, Heading, Lens, Rotation};
 use crate::joint::{Joint, JointId, MAX_JOINTS};
-use crate::mesh::{self, Ring, Stretch, BANDS, EDGES, MAX_RINGS, STRIP};
+use crate::mesh::{self, Above, Ends, Far, Hoop, Ring, Stretch, BANDS, EDGES, MAX_RINGS, STRIP};
 use crate::shadow::Light;
 use crate::socket::{Mount, Socket};
 use crate::tint::{Tint, Tints};
@@ -30,7 +33,7 @@ pub const MAX_FITTED: usize = 8;
 /// How many surfaces one placed figure amounts to.
 pub const MAX_PLACED: usize = MAX_PARTS + MAX_FITTED;
 
-const _: () = assert!(MAX_PLACED <= u16::MAX as usize);
+const _: () = assert!(MAX_PLACED < u8::MAX as usize);
 
 /// One surface of the figure's own body, carried by the joint it rides.
 ///
@@ -46,6 +49,10 @@ pub struct Part {
     stretch: Stretch,
     tint: Tint,
     sort: Option<Body>,
+    /// The part of its rig that ends where its first ring is, by its place there,
+    /// counted from one; and whether another begins where its last is.
+    above: Option<NonZeroU8>,
+    below: bool,
 }
 
 impl Part {
@@ -79,6 +86,8 @@ impl Part {
             stretch: Stretch::NONE,
             tint,
             sort: None,
+            above: None,
+            below: false,
         })
     }
 
@@ -178,6 +187,31 @@ impl Part {
         }
         furthest
     }
+}
+
+/// How near in units one part's first ring is to another's last where they meet: what
+/// scaling the two apart by rounds to, and nothing anyone would author.
+const MET: f64 = 1e-6;
+
+/// Whether `part` begins at rest where `other` ends, on a skeleton of `joints`.
+fn begins_at_end(joints: &[Joint], part: &Part, other: &Part) -> bool {
+    let (Some(first), Some(last)) = (part.rings.first(), other.rings.last()) else {
+        return false;
+    };
+    let begins = part.at.plus(part.stretch.point(first.at));
+    let ends = other.at.plus(other.stretch.point(last.at));
+    let ends = match other.end {
+        Some(end) if end == part.joint && last.bind >= 1.0 => {
+            let Some(held) = joints.get(end.index()) else {
+                return false;
+            };
+            let from_it = ends.plus(held.at.scaled(-1.0));
+            Basis::of(held.orientation).unapply(from_it)
+        }
+        None if other.joint == part.joint => ends,
+        _ => return false,
+    };
+    ends.plus(begins.scaled(-1.0)).length() <= MET
 }
 
 /// How far a ring bulges from its own centre.
@@ -395,8 +429,22 @@ impl Rig {
                     return Err(FigureError::LegNotAChain);
                 }
             }
+            // Of several that begin where one ends, the first is what it is cut and
+            // cornered for, and the rest lie over it.
+            let above = parts
+                .iter()
+                .position(|other| !core::ptr::eq(other, part) && begins_at_end(joints, part, other))
+                .and_then(|at| NonZeroU8::new(u8::try_from(at + 1).ok()?))
+                .filter(|above| rig.parts.iter().all(|held| held.above != Some(*above)));
+            let below = parts
+                .iter()
+                .any(|other| !core::ptr::eq(other, part) && begins_at_end(joints, other, part));
             rig.parts
-                .try_push(*part)
+                .try_push(Part {
+                    above,
+                    below,
+                    ..*part
+                })
                 .map_err(|_| FigureError::TooManyParts)?;
         }
 
@@ -433,6 +481,61 @@ impl Rig {
     #[must_use]
     pub fn parts(&self) -> &[Part] {
         &self.parts
+    }
+
+    /// Where the rings of `part`, one of its own, end up in the frames `frames`
+    /// holds: one part's at a time, a whole figure's being over ten kibibytes.
+    ///
+    /// # Errors
+    ///
+    /// [`FigureError::NoSuchJoint`] if the resolve did not cover the part's
+    /// joints, and whatever the carry refuses.
+    pub fn hoops(
+        &self,
+        part: &Part,
+        frames: &Frames,
+    ) -> Result<ArrayVec<Hoop, MAX_RINGS>, FigureError> {
+        let frame = |joint| frames.get(joint).ok_or(FigureError::NoSuchJoint);
+        let joint = |joint: JointId| {
+            self.joints
+                .get(joint.index())
+                .ok_or(FigureError::NoSuchJoint)
+        };
+        let own = frame(part.joint)?;
+        let met = part
+            .above
+            .and_then(|at| self.parts.get(usize::from(at.get()) - 1));
+        let above = match met.and_then(|other| Some((other, other.rings.last()?))) {
+            Some((other, ring)) => {
+                let ring = other.stretch.apply(*ring);
+                Some(Above {
+                    basis: frame(other.joint)?.basis,
+                    girth: (ring.wide, ring.deep),
+                })
+            }
+            None => None,
+        };
+        let far = match part.end {
+            Some(end) => {
+                let (frame, held) = (frame(end)?, joint(end)?);
+                Some(Far {
+                    frame: (frame.at, frame.basis),
+                    rest: (held.at, Basis::of(held.orientation)),
+                })
+            }
+            None => None,
+        };
+        mesh::carry(
+            part.rings,
+            part.stretch,
+            part.at,
+            (own.at, own.basis),
+            Ends {
+                above,
+                below: part.below,
+                far,
+            },
+        )
     }
 
     /// Where it mounts `socket`, or `None` if it does not offer one.
@@ -647,23 +750,24 @@ impl<'a> Posture<'a> {
             .resolve(&self.rotations, stance.root, &mut out.frames);
         let light = stance.light.toward(stance.heading);
 
-        for part in &self.rig.parts {
+        let mut begins = [[0.0; 2]; MAX_PARTS];
+        for (part, begins) in self.rig.parts.iter().zip(&mut begins) {
             let own = out.frames.frames[part.joint.index()];
-            let end = part.end.map(|joint| out.frames.frames[joint.index()]);
-            let rest = part.end.map(|joint| {
-                let held = self.rig.joints[joint.index()];
-                (held.at, Basis::of(held.orientation))
+            let hoops = self.rig.hoops(part, &out.frames)?;
+            let sort = part.sort.map(|point| {
+                let local = part.at.plus(part.stretch.point(point));
+                own.at.plus(own.basis.apply(local))
             });
-            let surface = Surface {
-                rings: part.rings,
-                stretch: part.stretch,
-                at: part.at,
-                sort: part.sort,
-                color: self.rig.tints.get(part.tint),
-            };
-            if !out.push(stance, light, surface, own, end, rest)? {
+            let color = self.rig.tints.get(part.tint);
+            let Some(shown) = out.push(stance, light, &hoops, color, sort)? else {
                 out.len = 0;
                 return Ok(());
+            };
+            *begins = shown;
+        }
+        for (below, part) in self.rig.parts.iter().enumerate() {
+            if let Some(above) = part.above.map(|above| usize::from(above.get()) - 1) {
+                out.join([above, below], [begins[above][1], begins[below][0]]);
             }
         }
         for piece in fitted {
@@ -686,14 +790,17 @@ impl<'a> Posture<'a> {
             };
             // Gear is authored for the reference figure, so the body it sits
             // on scales it — where it sits in the socket as well as its size.
-            let surface = Surface {
-                rings: piece.rings,
-                stretch: Stretch::uniform(mount.scale),
-                at: piece.at.scaled(mount.scale),
-                sort: None,
-                color: piece.color,
-            };
-            if !out.push(stance, light, surface, frame, None, None)? {
+            let hoops = mesh::carry(
+                piece.rings,
+                Stretch::uniform(mount.scale),
+                piece.at.scaled(mount.scale),
+                (frame.at, frame.basis),
+                Ends::FREE,
+            )?;
+            if out
+                .push(stance, light, &hoops, piece.color, None)?
+                .is_none()
+            {
                 out.len = 0;
                 return Ok(());
             }
@@ -715,18 +822,6 @@ pub struct Stance<'a> {
     lens: Lens<'a>,
     root: Resolved,
     light: Light,
-}
-
-/// One surface about to be placed: its authored rings, how the figure's
-/// build scales them, where its frame sits on the joint that carries it, the
-/// point it sorts by if not its rings' mean, and its colour.
-#[derive(Copy, Clone, Debug)]
-struct Surface {
-    rings: &'static [Ring],
-    stretch: Stretch,
-    at: Body,
-    sort: Option<Body>,
-    color: Color,
 }
 
 impl<'a> Stance<'a> {
@@ -796,6 +891,18 @@ struct Entry {
     tone: [Color; BANDS],
     /// Each strip's reciprocal depth across the screen.
     plane: [DepthPlane; BANDS],
+    /// What it meets at its first ring, and at its last.
+    meets: [Option<Meet>; 2],
+}
+
+/// The surface that shares a ring with another, as that has it.
+#[derive(Copy, Clone, Debug)]
+struct Meet {
+    /// Its place among the placed ones, counted from one.
+    other: NonZeroU8,
+    /// How many strips further round the ring the one beginning there shows its own half
+    /// from than the one ending there, a part of one left out.
+    past: i8,
 }
 
 impl Entry {
@@ -807,6 +914,7 @@ impl Entry {
         edge: [[(0, 0); MAX_RINGS]; EDGES],
         tone: [Color::rgb(0, 0, 0); BANDS],
         plane: [DepthPlane::flat(Depth::NEAREST); BANDS],
+        meets: [None; 2],
     };
 }
 
@@ -825,9 +933,129 @@ pub struct Strip<'a> {
     pub near: &'a [(i32, i32)],
     /// The points down the other, which the fill walks back along.
     pub far: &'a [(i32, i32)],
+    /// The corner across its first ring, and across its last, where a surface that meets
+    /// it there has one between its own: the two run along the ring they share by the same
+    /// points, so nothing shows between them.
+    pub corners: [Option<(i32, i32)>; 2],
     /// Its reciprocal depth across the screen, fitted to its own points: what
     /// a scene's depth buffer hides it behind.
     pub plane: DepthPlane,
+}
+
+/// The visible side of one placed surface: its strips lie beside one another from one
+/// edge of its outline to the other, each sharing a boundary with the next.
+#[derive(Copy, Clone, Debug)]
+pub struct Side<'a> {
+    /// Every placed surface, and its own place among them.
+    placed: &'a [Entry],
+    at: usize,
+}
+
+impl<'a> Side<'a> {
+    fn entry(self) -> &'a Entry {
+        &self.placed[self.at]
+    }
+
+    /// The side `meet` is with.
+    fn met(self, meet: Meet) -> Side<'a> {
+        Side {
+            at: usize::from(meet.other.get()) - 1,
+            ..self
+        }
+    }
+
+    /// The points down boundary `edge` of its [`EDGES`], in the scan converter's
+    /// sub-pixel units.
+    #[must_use]
+    pub fn boundary(self, edge: usize) -> &'a [(i32, i32)] {
+        let entry = self.entry();
+        &entry.edge[edge][..usize::from(entry.rings)]
+    }
+
+    /// Strip `band` of its [`BANDS`], between boundary `band` and the next.
+    #[must_use]
+    pub fn strip(self, band: usize) -> Strip<'a> {
+        let entry = self.entry();
+        Strip {
+            surface: entry.order,
+            color: entry.tone[band],
+            near: self.boundary(band),
+            far: self.boundary(band + 1),
+            corners: [0, 1].map(|end| self.corner(end, band)),
+            plane: entry.plane[band],
+        }
+    }
+
+    /// The corner strip `band` has across its first ring, or across its last for an `end`
+    /// of one: that of the surface it meets there which lies between its own two.
+    fn corner(self, end: usize, band: usize) -> Option<(i32, i32)> {
+        let meet = self.entry().meets[end]?;
+        let past = i32::from(meet.past);
+        let edge = i32::try_from(band).ok()? + if end == 0 { past + 1 } else { -past };
+        let edge = usize::try_from(edge).ok().filter(|&edge| edge < EDGES)?;
+        let corner = self.met(meet).end(1 - end, edge);
+        let own = [band, band + 1].map(|edge| self.end(end, edge));
+        (!own.contains(&corner)).then_some(corner)
+    }
+
+    /// The points across its first ring, or across its last for an `end` of one, from one
+    /// edge of its outline to the other.
+    pub(crate) fn across(self, end: usize) -> impl DoubleEndedIterator<Item = (i32, i32)> + 'a {
+        (0..EDGES).flat_map(move |edge| {
+            let corner = (edge < BANDS).then(|| self.corner(end, edge)).flatten();
+            [Some(self.end(end, edge)), corner].into_iter().flatten()
+        })
+    }
+
+    /// Where boundary `edge` crosses its first ring, or its last for an `end` of one.
+    fn end(self, end: usize, edge: usize) -> (i32, i32) {
+        let entry = self.entry();
+        entry.edge[edge][end * usize::from(entry.rings).saturating_sub(1)]
+    }
+
+    /// Its every strip, as they lie.
+    pub fn strips(self) -> impl Iterator<Item = Strip<'a>> {
+        (0..BANDS).map(move |band| self.strip(band))
+    }
+
+    /// Its depth as a whole, at none of its corners nearer than a strip there: what is laid
+    /// beneath them all is hidden wherever one of them is.
+    #[must_use]
+    pub fn beneath(self) -> DepthPlane {
+        let mean = DepthPlane::mean(self.entry().plane);
+        let mut nearer = 0.0;
+        for strip in self.strips() {
+            for &(x, y) in strip.near.iter().chain(strip.far) {
+                let [x, y] = [x, y].map(|at| f64::from(at) / f64::from(SUBPIXEL));
+                nearer = mathf::fmax(nearer, mean.over(x, y) - strip.plane.over(x, y));
+            }
+        }
+        mean.behind(nearer)
+    }
+
+    /// The surfaces painted after it that meet it, each with which of its ends they do at:
+    /// nought for its first ring and one for its last.
+    pub fn meets(self) -> impl Iterator<Item = (Side<'a>, usize)> {
+        let meets = (0..).zip(self.entry().meets);
+        meets.filter_map(move |(end, meet)| {
+            let other = self.met(meet?);
+            (other.at > self.at).then_some((other, end))
+        })
+    }
+}
+
+/// The box `points` lie inside, as `(left, top, right, bottom)` inclusive, or `None` for
+/// none.
+pub(crate) fn bounds(points: impl IntoIterator<Item = (i32, i32)>) -> Option<(i32, i32, i32, i32)> {
+    let boxes = points.into_iter().map(|(x, y)| (x, y, x, y));
+    boxes.reduce(|held, at| {
+        (
+            held.0.min(at.0),
+            held.1.min(at.1),
+            held.2.max(at.2),
+            held.3.max(at.3),
+        )
+    })
 }
 
 /// The buffers a figure is placed and sorted through.
@@ -875,22 +1103,19 @@ impl Placement {
         self.len == 0
     }
 
+    /// Every placed surface's visible side, far-first: the order is the contract,
+    /// composing the figure as it is drawn.
+    pub fn sides(&self) -> impl Iterator<Item = Side<'_>> + '_ {
+        let placed = &self.entries[..self.len];
+        (0..placed.len()).map(move |at| Side { placed, at })
+    }
+
     /// Every shaded strip of every surface, far-first.
     ///
-    /// The order is the contract: painting them as they come composites the
-    /// figure correctly, and a strip's own two boundaries never cross, so
-    /// nothing inside one surface needs sorting.
+    /// A strip's own two boundaries never cross, so nothing inside one surface
+    /// needs sorting.
     pub fn strips(&self) -> impl Iterator<Item = Strip<'_>> + '_ {
-        self.entries[..self.len].iter().flat_map(|entry| {
-            let rings = usize::from(entry.rings);
-            (0..BANDS).map(move |band| Strip {
-                surface: entry.order,
-                color: entry.tone[band],
-                near: &entry.edge[band][..rings],
-                far: &entry.edge[band + 1][..rings],
-                plane: entry.plane[band],
-            })
-        })
+        self.sides().flat_map(Side::strips)
     }
 
     /// The box every strip lies inside, in the scan converter's sub-pixel
@@ -901,23 +1126,17 @@ impl Placement {
     /// draws only the figures that can reach it.
     #[must_use]
     pub fn extent(&self) -> Option<(i32, i32, i32, i32)> {
-        let mut bounds: Option<(i32, i32, i32, i32)> = None;
-        for strip in self.strips() {
-            for &(x, y) in strip.near.iter().chain(strip.far) {
-                bounds = Some(match bounds {
-                    None => (x, y, x, y),
-                    Some((left, top, right, bottom)) => {
-                        (left.min(x), top.min(y), right.max(x), bottom.max(y))
-                    }
-                });
-            }
-        }
-        bounds
+        bounds(self.sides().flat_map(|side| {
+            let boundaries = (0..EDGES).flat_map(move |edge| side.boundary(edge));
+            boundaries.copied()
+        }))
     }
 
-    /// Carry one surface's rings through to the screen and store its strips,
-    /// answering whether every point of it landed: `false` is a surface
-    /// reaching nearer than the camera sees, and stores nothing.
+    /// Take one surface's carried rings, `hoops`, through to the screen and
+    /// store its strips in shades of `color`, sorted by the point `sort` or by
+    /// its rings' mean: answering how far round its first ring and its last the
+    /// half it shows begins. `None` is a surface reaching nearer than the
+    /// camera sees, and stores nothing.
     ///
     /// The caller has already checked the whole figure fits, so the slot
     /// exists.
@@ -925,32 +1144,28 @@ impl Placement {
         &mut self,
         stance: &Stance<'_>,
         light: Body,
-        surface: Surface,
-        own: Resolved,
-        end: Option<Resolved>,
-        rest: Option<(Body, Basis)>,
-    ) -> Result<bool, FigureError> {
-        let hoops = mesh::carry(
-            surface.rings,
-            surface.stretch,
-            surface.at,
-            (own.at, own.basis),
-            end.map(|frame| (frame.at, frame.basis)),
-            rest,
-        )?;
+        hoops: &[Hoop],
+        color: Color,
+        sort: Option<Body>,
+    ) -> Result<Option<[f64; 2]>, FigureError> {
         let Some(middle) = hoops.get(hoops.len() / 2) else {
-            return Ok(true);
+            return Ok(Some([0.0; 2]));
         };
         let (lens, heading) = (stance.lens, stance.heading);
 
         let slot = &mut self.entries[self.len];
         slot.rings = u8::try_from(hoops.len()).map_err(|_| FigureError::TooManyParts)?;
         let mut key = 0.0;
-        let mut landed = [[(0.0, 0.0, 0.0); MAX_RINGS]; EDGES];
+        let mut landed: Landed = [[(0.0, 0.0, 0.0); MAX_RINGS]; EDGES];
+        let mut begins = [0.0; 2];
         for (index, hoop) in hoops.iter().enumerate() {
             let start = mesh::near(*hoop, lens.toward(heading, hoop.at));
+            if index == 0 {
+                begins[0] = start;
+            }
+            begins[1] = start;
             let Some(centre) = lens.land(heading, hoop.at) else {
-                return Ok(false);
+                return Ok(None);
             };
             key += centre.key;
             for (edge, row) in slot.edge.iter_mut().enumerate() {
@@ -959,7 +1174,7 @@ impl Placement {
                 let step = edge as f64;
                 let (point, _) = hoop.surface(start + STRIP * step);
                 let Some(at) = lens.land(heading, point) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 row[index] = subpixel((at.x, at.y));
                 landed[edge][index] = (at.x, at.y, at.depth);
@@ -975,7 +1190,7 @@ impl Placement {
             #[allow(clippy::cast_precision_loss, reason = "bounded by BANDS")]
             let step = band as f64 + 0.5;
             let (_, normal) = middle.surface(start + STRIP * step);
-            *tone = mesh::shaded(surface.color, mesh::level(normal, light));
+            *tone = mesh::shaded(color, mesh::level(normal, light));
         }
 
         let rings = hoops.len();
@@ -988,10 +1203,9 @@ impl Placement {
             };
         }
 
-        slot.depth = if let Some(point) = surface.sort {
-            let local = surface.at.plus(surface.stretch.point(point));
-            let Some(at) = lens.land(heading, own.at.plus(own.basis.apply(local))) else {
-                return Ok(false);
+        slot.depth = if let Some(point) = sort {
+            let Some(at) = lens.land(heading, point) else {
+                return Ok(None);
             };
             at.key
         } else {
@@ -1000,6 +1214,7 @@ impl Placement {
             let count = rings as f64;
             key / count
         };
+        slot.meets = [None; 2];
         // The order is the tie-break that keeps a caller's paint order
         // identical from frame to frame.
         #[allow(
@@ -1009,7 +1224,22 @@ impl Placement {
         let order = self.len as u16;
         slot.order = order;
         self.len += 1;
-        Ok(true)
+        Ok(Some(begins))
+    }
+
+    /// Have the `above`th surface pushed end where the `below`th begins, each showing its
+    /// own half of the ring they share, from `turned` round it on: what has either take the
+    /// other's corners there, and the two leave no sliver between them.
+    fn join(&mut self, [above, below]: [usize; 2], turned: [f64; 2]) {
+        let apart = turned[1] - turned[0];
+        let apart = apart - TAU * mathf::floor(apart / TAU + 0.5);
+        let past = i8::try_from(mathf::round_i32(mathf::floor(apart / STRIP)));
+        for (at, end, other) in [(above, 1, below), (below, 0, above)] {
+            let other = u8::try_from(other + 1).ok().and_then(NonZeroU8::new);
+            if let (Some(entry), Some(other), Ok(past)) = (self.entries.get_mut(at), other, past) {
+                entry.meets[end] = Some(Meet { other, past });
+            }
+        }
     }
 
     /// Order the entries far-first.
@@ -1023,6 +1253,19 @@ impl Placement {
                 .total_cmp(&b.depth)
                 .then_with(|| a.order.cmp(&b.order))
         });
+        // What a surface meets has moved with the rest.
+        let mut moved = [NonZeroU8::MIN; MAX_PLACED];
+        let entries = &mut self.entries[..self.len];
+        for (to, entry) in (1..).filter_map(NonZeroU8::new).zip(&*entries) {
+            moved[usize::from(entry.order)] = to;
+        }
+        for meet in entries
+            .iter_mut()
+            .flat_map(|entry| &mut entry.meets)
+            .flatten()
+        {
+            meet.other = moved[usize::from(meet.other.get()) - 1];
+        }
     }
 }
 
@@ -1031,6 +1274,9 @@ impl Default for Placement {
         Self::new()
     }
 }
+
+/// Boundaries' points on the screen, each `(x, y, depth)`.
+type Landed = [[(f64, f64, f64); MAX_RINGS]; EDGES];
 
 /// How lopsided a strip's points may spread before they are taken to lie on
 /// a line: below this share of an even spread, the across-the-line slope is

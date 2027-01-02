@@ -327,7 +327,7 @@ fn damage_laid_after_the_frame_wakes_the_park_at_the_next_period() {
     let mut pacer = FramePacer::new();
     assert!(pacer.admit(0, true, true, RATE));
     pacer.presented(false);
-    pacer.hold(true, true);
+    pacer.hold(true, Some(true));
     assert_eq!(
         pacer.park_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE),
         RATE.frame_ns() - SAMPLE_NS
@@ -339,6 +339,37 @@ fn damage_laid_after_the_frame_wakes_the_park_at_the_next_period() {
     );
 }
 
+/// What is owed with no display to show it waits for one, and nothing wakes for it.
+/// Regression: a desktop whose monitor was unplugged woke at the screen's rate for
+/// good, for a frame nobody could see.
+#[test]
+fn damage_with_no_display_to_show_it_wakes_nothing() {
+    let mut pacer = FramePacer::new();
+    for wake in 0..5 {
+        let now_ns = wake * 3 * RATE.frame_ns();
+        assert!(pacer.admit(now_ns, true, true, RATE));
+        pacer.presented(false);
+        pacer.hold(true, None);
+        assert_eq!(
+            pacer.park_deadline_ns(now_ns, NO_TIMEOUT_NS, RATE),
+            NO_TIMEOUT_NS
+        );
+    }
+    // Two wakes inside a period cost the one that ends it, and no more.
+    let last = 4 * 3 * RATE.frame_ns();
+    assert!(!pacer.admit(last + SAMPLE_NS, true, true, RATE));
+    pacer.hold(true, None);
+    let left = pacer.park_deadline_ns(last + SAMPLE_NS, NO_TIMEOUT_NS, RATE);
+    assert_eq!(left, RATE.frame_ns() - SAMPLE_NS);
+    let ended = last + RATE.frame_ns();
+    assert!(pacer.admit(ended, true, true, RATE));
+    pacer.hold(true, None);
+    assert_eq!(
+        pacer.park_deadline_ns(ended, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS
+    );
+}
+
 /// On a display still flipping the last frame, late damage waits for the
 /// latch, which wakes the session itself; nothing late holds nothing.
 #[test]
@@ -346,12 +377,12 @@ fn late_damage_waits_for_a_flipping_displays_latch_and_none_holds_nothing() {
     let mut pacer = FramePacer::new();
     assert!(pacer.admit(0, true, true, RATE));
     pacer.presented(true);
-    pacer.hold(false, false);
+    pacer.hold(false, Some(false));
     assert_eq!(
         pacer.park_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE),
         NO_TIMEOUT_NS
     );
-    pacer.hold(true, false);
+    pacer.hold(true, Some(false));
     assert_eq!(
         pacer.park_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE),
         NO_TIMEOUT_NS,

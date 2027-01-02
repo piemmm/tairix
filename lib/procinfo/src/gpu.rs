@@ -3,6 +3,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use tairix_abi::gpu::GpuDeviceDescriptor;
 use tairix_abi::sysinfo::SysinfoQueryId;
@@ -37,6 +38,22 @@ pub fn for_each_gpu_device(
     )
 }
 
+/// Every served GPU, in the hardware tree's order: for who may draw on any of them.
+///
+/// # Errors
+///
+/// As [`for_each_gpu_device`], and [`ListError::Sink`] of [`Errno::OutOfMemory`] where there
+/// is no room for them.
+pub fn gpus_served(transport: &dyn Transport) -> Result<Vec<GpuDeviceDescriptor>, ListError> {
+    let mut served = Vec::new();
+    for_each_gpu_device(transport, |gpu| {
+        served.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
+        served.push(*gpu);
+        Ok(WalkStep::Continue)
+    })?;
+    Ok(served)
+}
+
 /// The columns a [`render_gpu_device`] row fills.
 pub const GPU_DEVICE_HEADER: &str = "node  channel";
 
@@ -54,7 +71,7 @@ mod tests {
     use tairix_abi::gpu::{GpuDeviceDescriptor, GPU_CHANNEL_ENDPOINTS};
     use tairix_abi::sysinfo::SysinfoQueryId;
 
-    use super::{for_each_gpu_device, render_gpu_device, GPU_DEVICE_HEADER};
+    use super::{for_each_gpu_device, gpus_served, render_gpu_device, GPU_DEVICE_HEADER};
     use crate::list::WalkStep;
     use crate::testing::PagedFixture;
 
@@ -74,6 +91,7 @@ mod tests {
         })
         .expect("walked");
         assert_eq!(seen, devices);
+        assert_eq!(gpus_served(&fixture), Ok(devices.clone()));
         assert!(fixture
             .seen
             .borrow()

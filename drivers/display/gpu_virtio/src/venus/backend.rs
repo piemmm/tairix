@@ -22,6 +22,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 use core::ops::Range;
 use core::sync::atomic::AtomicU64;
 
@@ -41,9 +42,10 @@ use tairix_rt::sync::{Condvar, Mutex};
 use tairix_shaders::indirect::{counts, records};
 use tairix_spirv::{Admitted, FoldError, GuardError, Guarded, Module, Stages};
 use tairix_sync::claims;
-use tairix_virtio::{Part, SharedMemory};
+use tairix_virtio::Part;
 
-use super::desk::{Answer, Desk, Order, Payload};
+use super::departures::{tell, wait, Departed, Departures};
+use super::desk::{Answer, Desk, End, Order, Payload};
 use super::encode::{
     CopyRegion, DescriptorWrite, Enabled, Encoder, GraphicsInfo, LayoutEntry, StreamSpan, Written,
 };
@@ -51,7 +53,8 @@ use super::info::{
     feature_chain, host_format, narrow, states_format_features, HostDevice, Statement,
     CHECKED_RECORDS, STATED_FAMILIES,
 };
-use super::reply::{HostExtensions, HostFormatFeatures, Reader, MAX_QUEUE_FAMILIES};
+use super::region::{Leaving, Mapped, Region};
+use super::reply::{Few, HostExtensions, HostFormatFeatures, Reader, MAX_QUEUE_FAMILIES};
 use super::{
     api_version, descriptor, queue, stage, Command, VkResult, BIND_POINT_COMPUTE, BUFFER_USAGE_ALL,
     MAX_QUEUE_RINGS, ONE_TIME_SUBMIT, RESET_COMMAND_BUFFER,
@@ -65,15 +68,18 @@ mod render;
 use images::{VenusImage, VenusSampler, VenusTexels, VenusView};
 
 /// A context's shared memory: its reply area, the area its waited
-/// exchanges travel through, the area what it lets go travels through, then
-/// the area its jobs travel through.
+/// exchanges travel through, the area what it lets go travels through, that
+/// of the work the driver waits on a queue for, then the area its jobs travel
+/// through.
 const SHARED_BYTES: usize = 256 << 10;
 const REPLY_LEN: usize = 16 << 10;
 const EXCHANGE_AT: usize = REPLY_LEN;
 const EXCHANGE_LEN: usize = 16 << 10;
 const RELEASES_AT: usize = EXCHANGE_AT + EXCHANGE_LEN;
 const RELEASES_LEN: usize = 16 << 10;
-const JOBS_AT: usize = RELEASES_AT + RELEASES_LEN;
+const UTILITY_AT: usize = RELEASES_AT + RELEASES_LEN;
+const UTILITY_LEN: usize = 4 << 10;
+const JOBS_AT: usize = UTILITY_AT + UTILITY_LEN;
 
 /// The longest part of a job's stream: as much of the job area as leaves
 /// room for another part beside it.
@@ -270,14 +276,21 @@ impl Waiter {
 }
 
 /// What a desk answer is for.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a boxed release would want memory to let something go"
+)]
 pub(crate) enum Then {
     /// A worker waits for it.
     Wake(Arc<Waiter>),
+    /// A worker waits for what it submitted to this context.
+    Exchanged(Arc<VenusContext>, Arc<Waiter>),
     /// A part of `context`'s stream was decoded: its span is free.
     Part(Arc<VenusContext>, Range<u64>),
-    /// Commands letting host objects go were decoded: their span is free,
-    /// and what paid for the objects is given back.
-    Freed(Arc<VenusContext>, Range<u64>, Owing),
+    /// Commands letting host objects go were decoded: their span is free, there
+    /// is room for as many of the few the host holds, and what paid for the
+    /// objects is given back.
+    Freed(Arc<VenusContext>, Range<u64>, Fewer, Owing),
     /// A job's last part was answered: its span is free, and the job is done
     /// once its feedback reads back.
     Finish(Arc<VenusContext>, Range<u64>, Finishing),
@@ -299,7 +312,7 @@ pub(crate) struct Finishing {
 /// What the device's threads share.
 pub(crate) struct Core {
     desk: Arc<Desk<Then>>,
-    shared: Arc<Mutex<SharedMemory>>,
+    region: Arc<Region>,
     statement: Statement,
     /// The host's index of the memory type feedback memory is made in.
     feedback_type: u32,
@@ -308,18 +321,6 @@ pub(crate) struct Core {
     /// guarded as the host is given every module.
     counts: Guarded,
     records: Option<Guarded>,
-}
-
-/// A blob of host memory, mapped into the driver.
-struct Mapped {
-    blob: Blob,
-    part: Part,
-}
-
-impl Mapped {
-    fn window(&self) -> Result<&MemoryWindow, DriverError> {
-        self.part.window().ok_or(DriverError::DeviceFault)
-    }
 }
 
 /// A Venus context, as a model context is one on the device.
@@ -339,15 +340,25 @@ pub(crate) struct VenusContext {
     slots: AtomicU64,
     /// Held across a waited exchange, which reads the one reply area.
     exchange: Mutex<()>,
-    /// Held across a zero-fill, which alone writes and reads its slot.
+    /// Held across a run of the utility command buffer, which alone writes and reads its
+    /// slot and its area. It waits behind the context's own work, so never with
+    /// `exchange` held.
     utility: Mutex<()>,
     state: Mutex<ContextState>,
+    /// Told as there is room for more of what the host holds few of, as what was
+    /// on its way out is known to stay, and as the context is lost.
+    settled: Condvar,
     /// What pays for what the device keeps for it, handed to its release.
     upkeep: Owing,
 }
 
 struct ContextState {
     next_id: u64,
+    /// What the context has of what the host's device holds few of, or is
+    /// having made.
+    few: Few,
+    /// What of those is on its way out.
+    departures: Departures,
     /// The spans with the device, of the release and job areas.
     spans: RangeMap<u64, ()>,
     /// Each stated family's command buffers that ran, to be recorded again:
@@ -358,13 +369,22 @@ struct ContextState {
     /// What is let go, waiting for room in the release area, in the order
     /// it came.
     releases: VecDeque<Freeing>,
+    /// Submissions with the device, waited for or not: it cannot end the
+    /// context before it has answered them all.
     in_flight: usize,
     next_seq: u32,
     lost: bool,
     ended: bool,
-    /// The waited exchange's wait, which the context's loss ends: an exchange
-    /// fenced on a queue waits behind that queue's work, which may never end.
-    waiting: Option<Arc<Waiter>>,
+    /// What waits for the device's answer, each by who waits, which the context's loss
+    /// ends: one fenced on a queue waits behind that queue's work, which may never end.
+    waiting: [Option<Arc<Waiter>>; 2],
+}
+
+/// Who waits for an answer of a context's: one at a time each.
+#[derive(Copy, Clone)]
+enum Waits {
+    Exchange,
+    Utility,
 }
 
 /// Whether a context's queue takes one more item.
@@ -378,7 +398,22 @@ enum Admits {
     Full,
 }
 
+impl Departed for ContextState {
+    fn departures(&mut self) -> &mut Departures {
+        &mut self.departures
+    }
+}
+
 impl ContextState {
+    /// `letting` is on its way out from here on, where who wants more of what it
+    /// names may wait for it.
+    fn leave(&mut self, letting: &mut Letting) {
+        let fewer = &mut letting.fewer;
+        if fewer.few != Few::default() && fewer.departure.is_none() {
+            fewer.departure = self.departures.leave();
+        }
+    }
+
     /// Whether the queue `pick` names takes one more item, its room reserved
     /// where it does. Every push is decided here, under the lock the push is
     /// made under, so nothing joins a context lost while the item was being
@@ -391,6 +426,11 @@ impl ContextState {
         } else {
             Admits::Room
         }
+    }
+
+    /// The device answered a submission.
+    fn answered(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
     }
 
     /// A command buffer of family `family`'s pool that ran, to record again.
@@ -421,10 +461,64 @@ struct Item {
     commands: u64,
 }
 
-/// Commands that answer nothing, letting host objects go, and what pays for
-/// those objects until the device has.
+/// Host objects to be let go together, by commands that answer nothing.
+pub(crate) struct Letting {
+    commands: Encoder,
+    fewer: Fewer,
+}
+
+/// How many fewer of what the host holds few of a context has once something
+/// has gone, and the number that has among the context's departures.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct Fewer {
+    few: Few,
+    departure: Option<NonZeroU64>,
+}
+
+impl From<Few> for Fewer {
+    fn from(few: Few) -> Self {
+        Self {
+            few,
+            departure: None,
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Whether this thread has no memory to name what it lets go.
+    static STARVED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+impl Letting {
+    /// Room to name `objects`.
+    fn of(objects: usize) -> Result<Self, DriverError> {
+        #[cfg(test)]
+        if STARVED.get() {
+            return Err(DriverError::OutOfMemory);
+        }
+        Ok(Self {
+            commands: Encoder::to_let_go(objects)?,
+            fewer: Fewer::default(),
+        })
+    }
+
+    /// Let the object `id` go too, as `command` does.
+    fn name(&mut self, command: Command, id: u64) -> Result<(), DriverError> {
+        self.commands.destroy(command, DEVICE, id)?;
+        match command {
+            Command::FreeMemory => self.fewer.few.memories += 1,
+            Command::DestroySampler => self.fewer.few.samplers += 1,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Host objects waiting to be let go, and what pays for them until the device
+/// has.
 struct Freeing {
-    commands: Vec<u8>,
+    letting: Letting,
     upkeep: Owing,
 }
 
@@ -483,11 +577,8 @@ impl core::fmt::Debug for VenusSet {
 
 impl Drop for VenusSet {
     fn drop(&mut self) {
-        let mut release = Encoder::default();
-        match release.destroy(Command::DestroyDescriptorPool, DEVICE, self.pool) {
-            Ok(()) => queue_commands(&self.context, release.as_bytes(), Owing::default()),
-            Err(_) => lose(&self.context),
-        }
+        let pool = (Command::DestroyDescriptorPool, self.pool);
+        release(&self.context, &[pool]);
     }
 }
 
@@ -511,14 +602,9 @@ impl core::fmt::Debug for VenusPipeline {
 
 impl Drop for VenusPipeline {
     fn drop(&mut self) {
-        let mut release = Encoder::default();
-        let encoded = release
-            .destroy(Command::DestroyPipeline, DEVICE, self.pipeline)
-            .and_then(|()| release.destroy(Command::DestroyPipelineLayout, DEVICE, self.layout));
-        match encoded {
-            Ok(()) => queue_commands(&self.context, release.as_bytes(), Owing::default()),
-            Err(_) => lose(&self.context),
-        }
+        let pipeline = (Command::DestroyPipeline, self.pipeline);
+        let layout = (Command::DestroyPipelineLayout, self.layout);
+        release(&self.context, &[pipeline, layout]);
     }
 }
 
@@ -532,8 +618,11 @@ fn try_arc<T>(value: T) -> Result<Arc<T>, DriverError> {
 /// The seam's error for the device's `refused`.
 fn device_error(refused: DriverError) -> Error {
     match refused {
-        DriverError::Unsupported | DriverError::NotFound => Error::Unsupported,
-        DriverError::DeviceFault | DriverError::DeviceOffline => Error::Lost(Loss::Fault),
+        DriverError::Unsupported => Error::Unsupported,
+        // What the device no longer knows went with its context.
+        DriverError::DeviceFault | DriverError::DeviceOffline | DriverError::NotFound => {
+            Error::Lost(Loss::Fault)
+        }
         // A value or a stream past what the protocol carries.
         DriverError::OutOfRange | DriverError::LengthOutOfRange => Error::TooLarge,
         // Room the host, the driver or the device path could not give.
@@ -541,22 +630,27 @@ fn device_error(refused: DriverError) -> Error {
     }
 }
 
-/// The part an order lent, which a refusal to queue it hands back.
-fn lent(order: Order) -> Option<Part> {
-    match order {
-        Order::MapBlob(_, part) | Order::UnmapBlob(_, part) => Some(part),
-        _ => None,
+/// Why the device would not make something of `context`'s, as the seam names
+/// it: a context told that it is lost is.
+fn refused(context: &Arc<VenusContext>, why: DriverError) -> Error {
+    let error = device_error(why);
+    if matches!(error, Error::Lost(_)) {
+        lose(context);
     }
+    error
 }
 
-/// Ask `order` of the device and wait for the answer.
-fn ask(desk: &Desk<Then>, order: Order) -> Answer {
-    let Ok(waiter) = try_arc(Waiter::default()) else {
-        return Answer::Refused(DriverError::OutOfMemory, lent(order));
-    };
-    match desk.order(order, Then::Wake(Arc::clone(&waiter))) {
+/// Ask `order` of the device and wait on `waiter` for the answer.
+fn ask(desk: &Desk<Then>, waiter: &Arc<Waiter>, order: Order) -> Answer {
+    match desk.order(order, Then::Wake(Arc::clone(waiter))) {
         Ok(()) => waiter.wait(),
-        Err((order, _)) => Answer::Refused(DriverError::OutOfMemory, lent(order)),
+        Err((order, _)) => {
+            let lent = match order {
+                Order::MapBlob(_, part) => Some(part),
+                _ => None,
+            };
+            Answer::Refused(DriverError::OutOfMemory, lent)
+        }
     }
 }
 
@@ -576,8 +670,8 @@ fn refusal(answer: &Answer) -> DriverError {
 fn succeeded(result: VkResult) -> Result<(), DriverError> {
     match result {
         VkResult::Success => Ok(()),
-        // Host and device memory exhausted.
-        VkResult::Failed(-1 | -2) => Err(DriverError::OutOfMemory),
+        // Host and device memory exhausted, and too many objects.
+        VkResult::Failed(-1 | -2 | -10) => Err(DriverError::OutOfMemory),
         _ => Err(DriverError::DeviceFault),
     }
 }
@@ -603,7 +697,10 @@ fn owned(bytes: &[u8]) -> Result<Vec<u8>, DriverError> {
 /// What a waited bring-up made, let go in reverse where it fails.
 struct Making<'d> {
     desk: &'d Desk<Then>,
-    shared: &'d Mutex<SharedMemory>,
+    region: &'d Arc<Region>,
+    /// What it waits on, had before anything is made: letting go what is takes
+    /// no memory.
+    waiter: Arc<Waiter>,
     context: Option<Context>,
     mapped: ArrayVec<Mapped, 2>,
     /// A blob made that would not end.
@@ -611,18 +708,29 @@ struct Making<'d> {
 }
 
 impl<'d> Making<'d> {
-    const fn new(desk: &'d Desk<Then>, shared: &'d Mutex<SharedMemory>) -> Self {
-        Self {
+    fn new(desk: &'d Desk<Then>, region: &'d Arc<Region>) -> Result<Self, DriverError> {
+        Ok(Self {
             desk,
-            shared,
+            region,
+            waiter: try_arc(Waiter::default())?,
             context: None,
             mapped: ArrayVec::new(),
             stranded: false,
-        }
+        })
+    }
+
+    fn ask(&self, order: Order) -> Answer {
+        ask(self.desk, &self.waiter, order)
+    }
+
+    /// Let go what `end` names, and wait for the answer.
+    fn end(&self, end: End) -> Answer {
+        self.desk.end(end, Then::Wake(Arc::clone(&self.waiter)));
+        self.waiter.wait()
     }
 
     fn context(&mut self) -> Result<Context, DriverError> {
-        match ask(self.desk, Order::MakeContext) {
+        match self.ask(Order::MakeContext) {
             Answer::Context(context) => {
                 self.context = Some(context);
                 Ok(context)
@@ -633,26 +741,32 @@ impl<'d> Making<'d> {
 
     /// A blob of `spec` in `context`, mapped into the driver.
     fn mapped(&mut self, context: Context, spec: BlobSpec) -> Result<&Mapped, DriverError> {
-        let blob = match ask(self.desk, Order::MakeBlob(context, spec)) {
+        let blob = match self.ask(Order::MakeBlob(context, spec)) {
             Answer::Blob(blob) => blob,
-            answer => return Err(refusal(&answer)),
+            answer => {
+                let refused = refusal(&answer);
+                // Answered unreadably, it may be there, and name its memory yet.
+                self.stranded |= refused == DriverError::DeviceFault;
+                return Err(refused);
+            }
         };
-        // Let go before the desk is asked again: the display loop maps parts
-        // through the same memory.
-        let reserved = self.shared.lock().reserve(spec.size);
-        let part = match reserved {
+        let part = match self.region.reserve(spec.size) {
             Ok(part) => part,
             Err(refused) => {
                 self.end_blob(blob);
                 return Err(refused.into());
             }
         };
-        match ask(self.desk, Order::MapBlob(blob, part)) {
+        match self.ask(Order::MapBlob(blob, part)) {
             Answer::Mapped(part) => {
                 let windowed = part.window().is_some();
                 // Kept even windowless, for its teardown to unmap it again.
                 self.mapped
-                    .try_push(Mapped { blob, part })
+                    .try_push(Mapped {
+                        context,
+                        blob,
+                        part,
+                    })
                     .map_err(|_| DriverError::NoSpace)?;
                 if !windowed {
                     return Err(DriverError::OutOfMemory);
@@ -661,7 +775,7 @@ impl<'d> Making<'d> {
             Answer::Refused(refused, part) => {
                 // Lent back only where the device maps nothing into it.
                 if let Some(part) = part {
-                    let _ = self.shared.lock().release(part);
+                    self.region.release(part);
                 }
                 self.end_blob(blob);
                 return Err(refused);
@@ -673,7 +787,7 @@ impl<'d> Making<'d> {
 
     /// End `blob`, unmapped, remembering one that would not end.
     fn end_blob(&mut self, blob: Blob) {
-        if done(&ask(self.desk, Order::EndBlob(blob))).is_err() {
+        if done(&self.end(End::Blob(blob))).is_err() {
             self.stranded = true;
         }
     }
@@ -690,17 +804,19 @@ impl Making<'_> {
     /// memory a blob still names is not the context's to free.
     fn let_go(&mut self) -> bool {
         while let Some(mapped) = self.mapped.pop() {
+            let blob = mapped.blob;
+            let leaving = self.region.leave();
             // A part comes back only where the device maps nothing into it.
-            match ask(self.desk, Order::UnmapBlob(mapped.blob, mapped.part)) {
+            match self.end(End::Mapping(mapped)) {
                 Answer::Unmapped(part) | Answer::Refused(_, Some(part)) => {
-                    let _ = self.shared.lock().release(part);
-                    self.end_blob(mapped.blob);
+                    leaving.back(part);
+                    self.end_blob(blob);
                 }
                 _ => self.stranded = true,
             }
         }
         if let Some(context) = self.context.take() {
-            let _ = done(&ask(self.desk, Order::EndContext(context)));
+            let _ = self.end(End::Context(context));
         }
         !self.stranded
     }
@@ -718,12 +834,12 @@ impl Drop for Making<'_> {
 #[derive(Copy, Clone)]
 struct Channel<'a> {
     desk: &'a Desk<Then>,
-    shared: &'a Mutex<SharedMemory>,
+    region: &'a Arc<Region>,
     context: Context,
     resource: u32,
     area: Area<'a>,
     /// The context it is, once one is made, whose loss ends its waits.
-    owner: Option<&'a VenusContext>,
+    owner: Option<&'a Arc<VenusContext>>,
 }
 
 /// Memory an exchange copies its commands into and its replies out of.
@@ -752,17 +868,17 @@ impl Area<'_> {
     }
 }
 
-/// A waited exchange: `commands` run on `ring`, answering the first
-/// `reply_len` bytes of the replies they asked for. `first` points the
-/// renderer at the reply area. Commands or replies too long for the shared
+/// A waited exchange: `commands` run, answering the first `reply_len` bytes of
+/// the replies they asked for once the host has carried them out. `first` points
+/// the renderer at the reply area. Commands or replies too long for the shared
 /// memory's areas travel through a blob of their own.
 fn exchange(
     at: Channel<'_>,
     commands: &[u8],
-    (ring, first, reply_len): (u8, bool, usize),
+    (first, reply_len): (bool, usize),
 ) -> Result<Vec<u8>, DriverError> {
     if commands.len() > EXCHANGE_LEN || reply_len > REPLY_LEN {
-        return exchange_through_blob(at, commands, (ring, reply_len));
+        return exchange_through_blob(at, commands, reply_len);
     }
     at.area.copy(|window| {
         window
@@ -782,7 +898,7 @@ fn exchange(
         encoder.seek_reply_command_stream(0)?;
         encoder.execute_command_streams(&[span])
     })?;
-    submit_and_read(at, (ring, payload), (at.area, 0, reply_len))
+    submit_and_read(at, payload, (at.area, 0, reply_len))
 }
 
 /// A context's reply area.
@@ -800,7 +916,7 @@ const fn reply_area(resource: u32) -> StreamSpan {
 fn exchange_through_blob(
     at: Channel<'_>,
     commands: &[u8],
-    (ring, reply_len): (u8, usize),
+    reply_len: usize,
 ) -> Result<Vec<u8>, DriverError> {
     let mut back = Encoder::default();
     back.set_reply_command_stream(reply_area(at.resource))?;
@@ -813,7 +929,7 @@ fn exchange_through_blob(
         .checked_add(stream_len)
         .and_then(|len| len.checked_next_multiple_of(PAGE_SIZE))
         .ok_or(DriverError::LengthOutOfRange)?;
-    let mut making = Making::new(at.desk, at.shared);
+    let mut making = Making::new(at.desk, at.region)?;
     let spec = BlobSpec {
         blob_id: 0,
         size: size as u64,
@@ -843,16 +959,16 @@ fn exchange_through_blob(
             size: stream_len as u64,
         }])
     })?;
-    submit_and_read(at, (ring, payload), (area, 0, reply_len))
+    submit_and_read(at, payload, (area, 0, reply_len))
 }
 
-/// Submit `payload` on `ring` and wait for it, then read `len` bytes of
-/// replies at `offset` of `area`. Every refusal but the device's comes
-/// before anything is sent, so a caller may let go what it made before;
-/// the device's leaves the context's state unknown.
+/// Submit `payload` on the context's own ring and wait for it, then read `len`
+/// bytes of replies at `offset` of `area`. Every refusal but the device's, or for
+/// the context's loss, comes before anything is sent, so a caller may let go what
+/// it made before; those leave the context's state unknown.
 fn submit_and_read(
     at: Channel<'_>,
-    (ring, payload): (u8, Payload),
+    payload: Payload,
     (area, offset, len): (Area<'_>, usize, usize),
 ) -> Result<Vec<u8>, DriverError> {
     let mut replies = Vec::new();
@@ -861,12 +977,13 @@ fn submit_and_read(
         .map_err(|_| DriverError::OutOfMemory)?;
     replies.resize(len, 0);
     match at.owner {
-        Some(context) => context.submit(ring, payload),
+        Some(context) => context.submit(Waits::Exchange, OWN_RING, payload),
         None => done(&ask(
             at.desk,
+            &try_arc(Waiter::default())?,
             Order::Submit {
                 context: at.context,
-                ring,
+                ring: OWN_RING,
                 payload,
             },
         )),
@@ -889,20 +1006,20 @@ const SHARED_SPEC: BlobSpec = BlobSpec {
 
 /// The device a Venus host states, read in a context made for the asking
 /// and ended once read.
-fn probe(desk: &Desk<Then>, shared: &Mutex<SharedMemory>) -> Result<Statement, DriverError> {
-    let mut making = Making::new(desk, shared);
+fn probe(desk: &Desk<Then>, region: &Arc<Region>) -> Result<Statement, DriverError> {
+    let mut making = Making::new(desk, region)?;
     let context = making.context()?;
     let mapped = making.mapped(context, SHARED_SPEC)?;
     let at = Channel {
         desk,
-        shared,
+        region,
         context,
         resource: mapped.blob.resource_id().ok_or(DriverError::DeviceFault)?,
         area: Area::Owned(mapped),
         owner: None,
     };
     let ask_one = |commands: &Encoder, first: bool, reply_len: usize| {
-        exchange(at, commands.as_bytes(), (0, first, reply_len))
+        exchange(at, commands.as_bytes(), (first, reply_len))
     };
     let mut encoder = Encoder::default();
     encoder.create_instance(INSTANCE)?;
@@ -1013,7 +1130,7 @@ fn feedback_type(statement: &Statement) -> Result<u32, DriverError> {
 }
 
 /// The device a Venus host serves through `desk`, whose answers a thread
-/// `threads` starts hands back; its blobs placed in `shared`, its deadlines
+/// `threads` starts hands back; its blobs placed in `region`, its deadlines
 /// read from `clock`.
 ///
 /// # Errors
@@ -1023,11 +1140,11 @@ fn feedback_type(statement: &Statement) -> Result<u32, DriverError> {
 /// device cannot be held, else the device's refusal while it was read.
 pub(crate) fn device(
     desk: Arc<Desk<Then>>,
-    shared: Arc<Mutex<SharedMemory>>,
+    region: Arc<Region>,
     threads: &dyn Spawn,
     clock: Arc<dyn MonotonicClock + Send + Sync>,
 ) -> Result<Device, DriverError> {
-    let core = bring_up(desk, shared, threads)?;
+    let core = bring_up(desk, region, threads)?;
     let info = core.statement.info.clone();
     let engines = info.engines(Depth::of(ENGINE_DEPTH));
     Device::hardware(VenusDevice(core), info, &engines, clock)
@@ -1037,7 +1154,7 @@ pub(crate) fn device(
 /// the thread answering the desk started.
 fn bring_up(
     desk: Arc<Desk<Then>>,
-    shared: Arc<Mutex<SharedMemory>>,
+    region: Arc<Region>,
     threads: &dyn Spawn,
 ) -> Result<Arc<Core>, DriverError> {
     let answering = Arc::clone(&desk);
@@ -1050,7 +1167,7 @@ fn bring_up(
     if !threads.spawn(body) {
         return Err(DriverError::Unsupported);
     }
-    let statement = probe(&desk, &shared)?;
+    let statement = probe(&desk, &region)?;
     let feedback_type = feedback_type(&statement)?;
     let records = if statement
         .info
@@ -1063,7 +1180,7 @@ fn bring_up(
     };
     try_arc(Core {
         desk,
-        shared,
+        region,
         statement,
         feedback_type,
         counts: pinned(counts::SPIRV)?,
@@ -1087,10 +1204,16 @@ fn pinned(spirv: &[u8]) -> Result<Guarded, DriverError> {
 }
 
 impl VenusContext {
-    /// Run `payload` on `ring` and wait for the device's answer, or for the
-    /// context's loss: a lost context sends nothing. A submission lends no
-    /// part, so an answer coming after a loss's has nothing to give back.
-    fn submit(&self, ring: u8, payload: Payload) -> Result<(), DriverError> {
+    /// Run `payload` on `ring` and wait, as the one of its `waits` there is at a time,
+    /// for the device's answer, or for the context's loss: a lost context sends nothing.
+    /// A submission lends no part, so an answer coming after a loss's has nothing to
+    /// give back.
+    fn submit(
+        self: &Arc<Self>,
+        waits: Waits,
+        ring: u8,
+        payload: Payload,
+    ) -> Result<(), DriverError> {
         let waiter = try_arc(Waiter::default())?;
         let order = Order::Submit {
             context: self.context,
@@ -1104,39 +1227,71 @@ impl VenusContext {
             if state.lost {
                 return Err(DriverError::DeviceOffline);
             }
-            if self
-                .core
-                .desk
-                .order(order, Then::Wake(Arc::clone(&waiter)))
-                .is_err()
-            {
+            let then = Then::Exchanged(Arc::clone(self), Arc::clone(&waiter));
+            if self.core.desk.order(order, then).is_err() {
                 return Err(DriverError::OutOfMemory);
             }
-            state.waiting = Some(Arc::clone(&waiter));
+            state.in_flight += 1;
+            state.waiting[waits as usize] = Some(Arc::clone(&waiter));
         }
         let answer = waiter.wait();
-        self.state.lock().waiting = None;
+        self.state.lock().waiting[waits as usize] = None;
         done(&answer)
     }
 
     /// A waited exchange in this context.
     fn exchange(
-        &self,
+        self: &Arc<Self>,
         commands: &[u8],
-        ring: u8,
         reply_len: usize,
     ) -> Result<Vec<u8>, DriverError> {
         // One exchange at a time reads the one reply area.
         let _turn = self.exchange.lock();
         let at = Channel {
             desk: &self.core.desk,
-            shared: &self.core.shared,
+            region: &self.core.region,
             context: self.context,
             resource: self.resource,
             area: Area::Shared(&self.shared_memory),
             owner: Some(self),
         };
-        exchange(at, commands, (ring, false, reply_len))
+        exchange(at, commands, (false, reply_len))
+    }
+
+    /// Count `more` of what the host holds few of, before they are made. Where
+    /// its device holds no more, what is on its way out now is waited for
+    /// before they are refused.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::OutOfMemory`] past what its device holds at a time;
+    /// [`DriverError::DeviceOffline`] once the context is lost.
+    fn count(&self, more: Few) -> Result<(), DriverError> {
+        let most = self.core.statement.few;
+        let mut state = self.state.lock();
+        let until = state.departures.next();
+        loop {
+            if state.lost {
+                return Err(DriverError::DeviceOffline);
+            }
+            if let Some(with) = state.few.with(more, most) {
+                state.few = with;
+                return Ok(());
+            }
+            if state.departures.settled_before(until) {
+                return Err(DriverError::OutOfMemory);
+            }
+            state = wait(&self.settled, state, until);
+        }
+    }
+
+    /// Of what was [counted](Self::count), `fewer` were not made, are gone, or
+    /// were on their way out and stay.
+    fn uncount(&self, fewer: Fewer) {
+        let mut state = self.state.lock();
+        state.few = state.few.without(fewer.few);
+        state.departures.settle(fewer.departure);
+        tell(&self.settled, state);
     }
 
     /// The first of `count` fresh ids in a row, unique among the context's
@@ -1239,23 +1394,27 @@ impl VenusContext {
     }
 }
 
-/// The ring a queue's work is fenced on: ring 0 is the context's own.
+/// The ring a context's commands are fenced on as the host carries them out, each
+/// queue's work having one of its own past it.
+const OWN_RING: u8 = 0;
+
+/// The ring a queue's work is fenced on.
 fn ring(queue: usize) -> Result<u8, DriverError> {
     u8::try_from(queue + 1).map_err(|_| DriverError::OutOfRange)
 }
 
 /// Make a context on the device: its virtio-gpu context, shared memory,
 /// instance, device and queues, command pool, feedback memory, and the check
-/// an indirect dispatch's counts are held to; and the bytes of its shared and
-/// feedback memory, which its limit pays for.
+/// an indirect dispatch's counts are held to; and the bytes its limit pays
+/// for: of its shared and feedback memory, and what the desk keeps for its end.
 fn make_context(core: &Arc<Core>) -> Result<(VenusContext, u64), DriverError> {
-    let mut making = Making::new(&core.desk, &core.shared);
+    let mut making = Making::new(&core.desk, &core.region)?;
     let context = making.context()?;
     let mapped = making.mapped(context, SHARED_SPEC)?;
     let resource = mapped.blob.resource_id().ok_or(DriverError::DeviceFault)?;
     let at = Channel {
         desk: &core.desk,
-        shared: &core.shared,
+        region: &core.region,
         context,
         resource,
         area: Area::Owned(mapped),
@@ -1266,7 +1425,7 @@ fn make_context(core: &Arc<Core>) -> Result<(VenusContext, u64), DriverError> {
         pools,
         next_id,
     } = make_device(core, at)?;
-    let ask = |commands: &[u8], reply_len| exchange(at, commands, (0, false, reply_len));
+    let ask = |commands: &[u8], reply_len| exchange(at, commands, (false, reply_len));
     let size = make_feedback(core, &ask)?;
     make_check(&ask, &COUNTS_CHECK, core.counts.admitted().module().bytes())?;
     if let Some(records) = &core.records {
@@ -1279,8 +1438,13 @@ fn make_context(core: &Arc<Core>) -> Result<(VenusContext, u64), DriverError> {
         shareable: false,
     };
     making.mapped(context, spec)?;
+    // With nothing of it at the device, nothing would send what had no room.
+    let mut spans = RangeMap::new();
+    spans.try_reserve(1).map_err(|_| DriverError::OutOfMemory)?;
     let mut mapped = making.keep().into_iter();
-    let held = SHARED_SPEC.size.saturating_add(size);
+    // The context and both its blobs are let go through the desk.
+    let kept = Desk::<Then>::kept_bytes().saturating_mul(3);
+    let held = SHARED_SPEC.size.saturating_add(size).saturating_add(kept);
     let made = VenusContext {
         core: Arc::clone(core),
         context,
@@ -1294,7 +1458,10 @@ fn make_context(core: &Arc<Core>) -> Result<(VenusContext, u64), DriverError> {
         utility: Mutex::new(()),
         state: Mutex::new(ContextState {
             next_id,
-            spans: RangeMap::new(),
+            // Its feedback memory.
+            few: Few::MEMORY,
+            departures: Departures::new(),
+            spans,
             free_commands: Default::default(),
             pending: VecDeque::new(),
             releases: VecDeque::new(),
@@ -1302,8 +1469,9 @@ fn make_context(core: &Arc<Core>) -> Result<(VenusContext, u64), DriverError> {
             next_seq: 1,
             lost: false,
             ended: false,
-            waiting: None,
+            waiting: [const { None }; 2],
         }),
+        settled: Condvar::new(),
         upkeep: Owing::default(),
     };
     Ok((made, held))
@@ -1324,7 +1492,7 @@ struct Made {
 /// renderer at the context's reply area.
 fn make_device(core: &Core, at: Channel<'_>) -> Result<Made, DriverError> {
     let ask_one = |commands: &Encoder, first: bool, reply_len: usize| {
-        exchange(at, commands.as_bytes(), (0, first, reply_len))
+        exchange(at, commands.as_bytes(), (first, reply_len))
     };
     let statement = &core.statement;
     let mut families = ArrayVec::<(u32, u32), STATED_FAMILIES>::new();
@@ -1511,7 +1679,7 @@ fn make_check(ask: Ask<'_>, check: &Check, module: &[u8]) -> Result<(), DriverEr
             },
         });
     encoder.update_descriptor_sets(DEVICE, check.set, &writes)?;
-    encoder.append(&release)?;
+    encoder.append(&release.commands)?;
     ask(encoder.as_bytes(), 0).map(drop)
 }
 
@@ -1528,9 +1696,10 @@ fn make_pipeline(
     shape: Shape<'_>,
     (sets, set_ids): (&[&[LayoutEntry]], &[u64]),
     push: (u32, u32),
-) -> Result<Encoder, (DriverError, Encoder)> {
-    let mut parts = Encoder::default();
-    let mut whole = Encoder::default();
+) -> Result<Letting, (DriverError, Option<Letting>)> {
+    let mut parts =
+        Letting::of(modules.len() + set_ids.len() + 1).map_err(|refused| (refused, None))?;
+    let mut laid = false;
     let made = (|| {
         let mut encoder = Encoder::default();
         for &(id, words) in modules {
@@ -1548,14 +1717,14 @@ fn make_pipeline(
         for &(id, _) in modules {
             let module = reader.made(Command::CreateShaderModule, id)?;
             if module == VkResult::Success {
-                parts.destroy(Command::DestroyShaderModule, DEVICE, id)?;
+                parts.name(Command::DestroyShaderModule, id)?;
             }
             refused = refused.or(succeeded(module).err());
         }
         for &id in set_ids {
             let layout = reader.made(Command::CreateDescriptorSetLayout, id)?;
             if layout == VkResult::Success {
-                parts.destroy(Command::DestroyDescriptorSetLayout, DEVICE, id)?;
+                parts.name(Command::DestroyDescriptorSetLayout, id)?;
             }
             refused = refused.or(succeeded(layout).err());
         }
@@ -1567,7 +1736,7 @@ fn make_pipeline(
         let layout = Reader::new(&ask(encoder.as_bytes(), MADE_REPLY)?)
             .made(Command::CreatePipelineLayout, ids.layout)?;
         succeeded(layout)?;
-        whole.destroy(Command::DestroyPipelineLayout, DEVICE, ids.layout)?;
+        laid = true;
         encoder.clear();
         let command = match shape {
             Shape::Compute(entry) => {
@@ -1592,9 +1761,11 @@ fn make_pipeline(
     match made {
         Ok(()) => Ok(parts),
         Err(refused) => {
-            // Concatenating commands already encoded only grows a buffer.
-            let _ = whole.append(&parts);
-            Err((refused, whole))
+            if laid {
+                // In the room had for it.
+                let _ = parts.name(Command::DestroyPipelineLayout, ids.layout);
+            }
+            Err((refused, Some(parts)))
         }
     }
 }
@@ -1716,6 +1887,10 @@ impl Hardware for VenusDevice {
     type Compute = VenusPipeline;
     type Render = VenusPipeline;
 
+    /// The host carries out a context's commands one after another, a pipeline's compiling
+    /// among them.
+    const IN_TURN: bool = true;
+
     fn create_context(&self, _: u64) -> Result<(VenusContext, u64), Error> {
         make_context(&self.0).map_err(device_error)
     }
@@ -1730,7 +1905,7 @@ impl Hardware for VenusDevice {
         memory_type: u32,
         size: u64,
     ) -> Result<(VenusMemory, u64), Error> {
-        allocate(context, memory_type, size).map_err(device_error)
+        allocate(context, memory_type, size).map_err(|why| refused(context, why))
     }
 
     fn pay(memory: &mut VenusMemory, upkeep: Upkeep) {
@@ -1756,12 +1931,11 @@ impl Hardware for VenusDevice {
         context: &Arc<VenusContext>,
         desc: &ImageDesc,
     ) -> Result<(VenusImage, MemoryRequirements), Error> {
-        images::make_image(context, desc).map_err(|refused| images::refused(context, refused))
+        images::make_image(context, desc).map_err(|why| refused(context, why))
     }
 
     fn place(&self, image: &VenusImage, memory: &VenusMemory, offset: u64) -> Result<(), Error> {
-        images::place_image(image, memory, offset)
-            .map_err(|refused| images::refused(&image.context, refused))
+        images::place_image(image, memory, offset).map_err(|why| refused(&image.context, why))
     }
 
     fn view(
@@ -1770,7 +1944,7 @@ impl Hardware for VenusDevice {
         _: &ImageDesc,
         desc: &ImageViewDesc,
     ) -> Result<VenusView, Error> {
-        images::make_view(image, desc).map_err(|refused| images::refused(&image.context, refused))
+        images::make_view(image, desc).map_err(|why| refused(&image.context, why))
     }
 
     fn buffer_view(
@@ -1779,8 +1953,7 @@ impl Hardware for VenusDevice {
         offset: u64,
         desc: &BufferViewDesc,
     ) -> Result<VenusTexels, Error> {
-        images::make_texels(memory, offset, desc)
-            .map_err(|refused| images::refused(&memory.context, refused))
+        images::make_texels(memory, offset, desc).map_err(|why| refused(&memory.context, why))
     }
 
     fn sampler(
@@ -1788,7 +1961,7 @@ impl Hardware for VenusDevice {
         context: &Arc<VenusContext>,
         desc: &SamplerDesc,
     ) -> Result<VenusSampler, Error> {
-        images::make_sampler(context, desc).map_err(|refused| images::refused(context, refused))
+        images::make_sampler(context, desc).map_err(|why| refused(context, why))
     }
 
     fn set(
@@ -1797,12 +1970,7 @@ impl Hardware for VenusDevice {
         layout: &[LayoutBinding],
         resources: &[SetResource<'_, Self>],
     ) -> Result<VenusSet, Error> {
-        make_set(context, layout, resources).map_err(|refused| {
-            if refused == DriverError::DeviceFault {
-                lose(context);
-            }
-            device_error(refused)
-        })
+        make_set(context, layout, resources).map_err(|why| refused(context, why))
     }
 
     /// What a pipeline keeps on the device is the host's, past the guest's
@@ -1827,13 +1995,7 @@ impl Hardware for VenusDevice {
 
     fn run(&self, job: Job<Self>) {
         let context = Arc::clone(job.context());
-        match queue_job(&context, job) {
-            Ok(()) => pump(&context),
-            Err((job, loss)) => {
-                job.finish(Err(loss));
-                lose(&context);
-            }
-        }
+        queue_job(&context, job);
     }
 
     fn run_bytes(_: &Arc<VenusContext>, commands: Commands<'_, Self>) -> u64 {
@@ -1946,30 +2108,28 @@ fn make_set(
     made.create_descriptor_pool(DEVICE, pool, &sizes)?;
     let mut allocate = Encoder::default();
     allocate.allocate_descriptor_sets(DEVICE, (pool, layout), set)?;
-    let mut layout_gone = Encoder::default();
-    layout_gone.destroy(Command::DestroyDescriptorSetLayout, DEVICE, layout)?;
-    let mut pool_gone = Encoder::default();
-    pool_gone.destroy(Command::DestroyDescriptorPool, DEVICE, pool)?;
+    let layout_gone = letting(&[(Command::DestroyDescriptorSetLayout, layout)])?;
+    let pool_gone = letting(&[(Command::DestroyDescriptorPool, pool)])?;
     let mut written = Encoder::default();
     written.update_descriptor_sets(DEVICE, set, &writes)?;
-    written.append(&layout_gone)?;
-    let replies = context.exchange(made.as_bytes(), 0, 2 * MADE_REPLY)?;
+    written.append(&layout_gone.commands)?;
+    let replies = context.exchange(made.as_bytes(), 2 * MADE_REPLY)?;
     let mut reader = Reader::new(&replies);
     let made_layout = reader.made(Command::CreateDescriptorSetLayout, layout)?;
     let made_pool = reader.made(Command::CreateDescriptorPool, pool)?;
     let filled = (|| {
         succeeded(made_layout)?;
         succeeded(made_pool)?;
-        let replies = context.exchange(allocate.as_bytes(), 0, MADE_REPLY)?;
+        let replies = context.exchange(allocate.as_bytes(), MADE_REPLY)?;
         succeeded(Reader::new(&replies).allocated(Command::AllocateDescriptorSets, &[set])?)?;
-        context.exchange(written.as_bytes(), 0, 0).map(drop)
+        context.exchange(written.as_bytes(), 0).map(drop)
     })();
     if let Err(refused) = filled {
         if made_layout == VkResult::Success {
-            queue_commands(context, layout_gone.as_bytes(), Owing::default());
+            let_go(context, layout_gone, Owing::default());
         }
         if made_pool == VkResult::Success {
-            queue_commands(context, pool_gone.as_bytes(), Owing::default());
+            let_go(context, pool_gone, Owing::default());
         }
         return Err(refused);
     }
@@ -2048,7 +2208,7 @@ fn make_in(
         .ok_or(Error::OutOfMemory)?;
     let push = stage.push_constants();
     let push_stages = stage_flags(push.stages);
-    let ask = |commands: &[u8], reply_len| context.exchange(commands, 0, reply_len);
+    let ask = |commands: &[u8], reply_len| context.exchange(commands, reply_len);
     let made = make_pipeline(
         &ask,
         (ids, modules),
@@ -2057,8 +2217,8 @@ fn make_in(
         (push_stages, push.bytes),
     );
     match made {
-        Ok(release) => {
-            queue_commands(context, release.as_bytes(), Owing::default());
+        Ok(parts) => {
+            let_go(context, parts, Owing::default());
             Ok(VenusPipeline {
                 context: Arc::clone(context),
                 pipeline: ids.pipeline,
@@ -2066,18 +2226,18 @@ fn make_in(
                 push_stages,
             })
         }
-        Err((refused, release)) => {
-            queue_commands(context, release.as_bytes(), Owing::default());
-            if refused == DriverError::DeviceFault {
-                lose(context);
+        Err((why, parts)) => {
+            if let Some(parts) = parts {
+                let_go(context, parts, Owing::default());
             }
-            Err(device_error(refused))
+            Err(refused(context, why))
         }
     }
 }
 
 /// Make memory of the stated type `memory_type` and `size` bytes in
-/// `context`, zeroed, and the bytes the host allocated for it past `size`.
+/// `context`, zeroed, and the bytes taken for it past `size`. What undoes it
+/// is had before anything is made, so nothing is left behind for want of memory.
 fn allocate(
     context: &Arc<VenusContext>,
     memory_type: u32,
@@ -2092,10 +2252,16 @@ fn allocate(
         return Err(DriverError::OutOfRange);
     };
     let visible = kind.properties.contains(MemoryProperties::HOST_VISIBLE);
+    let mut making = if visible {
+        Some(Making::new(&core.desk, &core.region)?)
+    } else {
+        None
+    };
     let [buffer, memory] = context.ids();
     let bytes = size
         .checked_next_multiple_of(4)
         .ok_or(DriverError::LengthOutOfRange)?;
+    let mut made = Letting::of(2)?;
     let mut encoder = Encoder::default();
     encoder.create_buffer(
         DEVICE,
@@ -2104,82 +2270,90 @@ fn allocate(
         core.statement.sharing,
     )?;
     succeeded(
-        Reader::new(&context.exchange(encoder.as_bytes(), 0, SHORT_REPLY)?)
+        Reader::new(&context.exchange(encoder.as_bytes(), SHORT_REPLY)?)
             .made(Command::CreateBuffer, buffer)?,
     )?;
-    let mut release = Encoder::default();
-    release.destroy_buffer(DEVICE, buffer)?;
-    let made = (|| {
-        encoder.clear();
-        encoder.get_buffer_memory_requirements2(DEVICE, buffer)?;
-        let required = Reader::new(&context.exchange(encoder.as_bytes(), 0, SHORT_REPLY)?)
-            .memory_requirements(Command::GetBufferMemoryRequirements2)?;
-        if required.type_bits & (1 << host_type) == 0 {
-            return Err(DriverError::Unsupported);
-        }
-        let alloc_size = if visible {
-            required
-                .size
-                .checked_next_multiple_of(PAGE_SIZE as u64)
-                .ok_or(DriverError::LengthOutOfRange)?
-        } else {
-            required.size
-        };
-        encoder.clear();
-        encoder.allocate_memory(DEVICE, memory, (alloc_size, host_type))?;
-        let allocated = Reader::new(&context.exchange(encoder.as_bytes(), 0, SHORT_REPLY)?)
-            .made(Command::AllocateMemory, memory)?;
-        succeeded(allocated)?;
-        release.free_memory(DEVICE, memory)?;
-        encoder.clear();
-        encoder.bind_buffer_memory2(DEVICE, buffer, (memory, 0))?;
-        let bound = Reader::new(&context.exchange(encoder.as_bytes(), 0, SHORT_REPLY)?)
-            .result_of(Command::BindBufferMemory2)?;
-        succeeded(bound)?;
-        Ok(alloc_size)
-    })();
-    let alloc_size = match made {
+    made.name(Command::DestroyBuffer, buffer)?;
+    let backed = back_buffer(context, (buffer, memory), (host_type, visible), &mut made).and_then(
+        |alloc_size| match &mut making {
+            Some(making) => {
+                let spec = BlobSpec {
+                    blob_id: memory,
+                    size: alloc_size,
+                    mappable: true,
+                    shareable: false,
+                };
+                let mapped = making.mapped(context.context, spec)?;
+                zero_window(mapped.window()?, alloc_size).map(|()| alloc_size)
+            }
+            None => zero_device(context, buffer).map(|()| alloc_size),
+        },
+    );
+    let alloc_size = match backed {
         Ok(alloc_size) => alloc_size,
         Err(refused) => {
-            queue_commands(context, release.as_bytes(), Owing::default());
-            return Err(refused);
-        }
-    };
-    let host = if visible {
-        let mut making = Making::new(&core.desk, &core.shared);
-        let spec = BlobSpec {
-            blob_id: memory,
-            size: alloc_size,
-            mappable: true,
-            shareable: false,
-        };
-        let zeroed = making
-            .mapped(context.context, spec)
-            .and_then(|mapped| zero_window(mapped.window()?, alloc_size));
-        if let Err(refused) = zeroed {
-            if making.let_go() {
-                queue_commands(context, release.as_bytes(), Owing::default());
+            // Memory a blob still names is not the context's to free.
+            if making.is_none_or(|mut making| making.let_go()) {
+                let_go(context, made, Owing::default());
             }
             return Err(refused);
         }
-        making.keep().into_iter().next().map(Mutex::new)
-    } else {
-        if let Err(refused) = zero_device(context, buffer) {
-            queue_commands(context, release.as_bytes(), Owing::default());
-            return Err(refused);
-        }
-        None
     };
+    let host = making.and_then(|making| making.keep().into_iter().next());
+    // Past its size, what the desk keeps for letting its blob go.
+    let kept = host.as_ref().map_or(0, |_| Desk::<Then>::kept_bytes());
     Ok((
         VenusMemory {
             context: Arc::clone(context),
             buffer,
             memory,
-            host,
+            host: host.map(Mutex::new),
             upkeep: Owing::default(),
         },
-        alloc_size.saturating_sub(size),
+        alloc_size.saturating_sub(size).saturating_add(kept),
     ))
+}
+
+/// Memory `memory` of the host's type `host_type`, a whole number of pages
+/// where it is `visible`, made and bound to `buffer`, naming it in `made` once
+/// it is: its size.
+fn back_buffer(
+    context: &Arc<VenusContext>,
+    (buffer, memory): (u64, u64),
+    (host_type, visible): (u32, bool),
+    made: &mut Letting,
+) -> Result<u64, DriverError> {
+    let mut encoder = Encoder::default();
+    encoder.get_buffer_memory_requirements2(DEVICE, buffer)?;
+    let required = Reader::new(&context.exchange(encoder.as_bytes(), SHORT_REPLY)?)
+        .memory_requirements(Command::GetBufferMemoryRequirements2)?;
+    if required.type_bits & (1 << host_type) == 0 {
+        return Err(DriverError::Unsupported);
+    }
+    let alloc_size = if visible {
+        required
+            .size
+            .checked_next_multiple_of(PAGE_SIZE as u64)
+            .ok_or(DriverError::LengthOutOfRange)?
+    } else {
+        required.size
+    };
+    encoder.clear();
+    encoder.allocate_memory(DEVICE, memory, (alloc_size, host_type))?;
+    context.count(Few::MEMORY)?;
+    context
+        .exchange(encoder.as_bytes(), SHORT_REPLY)
+        .and_then(|replies| Reader::new(&replies).made(Command::AllocateMemory, memory))
+        .and_then(succeeded)
+        .inspect_err(|_| context.uncount(Few::MEMORY.into()))?;
+    made.name(Command::FreeMemory, memory)?;
+    encoder.clear();
+    encoder.bind_buffer_memory2(DEVICE, buffer, (memory, 0))?;
+    succeeded(
+        Reader::new(&context.exchange(encoder.as_bytes(), SHORT_REPLY)?)
+            .result_of(Command::BindBufferMemory2)?,
+    )?;
+    Ok(alloc_size)
 }
 
 /// Zero `len` bytes through the driver's window.
@@ -2197,7 +2371,7 @@ fn zero_window(window: &MemoryWindow, len: u64) -> Result<(), DriverError> {
 
 /// Zero `buffer` on the context's first queue, waiting until its feedback
 /// says it ran.
-fn zero_device(context: &VenusContext, buffer: u64) -> Result<(), DriverError> {
+fn zero_device(context: &Arc<VenusContext>, buffer: u64) -> Result<(), DriverError> {
     utility(context, |encoder| {
         encoder.cmd_fill_buffer(UTILITY, buffer, (0, WHOLE_SIZE), 0)
     })
@@ -2205,9 +2379,10 @@ fn zero_device(context: &VenusContext, buffer: u64) -> Result<(), DriverError> {
 
 /// Run what `record` records into the utility command buffer on the
 /// context's first queue, one such run at a time, waiting until its feedback
-/// says it ran.
+/// says it ran: behind what that queue has to do, holding back nothing else the
+/// context asks.
 fn utility(
-    context: &VenusContext,
+    context: &Arc<VenusContext>,
     record: impl FnOnce(&mut Encoder) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let (queue, _) = *context.queues.first().ok_or(DriverError::DeviceFault)?;
@@ -2219,7 +2394,22 @@ fn utility(
     record(&mut encoder)?;
     finish_commands(&mut encoder, UTILITY, (seq, UTILITY_SLOT))?;
     encoder.queue_submit(queue, &[UTILITY])?;
-    context.exchange(encoder.as_bytes(), ring(0)?, 0)?;
+    let commands = encoder.as_bytes();
+    if commands.len() > UTILITY_LEN {
+        return Err(DriverError::LengthOutOfRange);
+    }
+    Area::Shared(&context.shared_memory).copy(|window| {
+        window
+            .write(UTILITY_AT, commands)
+            .map_err(|_| DriverError::DeviceFault)
+    })?;
+    let span = StreamSpan {
+        resource: context.resource,
+        offset: UTILITY_AT as u64,
+        size: commands.len() as u64,
+    };
+    let payload = payload(|encoder| encoder.execute_command_streams(&[span]))?;
+    context.submit(Waits::Utility, ring(0)?, payload)?;
     if context.reads(UTILITY_SLOT, seq) {
         Ok(())
     } else {
@@ -2227,34 +2417,48 @@ fn utility(
     }
 }
 
-/// Queue commands answering nothing, letting host objects go, with what
-/// pays for them until the device has. They travel the release area, never
-/// behind the context's jobs: whatever used those objects has finished. A
-/// context lost or ended lets them go as it ends, and is owed until then;
-/// one that cannot hold them is lost, its virtio-gpu context ending with
-/// everything it holds on the host, rather than leave them made.
-fn queue_commands(context: &Arc<VenusContext>, commands: &[u8], upkeep: Owing) {
-    if commands.is_empty() {
+/// Each object `gone` names, to be let go.
+fn letting(gone: &[(Command, u64)]) -> Result<Letting, DriverError> {
+    let mut letting = Letting::of(gone.len())?;
+    for &(command, id) in gone {
+        letting.name(command, id)?;
+    }
+    Ok(letting)
+}
+
+/// Let go of each object `gone` names; a context that cannot say so is lost,
+/// its end letting go of everything.
+fn release(context: &Arc<VenusContext>, gone: &[(Command, u64)]) {
+    match letting(gone) {
+        Ok(letting) => let_go(context, letting, Owing::default()),
+        Err(_) => lose(context),
+    }
+}
+
+/// Let `letting` go, `upkeep` paying for it until the device has. Its commands
+/// travel the release area, never behind the context's jobs: whatever used
+/// those objects has finished. A context lost or ended lets them go as it ends,
+/// and is owed until then; one that cannot hold them is lost, its virtio-gpu
+/// context ending with everything it holds on the host, rather than leave them
+/// made.
+fn let_go(context: &Arc<VenusContext>, mut letting: Letting, upkeep: Owing) {
+    let len = letting.commands.as_bytes().len();
+    if len == 0 {
         // Nothing was made, so nothing is let go; an empty part would wait
         // for room forever, holding up everything queued behind it.
         upkeep.paid();
         return;
     }
-    let bytes = match owned(commands) {
-        Ok(bytes) if bytes.len() <= RELEASES_LEN => bytes,
-        _ => {
-            lose(context);
-            return;
-        }
-    };
+    if len > RELEASES_LEN {
+        lose(context);
+        return;
+    }
     let admits = {
         let mut state = context.state.lock();
         let admits = state.admits(|state| &mut state.releases);
         if admits == Admits::Room {
-            state.releases.push_back(Freeing {
-                commands: bytes,
-                upkeep,
-            });
+            state.leave(&mut letting);
+            state.releases.push_back(Freeing { letting, upkeep });
         }
         admits
     };
@@ -2265,12 +2469,9 @@ fn queue_commands(context: &Arc<VenusContext>, commands: &[u8], upkeep: Owing) {
     }
 }
 
-/// Encode `job` and queue it behind the context's work; the job again, and
-/// what that loses, where it could not be.
-fn queue_job(
-    context: &Arc<VenusContext>,
-    job: Job<VenusDevice>,
-) -> Result<(), (Job<VenusDevice>, Loss)> {
+/// Encode `job`, queue it behind the context's work and send what there is room
+/// for. One that cannot be queued is answered as lost, and its context is.
+fn queue_job(context: &Arc<VenusContext>, job: Job<VenusDevice>) {
     let placed = context.queues.get(job.queue()).copied();
     let family = placed.map(|(_, family)| family);
     let (commands, fresh) = {
@@ -2279,7 +2480,7 @@ fn queue_job(
             drop(state);
             // A lost context's jobs answer nothing; dropped, the job says so.
             drop(job);
-            return Ok(());
+            return;
         }
         if let Some(commands) = family.and_then(|family| state.reused(family)) {
             (commands, false)
@@ -2314,14 +2515,15 @@ fn queue_job(
                     slot,
                     commands,
                 });
-                return Ok(());
+                drop(state);
+                return pump(context);
             }
             Admits::Gone => {
                 drop(state);
                 context.release_slot(slot);
                 // Lost while it was encoded; dropped, the job says so.
                 drop(job);
-                return Ok(());
+                return;
             }
             Admits::Full => DriverError::OutOfMemory,
         },
@@ -2334,11 +2536,11 @@ fn queue_job(
     if let Some(slot) = slot {
         context.release_slot(slot);
     }
-    let loss = match refused {
+    job.finish(Err(match refused {
         DriverError::OutOfMemory => Loss::OutOfMemory,
         _ => Loss::Fault,
-    };
-    Err((job, loss))
+    }));
+    lose(context);
 }
 
 /// Bind `pipeline`, its sets `sets` and its push constants `push` for a
@@ -2641,13 +2843,16 @@ fn next_part(
     if let Some(len) = state
         .releases
         .front()
-        .map(|freeing| freeing.commands.len() as u64)
+        .map(|freeing| freeing.letting.commands.as_bytes().len() as u64)
     {
-        let area = RELEASES_AT as u64..JOBS_AT as u64;
+        let area = RELEASES_AT as u64..UTILITY_AT as u64;
         if let Ok(Some(span)) = state.spans.place(area, len, ()) {
-            let Freeing { commands, upkeep } = state.releases.pop_front()?;
-            let then = Then::Freed(Arc::clone(context), span.clone(), upkeep);
-            return Some((commands, span, 0, then));
+            let Freeing {
+                letting: Letting { commands, fewer },
+                upkeep,
+            } = state.releases.pop_front()?;
+            let then = Then::Freed(Arc::clone(context), span.clone(), fewer, upkeep);
+            return Some((commands.into_bytes(), span, 0, then));
         }
     }
     let len = state.pending.front()?.next.len() as u64;
@@ -2728,16 +2933,18 @@ fn lose(context: &Arc<VenusContext>) {
     let (dropped, releases, waiting) = {
         let mut state = context.state.lock();
         state.lost = true;
-        (
+        let held = (
             core::mem::take(&mut state.pending),
             core::mem::take(&mut state.releases),
-            state.waiting.take(),
-        )
+            core::mem::take(&mut state.waiting),
+        );
+        tell(&context.settled, state);
+        held
     };
     // Without the context's lock: a job dropped answers the model. What
     // they would have let go goes as the context ends, owed until then.
     drop((dropped, releases));
-    if let Some(waiter) = waiting {
+    for waiter in waiting.into_iter().flatten() {
         waiter.give(Answer::Refused(DriverError::DeviceOffline, None));
     }
     end_if_idle(context);
@@ -2755,10 +2962,8 @@ fn end_if_idle(context: &Arc<VenusContext>) {
         idle
     };
     if end {
-        let _ = context.core.desk.order(
-            Order::EndContext(context.context),
-            Then::Ended(Arc::clone(context)),
-        );
+        let ended = Then::Ended(Arc::clone(context));
+        context.core.desk.end(End::Context(context.context), ended);
     }
 }
 
@@ -2767,11 +2972,17 @@ impl Then {
     fn run(self, answer: Answer) {
         match self {
             Self::Wake(waiter) => waiter.give(answer),
+            Self::Exchanged(context, waiter) => {
+                waiter.give(answer);
+                context.state.lock().answered();
+                end_if_idle(&context);
+            }
             Self::Part(context, span) => {
                 settle(&context, &span, &answer);
             }
-            Self::Freed(context, span, upkeep) => {
+            Self::Freed(context, span, fewer, upkeep) => {
                 if settle(&context, &span, &answer) {
+                    context.uncount(fewer);
                     upkeep.paid();
                 }
             }
@@ -2822,131 +3033,184 @@ fn settle(context: &Arc<VenusContext>, span: &Range<u64>, answer: &Answer) -> bo
 fn part_answered(context: &VenusContext, span: &Range<u64>, answer: &Answer) -> bool {
     let mut state = context.state.lock();
     state.spans.remove(span.start);
-    state.in_flight = state.in_flight.saturating_sub(1);
+    state.answered();
     matches!(answer, Answer::Done)
 }
 
-/// Letting blobs go, each unmapped, ended and its part given back, then the
+/// Letting blobs go, each unmapped, its part given back, and ended, then the
 /// commands freeing what they held and the context ending where either is
 /// owed.
 pub(crate) struct Release {
     core: Arc<Core>,
-    blobs: ArrayVec<Mapped, 2>,
-    /// The blob ended next, its part given back once it is.
-    ending: Option<Blob>,
+    /// The context they are of.
+    context: Context,
+    /// The blobs, the last let go first.
+    blobs: ArrayVec<Going, 2>,
     afterwards: Afterwards,
-    context: Option<Context>,
     /// What pays for what it lets go: handed on with the commands freeing
     /// it, else owed until its context goes.
     upkeep: Owing,
+}
+
+/// A blob being let go: with its part until that is lent to be unmapped, and
+/// on its way back until it is known what became of it.
+struct Going {
+    blob: Blob,
+    part: Option<Part>,
+    leaving: Option<Leaving>,
 }
 
 /// What follows once a release's blobs are gone.
 enum Afterwards {
     /// Nothing: no memory is owed, or a blob still names it and it is kept.
     Nothing,
-    /// The commands freeing what the blobs held, queued in its context.
-    Free(Arc<VenusContext>, Vec<u8>),
+    /// What the blobs held, let go in its context.
+    Free(Arc<VenusContext>, Letting),
     /// The context lost, the commands freeing what the blobs held not had:
     /// its end frees it.
     Lose(Arc<VenusContext>),
+    /// The context's own end.
+    End,
 }
 
 impl Release {
-    /// Take the next step, or end.
-    fn start(mut self) {
-        if let Some(mapped) = self.blobs.pop() {
-            self.ending = Some(mapped.blob);
-            let desk = Arc::clone(&self.core.desk);
-            let _ = desk.order(
-                Order::UnmapBlob(mapped.blob, mapped.part),
-                Then::Release(self),
-            );
-            return;
+    /// Let `blobs` of `context` go, then what `afterwards` says, `upkeep`
+    /// paying for it.
+    fn begin(
+        core: &Arc<Core>,
+        context: Context,
+        blobs: impl IntoIterator<Item = Mapped>,
+        afterwards: Afterwards,
+        upkeep: Owing,
+    ) {
+        let mut going = ArrayVec::new();
+        for Mapped { blob, part, .. } in blobs {
+            // A context keeps two blobs and memory one.
+            let _ = going.try_push(Going {
+                blob,
+                part: Some(part),
+                leaving: Some(core.region.leave()),
+            });
         }
-        match core::mem::replace(&mut self.afterwards, Afterwards::Nothing) {
-            Afterwards::Nothing => {}
-            Afterwards::Free(context, commands) => {
-                queue_commands(&context, &commands, core::mem::take(&mut self.upkeep));
-            }
-            Afterwards::Lose(context) => lose(&context),
+        Self {
+            core: Arc::clone(core),
+            context,
+            blobs: going,
+            afterwards,
+            upkeep,
         }
-        if let Some(context) = self.context.take() {
-            let desk = Arc::clone(&self.core.desk);
-            let _ = desk.order(Order::EndContext(context), Then::Release(self));
-        }
+        .step();
     }
 
+    /// Take the next step, or end.
+    fn step(mut self) {
+        let context = self.context;
+        let end = match self.blobs.last_mut() {
+            Some(going) => match going.part.take() {
+                Some(part) => End::Mapping(Mapped {
+                    context,
+                    blob: going.blob,
+                    part,
+                }),
+                None => End::Blob(going.blob),
+            },
+            None => match core::mem::replace(&mut self.afterwards, Afterwards::Nothing) {
+                Afterwards::Nothing => return,
+                Afterwards::Free(context, letting) => {
+                    let_go(&context, letting, core::mem::take(&mut self.upkeep));
+                    return;
+                }
+                Afterwards::Lose(context) => {
+                    lose(&context);
+                    return;
+                }
+                Afterwards::End => End::Context(context),
+            },
+        };
+        let desk = Arc::clone(&self.core.desk);
+        desk.end(end, Then::Release(self));
+    }
+
+    /// Act on `answer` to the last step.
     fn next(mut self, answer: Answer) {
-        if let Some(blob) = self.ending.take() {
-            // A part comes back only where the device maps nothing into it.
-            if let Answer::Unmapped(part) | Answer::Refused(_, Some(part)) = answer {
-                let _ = self.core.shared.lock().release(part);
-                let desk = Arc::clone(&self.core.desk);
-                let _ = desk.order(Order::EndBlob(blob), Then::Release(self));
-                return;
-            }
-            // Still mapped: its memory is kept with it.
-            self.afterwards = Afterwards::Nothing;
-        } else if !matches!(answer, Answer::Done) {
-            // A blob that would not end still names its memory.
-            self.afterwards = Afterwards::Nothing;
+        let gone = match self.blobs.last_mut() {
+            // Nothing is left to do once the context's own end is answered.
+            None => return,
+            Some(going) => match (going.leaving.take(), answer) {
+                // A part comes back only where the device maps nothing into
+                // it, and its blob is ended next.
+                (Some(leaving), Answer::Unmapped(part) | Answer::Refused(_, Some(part))) => {
+                    leaving.back(part);
+                    return self.step();
+                }
+                (None, Answer::Done) => true,
+                // Still mapped, or not ended: it names its memory yet.
+                _ => false,
+            },
+        };
+        self.blobs.pop();
+        if !gone {
+            self.afterwards = match self.afterwards {
+                // The memory stays, and so does what is counted for it.
+                Afterwards::Free(context, letting) => {
+                    context.uncount(Fewer {
+                        few: Few::default(),
+                        ..letting.fewer
+                    });
+                    Afterwards::Nothing
+                }
+                Afterwards::Lose(_) => Afterwards::Nothing,
+                Afterwards::Nothing | Afterwards::End => self.afterwards,
+            };
         }
-        self.start();
+        self.step();
     }
 }
 
 impl Drop for VenusMemory {
     fn drop(&mut self) {
-        let mut release = Encoder::default();
-        let commands = release
-            .destroy_buffer(DEVICE, self.buffer)
-            .and_then(|()| release.free_memory(DEVICE, self.memory))
-            .and_then(|()| owned(release.as_bytes()));
+        let held = letting(&[
+            (Command::DestroyBuffer, self.buffer),
+            (Command::FreeMemory, self.memory),
+        ]);
         let context = Arc::clone(&self.context);
-        let afterwards = match commands {
-            Ok(commands) => Afterwards::Free(context, commands),
+        let afterwards = match held {
+            Ok(mut letting) => {
+                // On its way already, though its blob goes first.
+                context.state.lock().leave(&mut letting);
+                Afterwards::Free(context, letting)
+            }
             Err(_) => Afterwards::Lose(context),
         };
-        let mut blobs = ArrayVec::new();
-        if let Some(host) = self.host.take() {
-            let _ = blobs.try_push(host.into_inner());
-        }
         // Its blob goes first: the memory is freed once nothing maps it.
-        Release {
-            core: Arc::clone(&self.context.core),
-            blobs,
-            ending: None,
+        Release::begin(
+            &self.context.core,
+            self.context.context,
+            self.host.take().map(Mutex::into_inner),
             afterwards,
-            context: None,
-            upkeep: core::mem::take(&mut self.upkeep),
-        }
-        .start();
+            core::mem::take(&mut self.upkeep),
+        );
     }
 }
 
 impl Drop for VenusContext {
     fn drop(&mut self) {
         let ended = self.state.get_mut().ended;
-        let mut blobs = ArrayVec::new();
-        for mapped in [
+        let blobs = [
             self.feedback_memory.get_mut().take(),
             self.shared_memory.get_mut().take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let _ = blobs.try_push(mapped);
-        }
-        Release {
-            core: Arc::clone(&self.core),
-            blobs,
-            ending: None,
-            afterwards: Afterwards::Nothing,
-            context: (!ended).then_some(self.context),
-            upkeep: core::mem::take(&mut self.upkeep),
-        }
-        .start();
+        ];
+        Release::begin(
+            &self.core,
+            self.context,
+            blobs.into_iter().flatten(),
+            if ended {
+                Afterwards::Nothing
+            } else {
+                Afterwards::End
+            },
+            core::mem::take(&mut self.upkeep),
+        );
     }
 }
 

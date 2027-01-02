@@ -4,16 +4,17 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use std::sync::LazyLock;
 
 use tairix_abi::driver::dma::DmaHost;
-use tairix_abi::driver::RegionCaching;
+use tairix_abi::driver::{MemoryMapper, MemoryWindow, RegionCaching};
 use tairix_abi::hwtree::HwResource;
-use tairix_rt::sync::Mutex;
 use tairix_virtio::{MockRegion, MockWait, SharedMemory};
 
 use super::*;
-use crate::venus::desk::{Answer, Desk, Order, Payload, Rouse};
+use crate::venus::desk::{Answer, Desk, End, Order, Payload, Rouse};
 use crate::venus::display::Counter;
+use crate::venus::region::{Mapped, Region};
 use crate::wire::BlobSpec;
 
 /// Bytes of the model's host-visible region.
@@ -198,8 +199,8 @@ fn a_context_is_named_only_once_made_and_gone_once_destroyed() {
     gpu.destroy_context(context, 9).expect("asked");
     assert_eq!(
         gpu.submit_3d(context, 0, Stream::EMPTY, 10),
-        Err(DriverError::Busy),
-        "being ended"
+        Err(DriverError::NotFound),
+        "being ended, there is nothing to wait for"
     );
     assert_eq!(completed(&mut gpu, 9), Ok(Done::Done));
     assert!(rig.model.borrow().contexts.is_empty());
@@ -245,13 +246,47 @@ fn a_context_is_not_destroyed_while_a_submission_to_it_is_out() {
     assert!(rig.model.borrow().contexts.is_empty());
 }
 
+/// A host that will not make or map something for want of what it takes says no more than
+/// that it would not. Regression: that was told as a fault, and cost the program its whole
+/// context.
+#[test]
+fn what_the_host_will_not_make_or_map_it_is_short_of() {
+    let rig = Rig::venus();
+    let (mut gpu, _) = rig.open();
+    let context = context(&mut gpu);
+    let short = Err(DriverError::OutOfMemory);
+    rig.model().refuse = Some((CREATE_BLOB, ERR_UNSPEC));
+    gpu.create_blob(context, ONE_PAGE, 3).expect("asked");
+    assert_eq!(completed(&mut gpu, 3), short);
+    rig.model().refuse = None;
+    let blob = blob(&mut gpu, context, 1, true);
+    rig.model().refuse = Some((MAP_BLOB, ERR_UNSPEC));
+    gpu.map_blob(blob, 0, 4).expect("asked");
+    assert_eq!(completed(&mut gpu, 4), short);
+    assert!(gpu.blob_unmapped(blob), "nothing was mapped");
+    rig.model().refuse = Some((UNREF, ERR_UNSPEC));
+    gpu.destroy_blob(blob, 5).expect("asked");
+    assert_eq!(
+        completed(&mut gpu, 5),
+        Err(DriverError::DeviceFault),
+        "nothing is wanted to let one go"
+    );
+    rig.model().refuse = None;
+    gpu.submit_3d(context, 0, Stream::EMPTY, 6).expect("asked");
+    assert_eq!(
+        completed(&mut gpu, 6),
+        Ok(Done::Done),
+        "its context goes on"
+    );
+}
+
 #[test]
 fn a_context_the_device_refuses_is_let_go() {
     let rig = Rig::venus();
     let (mut gpu, _) = rig.open();
     rig.model().refuse = Some((CTX_CREATE, ERR_UNSPEC));
     let context = gpu.create_context(b"refused", 3).expect("asked");
-    assert_eq!(completed(&mut gpu, 3), Err(DriverError::DeviceFault));
+    assert_eq!(completed(&mut gpu, 3), Err(DriverError::OutOfMemory));
     assert_eq!(
         gpu.submit_3d(context, 0, Stream::EMPTY, 4),
         Err(DriverError::NotFound)
@@ -306,17 +341,97 @@ fn a_blob_is_made_mapped_unmapped_and_destroyed_against_the_device() {
     assert_eq!(rig.model.borrow().blobs[&id].mapped, Some(8 * PAGE));
     assert_eq!(
         gpu.destroy_blob(blob, 4),
-        Err(DriverError::Busy),
+        Err(DriverError::AlreadyExists),
         "a mapped blob is unmapped first"
     );
-    assert_eq!(gpu.map_blob(blob, 0, 4), Err(DriverError::Busy));
+    assert_eq!(
+        gpu.map_blob(blob, 0, 4),
+        Err(DriverError::AlreadyExists),
+        "and mapped once"
+    );
     gpu.unmap_blob(blob, 5).expect("asked");
+    assert_eq!(
+        gpu.destroy_blob(blob, 4),
+        Err(DriverError::Busy),
+        "on its way out, it is soon to be"
+    );
     assert_eq!(completed(&mut gpu, 5), Ok(Done::Done));
     assert_eq!(rig.model.borrow().blobs[&id].mapped, None);
+    assert_eq!(
+        gpu.unmap_blob(blob, 5),
+        Err(DriverError::NotFound),
+        "mapped nowhere, it is never to be unmapped"
+    );
     gpu.destroy_blob(blob, 6).expect("asked");
+    assert_eq!(
+        gpu.map_blob(blob, 0, 7),
+        Err(DriverError::NotFound),
+        "being ended, there is nothing to wait for"
+    );
     assert_eq!(completed(&mut gpu, 6), Ok(Done::Done));
     assert!(rig.model.borrow().blobs.is_empty());
     assert_eq!(gpu.map_blob(blob, 0, 7), Err(DriverError::NotFound));
+}
+
+/// As many blobs as the queue leaves 3D commands room for, each a page mapped
+/// behind the last's.
+fn blobs_filling_the_room(gpu: &mut Gpu<'_>, context: Context) -> Vec<Blob> {
+    let room = gpu.three_d.as_ref().expect("3D work").commands_room();
+    (0..room as u64)
+        .map(|at| {
+            let blob = blob(gpu, context, 1, true);
+            gpu.map_blob(blob, at * PAGE, 3).expect("asked");
+            assert!(completed(gpu, 3).is_ok());
+            blob
+        })
+        .collect()
+}
+
+#[test]
+fn unmaps_filling_the_queue_are_answered_with_nothing_sent_after_them() {
+    let rig = Rig::venus();
+    let (mut gpu, _) = rig.open();
+    let context = context(&mut gpu);
+    let blobs = blobs_filling_the_room(&mut gpu, context);
+    for (&blob, tag) in blobs.iter().zip(100..) {
+        gpu.unmap_blob(blob, tag).expect("room");
+    }
+    gpu.poll().expect("answers taken");
+    let answered: Vec<_> = core::iter::from_fn(|| gpu.completion())
+        .map(|completion| (completion.tag, completion.outcome))
+        .collect();
+    let every: Vec<_> = (100..)
+        .take(blobs.len())
+        .map(|tag| (tag, Ok(Done::Done)))
+        .collect();
+    assert_eq!(answered, every);
+}
+
+#[test]
+fn only_a_submission_is_fenced() {
+    let rig = Rig::venus();
+    let (mut gpu, _) = rig.open();
+    let before = rig.model.borrow().commands.len();
+    let context = context(&mut gpu);
+    let blob = blob(&mut gpu, context, 1, true);
+    gpu.map_blob(blob, 0, 3).expect("asked");
+    assert!(completed(&mut gpu, 3).is_ok());
+    gpu.submit_3d(context, 1, Stream::EMPTY, 4).expect("asked");
+    assert_eq!(completed(&mut gpu, 4), Ok(Done::Done));
+    gpu.unmap_blob(blob, 5).expect("asked");
+    assert_eq!(completed(&mut gpu, 5), Ok(Done::Done));
+    gpu.destroy_blob(blob, 6).expect("asked");
+    assert_eq!(completed(&mut gpu, 6), Ok(Done::Done));
+    gpu.destroy_context(context, 7).expect("asked");
+    assert_eq!(completed(&mut gpu, 7), Ok(Done::Done));
+    let model = rig.model.borrow();
+    let fenced: Vec<_> = model.commands[before..]
+        .iter()
+        .zip(&model.fences[before..])
+        .filter(|(_, fence)| fence.is_some())
+        .map(|(&command, _)| command)
+        .collect();
+    assert_eq!(fenced, [SUBMIT_3D]);
 }
 
 #[test]
@@ -606,31 +721,43 @@ fn three_d_work_cannot_take_the_display_paths_room() {
 }
 
 #[test]
-fn an_answer_without_its_fence_leaves_what_it_named_unknown() {
+fn an_answer_saying_neither_done_nor_refused_leaves_what_it_named_unknown() {
+    for unreadable in [0, OK_MAP_INFO] {
+        let rig = Rig::venus();
+        let (mut gpu, _) = rig.open();
+        rig.model().refuse = Some((CTX_CREATE, unreadable));
+        let context = gpu.create_context(b"lost", 60).expect("asked");
+        assert_eq!(completed(&mut gpu, 60), Err(DriverError::DeviceFault));
+        assert_eq!(
+            gpu.submit_3d(context, 0, Stream::EMPTY, 61),
+            Err(DriverError::NotFound)
+        );
+        assert_eq!(gpu.destroy_context(context, 62), Err(DriverError::NotFound));
+        let next = gpu.create_context(b"next", 63).expect("asked");
+        assert_eq!(completed(&mut gpu, 63), Ok(Done::Done));
+        assert_eq!(
+            rig.model.borrow().contexts.keys().collect::<Vec<_>>(),
+            [&2],
+            "the unknown one's id is never given again"
+        );
+        assert_ne!(next, context);
+    }
+}
+
+#[test]
+fn a_submission_answered_without_its_fence_is_not_known_to_have_run() {
     let rig = Rig::venus();
     let (mut gpu, _) = rig.open();
+    let context = context(&mut gpu);
     rig.model().drops_fences = true;
-    let context = gpu.create_context(b"lost", 60).expect("asked");
-    assert_eq!(completed(&mut gpu, 60), Err(DriverError::DeviceFault));
-    rig.model().drops_fences = false;
-    assert_eq!(
-        gpu.submit_3d(context, 0, Stream::EMPTY, 61),
-        Err(DriverError::NotFound)
-    );
-    assert_eq!(gpu.destroy_context(context, 62), Err(DriverError::NotFound));
-    let next = gpu.create_context(b"next", 63).expect("asked");
-    assert_eq!(completed(&mut gpu, 63), Ok(Done::Done));
-    assert_eq!(
-        rig.model
-            .borrow()
-            .contexts
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        [1, 2],
-        "the unknown one's id is never given again"
-    );
-    assert_ne!(next, context);
+    gpu.submit_3d(context, 1, Stream::EMPTY, 2).expect("asked");
+    assert_eq!(completed(&mut gpu, 2), Err(DriverError::DeviceFault));
+}
+
+/// The model's host-visible region, none of it held.
+fn host_visible() -> Arc<Region> {
+    let region = HwResource::memory_region(0x1_0000_0000, REGION, 1);
+    Arc::new(Region::new(SharedMemory::new(region).expect("a region")))
 }
 
 /// A rouse the test needs nothing of: it serves the desk itself.
@@ -642,14 +769,40 @@ impl Rouse for Quiet {
     }
 }
 
-/// What the display end answers `order` with, carried out against the model.
-fn through_desk(gpu: &mut Gpu<'_>, desk: &Desk<u32>, order: Order) -> Answer {
-    assert!(desk.order(order, 0).is_ok());
+/// What the display end answers what waits at `desk` with, carried out against
+/// the model.
+fn served(gpu: &mut Gpu<'_>, desk: &Desk<u32>) -> Answer {
     gpu.serve_desk();
     gpu.poll().expect("answers taken");
     gpu.serve_desk();
+    assert!(desk.has_answers(), "it was put back");
     desk.next_answer().expect("answered").1
 }
+
+fn ordered(gpu: &mut Gpu<'_>, desk: &Desk<u32>, order: Order) -> Answer {
+    assert!(desk.order(order, 0).is_ok());
+    served(gpu, desk)
+}
+
+fn ended(gpu: &mut Gpu<'_>, desk: &Desk<u32>, end: End) -> Answer {
+    desk.end(end, 0);
+    served(gpu, desk)
+}
+
+/// A page of host memory in `context`, made through `desk`.
+fn page(gpu: &mut Gpu<'_>, desk: &Desk<u32>, context: Context) -> Blob {
+    match ordered(gpu, desk, Order::MakeBlob(context, ONE_PAGE)) {
+        Answer::Blob(blob) => blob,
+        _ => panic!("made"),
+    }
+}
+
+const ONE_PAGE: BlobSpec = BlobSpec {
+    blob_id: 0,
+    size: PAGE,
+    mappable: true,
+    shareable: false,
+};
 
 #[test]
 fn a_part_goes_back_only_where_the_device_maps_nothing_into_it() {
@@ -657,49 +810,53 @@ fn a_part_goes_back_only_where_the_device_maps_nothing_into_it() {
     let rig = Rig::venus();
     let (mut gpu, _) = rig.open();
     let desk = Arc::new(Desk::new(Box::new(Quiet)));
-    let region = HwResource::memory_region(0x1_0000_0000, REGION, 1);
-    let shared = Arc::new(Mutex::new(SharedMemory::new(region).expect("a region")));
+    let region = host_visible();
     let counter: Arc<dyn Counter> = Arc::clone(&desk) as Arc<dyn Counter>;
-    gpu.attach_desk(counter, Arc::clone(&shared), &mapper, None)
+    gpu.attach_desk(counter, Arc::clone(&region), &mapper, None)
         .expect("attached");
     let context = context(&mut gpu);
-    let part = || shared.lock().reserve(PAGE).expect("a part");
+    let part = || region.reserve(PAGE).expect("a part");
+    let unmap = |blob, part| {
+        End::Mapping(Mapped {
+            context,
+            blob,
+            part,
+        })
+    };
 
-    let first = blob(&mut gpu, context, 1, true);
-    let Answer::Mapped(lent) = through_desk(&mut gpu, &desk, Order::MapBlob(first, part())) else {
+    let first = page(&mut gpu, &desk, context);
+    let Answer::Mapped(lent) = ordered(&mut gpu, &desk, Order::MapBlob(first, part())) else {
         panic!("mapped");
     };
-    let Answer::Unmapped(lent) = through_desk(&mut gpu, &desk, Order::UnmapBlob(first, lent))
-    else {
+    let Answer::Unmapped(lent) = ended(&mut gpu, &desk, unmap(first, lent)) else {
         panic!("unmapped");
     };
-    assert!(shared.lock().release(lent).is_ok());
+    region.release(lent);
 
     // A map the device refused left nothing mapped.
     rig.model().refuse = Some((MAP_BLOB, ERR_INVALID_PARAMETER));
-    let Answer::Refused(_, Some(lent)) =
-        through_desk(&mut gpu, &desk, Order::MapBlob(first, part()))
+    let Answer::Refused(_, Some(lent)) = ordered(&mut gpu, &desk, Order::MapBlob(first, part()))
     else {
         panic!("a refused map's part goes back");
     };
-    assert!(shared.lock().release(lent).is_ok());
+    region.release(lent);
 
     // An unmap the device refused left the blob mapped.
-    let Answer::Mapped(lent) = through_desk(&mut gpu, &desk, Order::MapBlob(first, part())) else {
+    let Answer::Mapped(lent) = ordered(&mut gpu, &desk, Order::MapBlob(first, part())) else {
         panic!("mapped");
     };
     let held = lent.offset();
     rig.model().refuse = Some((UNMAP_BLOB, ERR_INVALID_PARAMETER));
-    let kept = through_desk(&mut gpu, &desk, Order::UnmapBlob(first, lent));
+    let kept = ended(&mut gpu, &desk, unmap(first, lent));
     assert!(
         matches!(kept, Answer::Refused(_, None)),
         "a refused unmap keeps its part"
     );
 
     // A map answered with what the driver cannot read may have mapped.
-    let doubtful = blob(&mut gpu, context, 1, true);
+    let doubtful = page(&mut gpu, &desk, context);
     rig.model().short_answers = Some((MAP_BLOB, u32::try_from(wire::HEADER_LEN).expect("small")));
-    let unknown = through_desk(&mut gpu, &desk, Order::MapBlob(doubtful, part()));
+    let unknown = ordered(&mut gpu, &desk, Order::MapBlob(doubtful, part()));
     assert!(
         matches!(unknown, Answer::Refused(DriverError::DeviceFault, None)),
         "an unread map keeps its part"
@@ -714,16 +871,159 @@ fn a_part_goes_back_only_where_the_device_maps_nothing_into_it() {
     );
 }
 
+/// An unmap the device has no room for is put back, its window gone already, and
+/// carried out once an answer makes room, no other before it.
+#[test]
+fn an_unmap_waits_at_the_desk_for_the_device_to_have_room() {
+    let mapper = MockRegion::new(1 << 20);
+    let rig = Rig::venus();
+    let (mut gpu, transport) = rig.open();
+    let desk = Arc::new(Desk::new(Box::new(Quiet)));
+    let region = host_visible();
+    let counter: Arc<dyn Counter> = Arc::clone(&desk) as Arc<dyn Counter>;
+    gpu.attach_desk(counter, Arc::clone(&region), &mapper, None)
+        .expect("attached");
+    let Answer::Context(context) = ordered(&mut gpu, &desk, Order::MakeContext) else {
+        panic!("made");
+    };
+    let mut mappings = Vec::new();
+    for _ in 0..2 {
+        let blob = page(&mut gpu, &desk, context);
+        let part = region.reserve(PAGE).expect("a part");
+        let Answer::Mapped(part) = ordered(&mut gpu, &desk, Order::MapBlob(blob, part)) else {
+            panic!("mapped");
+        };
+        mappings.push(Mapped {
+            context,
+            blob,
+            part,
+        });
+    }
+    rig.model().hold_submits = true;
+    while gpu.submit_3d(context, 1, Stream::EMPTY, 0).is_ok() {}
+    for (mapping, then) in mappings.into_iter().zip(1..) {
+        desk.end(End::Mapping(mapping), then);
+    }
+    for _ in 0..3 {
+        gpu.serve_desk();
+        assert_eq!(mapper.mapped(), 1, "the first is out of the driver alone");
+        assert!(!desk.has_answers());
+    }
+    for then in 1..=2 {
+        transport
+            .borrow_mut()
+            .answer_held(wire::CONTROL_QUEUE, 0, answer_done)
+            .expect("held");
+        gpu.poll().expect("answers taken");
+        gpu.serve_desk();
+        gpu.poll().expect("answers taken");
+        gpu.serve_desk();
+        assert!(desk.has_answers(), "carried out in the room made");
+        let Some((left, Answer::Unmapped(_))) = desk.next_answer() else {
+            panic!("unmapped");
+        };
+        assert_eq!(left, then);
+    }
+    assert_eq!(mapper.mapped(), 0);
+}
+
+/// A mapper that gives no window back.
+struct Keeping(MockRegion);
+
+impl MemoryMapper for Keeping {
+    fn map_memory(
+        &self,
+        region: &HwResource,
+        offset: u64,
+        len: usize,
+        caching: RegionCaching,
+    ) -> Result<MemoryWindow, DriverError> {
+        self.0.map_memory(region, offset, len, caching)
+    }
+
+    fn unmap_memory(&self, window: MemoryWindow) -> Result<(), (MemoryWindow, DriverError)> {
+        Err((window, DriverError::Busy))
+    }
+}
+
+/// A part the driver cannot unmap is kept with the blob mapped there, and
+/// whatever the refusal says, nothing waits behind it.
+#[test]
+fn a_part_the_driver_cannot_unmap_is_kept_and_holds_nothing_up() {
+    // Mapped for good, as the window it is asked to take back stays.
+    static MAPPER: LazyLock<Keeping> = LazyLock::new(|| Keeping(MockRegion::new(1 << 20)));
+    let rig = Rig::venus();
+    let (mut gpu, _) = rig.open();
+    let desk = Arc::new(Desk::new(Box::new(Quiet)));
+    let region = host_visible();
+    let counter: Arc<dyn Counter> = Arc::clone(&desk) as Arc<dyn Counter>;
+    gpu.attach_desk(counter, Arc::clone(&region), &*MAPPER, None)
+        .expect("attached");
+    let context = context(&mut gpu);
+    let blob = page(&mut gpu, &desk, context);
+    let part = region.reserve(PAGE).expect("a part");
+    let Answer::Mapped(part) = ordered(&mut gpu, &desk, Order::MapBlob(blob, part)) else {
+        panic!("mapped");
+    };
+    let mapping = Mapped {
+        context,
+        blob,
+        part,
+    };
+    assert!(matches!(
+        ended(&mut gpu, &desk, End::Mapping(mapping)),
+        Answer::Refused(DriverError::Busy, None)
+    ));
+    assert!(matches!(
+        ordered(&mut gpu, &desk, Order::MakeContext),
+        Answer::Context(_)
+    ));
+}
+
+/// What is asked of a context the device is ending is refused then and there.
+/// Regression: it was put back as if the device had no room for it, first in
+/// line, and everything every program asked waited behind it.
+#[test]
+fn what_names_a_context_being_ended_holds_nothing_up() {
+    let mapper = MockRegion::new(1 << 20);
+    let rig = Rig::venus();
+    let (mut gpu, transport) = rig.open();
+    let desk = Arc::new(Desk::new(Box::new(Quiet)));
+    let counter: Arc<dyn Counter> = Arc::clone(&desk) as Arc<dyn Counter>;
+    gpu.attach_desk(counter, host_visible(), &mapper, None)
+        .expect("attached");
+    let Answer::Context(context) = ordered(&mut gpu, &desk, Order::MakeContext) else {
+        panic!("made");
+    };
+    transport.borrow_mut().set_synchronous_notify(false);
+    desk.end(End::Context(context), 1);
+    assert!(desk.order(Order::MakeBlob(context, ONE_PAGE), 2).is_ok());
+    assert!(desk.order(Order::MakeContext, 3).is_ok());
+    gpu.serve_desk();
+    assert!(
+        desk.has_answers(),
+        "put back instead, as if for want of room"
+    );
+    assert!(matches!(
+        desk.next_answer(),
+        Some((2, Answer::Refused(DriverError::NotFound, None)))
+    ));
+    assert_eq!(
+        transport.borrow_mut().drain_queue(wire::CONTROL_QUEUE),
+        Ok(2),
+        "the end, and another program's context behind it"
+    );
+}
+
 #[test]
 fn a_3d_answer_a_display_wait_takes_is_handed_to_the_desk_before_the_loop_parks() {
     let mapper = MockRegion::new(1 << 20);
     let rig = Rig::venus();
     let (mut gpu, transport) = rig.open();
     let desk = Arc::new(Desk::new(Box::new(Quiet)));
-    let region = HwResource::memory_region(0x1_0000_0000, REGION, 1);
-    let shared = Arc::new(Mutex::new(SharedMemory::new(region).expect("a region")));
+    let region = host_visible();
     let counter: Arc<dyn Counter> = Arc::clone(&desk) as Arc<dyn Counter>;
-    gpu.attach_desk(counter, shared, &mapper, None)
+    gpu.attach_desk(counter, region, &mapper, None)
         .expect("attached");
     let context = context(&mut gpu);
     // The device answers on its interrupt from here on, as QEMU's 3D one does.
@@ -749,4 +1049,47 @@ fn a_3d_answer_a_display_wait_takes_is_handed_to_the_desk_before_the_loop_parks(
         "nothing else rouses the loop for an answer its wait took"
     );
     assert!(matches!(desk.next_answer(), Some((0, Answer::Done))));
+}
+
+#[test]
+fn a_3d_answer_whose_interrupt_a_late_cursor_command_took_reaches_the_desk() {
+    let mapper = MockRegion::new(1 << 20);
+    let rig = Rig::venus();
+    let (mut gpu, transport) = rig.open();
+    let desk = Arc::new(Desk::new(Box::new(Quiet)));
+    let region = host_visible();
+    let counter: Arc<dyn Counter> = Arc::clone(&desk) as Arc<dyn Counter>;
+    gpu.attach_desk(counter, region, &mapper, None)
+        .expect("attached");
+    let context = context(&mut gpu);
+    let image = gpu.alloc_buffer(1, 1).expect("a pointer image");
+    gpu.set_cursor(image.id, 0, 0).expect("shown");
+    transport.borrow_mut().set_synchronous_notify(false);
+    rig.host.script_waits([MockWait::Silent]);
+    assert_eq!(
+        gpu.move_cursor(4, 4),
+        Err(DriverError::DeviceOffline),
+        "the device answers it late"
+    );
+    rig.model().hold_submits = true;
+    let submit = Order::Submit {
+        context,
+        ring: 0,
+        payload: Payload::new(),
+    };
+    assert!(desk.order(submit, 0).is_ok());
+    gpu.serve_desk();
+    for queue in [wire::CONTROL_QUEUE, wire::CURSOR_QUEUE] {
+        assert_eq!(transport.borrow_mut().drain_queue(queue), Ok(1));
+    }
+    // The submission's answer lands as the cursor command's clears the line.
+    transport.borrow_mut().before_next_ack(Box::new(|device| {
+        device.before_next_ack(Box::new(|device| {
+            device
+                .answer_held(wire::CONTROL_QUEUE, 0, answer_done)
+                .expect("held");
+        }));
+    }));
+    gpu.service_events().expect("serviced");
+    assert!(desk.has_answers());
 }

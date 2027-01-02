@@ -15,7 +15,7 @@ use super::{admit, Refusal};
 use crate::program::{ComputeForm, Form, Program, Setting, Uniform};
 use crate::qpu::{
     AddOp, Alu, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic, MulOp, Mux,
-    Push, ReadB, Rotation, Signals, Slot, Update,
+    Pack, Push, ReadB, Rotation, Signals, Slot, Update,
 };
 
 /// A workgroup's invocations, and whether it shares its batch with no other.
@@ -67,7 +67,7 @@ fn rotating(dest: Dest, from: Mux, by: Rotation) -> Alu {
         mul: Slot {
             op: MulOp::Mov,
             dest: Some(dest),
-            pack: crate::qpu::Pack::None,
+            pack: Pack::None,
             a: Some(Input::from(from)),
             b: None,
         },
@@ -582,7 +582,13 @@ fn a_vertex_s_row_crosses_nothing_until_the_lanes_given_none_are_written_over() 
 #[test]
 fn a_pixel_s_place_crosses_nothing_until_the_lanes_given_none_are_written_over() {
     let told = uncovered(Push::Z, Update::None);
-    for place in [AddOp::FxCd, AddOp::FyCd, AddOp::Revf] {
+    for place in [
+        AddOp::FxCd,
+        AddOp::FyCd,
+        AddOp::XCd,
+        AddOp::YCd,
+        AddOp::Revf,
+    ] {
         let given = |dest| op(place, Some(dest), None, None);
         let verdict = |run: &[Instruction]| fragments(&shaded(run), Vec::new());
         assert_eq!(
@@ -602,10 +608,11 @@ fn a_pixel_s_place_crosses_nothing_until_the_lanes_given_none_are_written_over()
     }
 }
 
-/// A mask of samples taken from another lane covers what this one was never
-/// given, and a flag of the coverage says nothing of it once that is narrowed.
+/// A mask of samples taken from another lane covers what this one was never given; and
+/// a flag of the coverage tells which lanes are given what they hold until that is
+/// narrowed.
 #[test]
-fn a_coverage_is_its_own_lane_s_and_its_flags_the_coverage_s_as_it_stands() {
+fn a_coverage_is_its_own_lane_s_and_its_flag_tells_of_it_until_it_is_narrowed() {
     let covered = op(AddOp::Msf, Some(R1), None, None);
     let narrow = |to| op(AddOp::SetMsf, NOWHERE, Some(Operand::Acc(to)), None);
     let verdict = |run: &[Instruction], read: usize| {
@@ -632,7 +639,6 @@ fn a_coverage_is_its_own_lane_s_and_its_flags_the_coverage_s_as_it_stands() {
         verdict(&[covered, spread, narrow(Mux::R5)], 0),
         Err(Refusal::Coverage(2))
     );
-    // The lanes covering something before a narrowing are not those after.
     let told = uncovered(Push::Z, Update::None);
     let none = op(AddOp::SetMsf, NOWHERE, Some(Operand::Imm(0)), None);
     let deep = |between| {
@@ -650,5 +656,210 @@ fn a_coverage_is_its_own_lane_s_and_its_flags_the_coverage_s_as_it_stands() {
         )
     };
     assert_eq!(deep(nop()), Ok(()), "a fragment's depth");
-    assert_eq!(deep(none), Err(Refusal::Crossing(6)));
+    assert_eq!(deep(none), Err(Refusal::Crossing(6)), "discarded since");
+    // Discarded by the very instruction that keeps what the rest hold.
+    let (Instruction::Alu(mut both), Instruction::Alu(kept)) = (none, chosen(2, Cond::IfNa)) else {
+        panic!("two operations");
+    };
+    (both.mul, both.raddr_a, both.cond) = (kept.mul, kept.raddr_a, kept.cond);
+    let run = [
+        uniform(5),
+        held(5),
+        told,
+        Instruction::Alu(both),
+        nop(),
+        rotated(),
+    ];
+    assert_eq!(verdict(&run, 1), Ok(()));
+    // One pushed of another lane's coverage tells nothing of this one.
+    let (acc, six) = (Some(Operand::Acc(Mux::R2)), Some(Dest::Reg(rf(6))));
+    let another = op(AddOp::Or, six, acc, acc);
+    let mut run = vec![uniform(5), covered, nop(), rotated(), another, test(6)];
+    run.extend([held(5), chosen(2, Cond::IfNa), nop(), rotated()]);
+    assert_eq!(verdict(&run, 1), Err(Refusal::Crossing(9)));
+}
+
+/// A lane is asked for of the TMU by what it covers as an access is issued, so one
+/// narrowed to nothing since a flag told of it holds what the TMU last held for another
+/// context. Regression: the flag was believed, and a neighbour took that lane's word.
+#[test]
+fn a_lane_narrowed_to_nothing_takes_no_word_the_flag_before_answers_for() {
+    let address = mov(magic(Magic::Tmua), 5, Cond::Always);
+    let returned = sig(Signals::LDTMU, Some(Dest::Reg(rf(6))));
+    let covered = op(AddOp::Msf, Some(R2), None, None);
+    let lanes = op(AddOp::Eidx, Some(Dest::Magic(Magic::R3)), None, None);
+    // The first lane's number is nought, so it covers nothing from here on.
+    let (two, three) = (Some(Operand::Acc(Mux::R2)), Some(Operand::Acc(Mux::R3)));
+    let fewer = op(AddOp::And, Some(R2), two, three);
+    let narrowed = op(AddOp::SetMsf, NOWHERE, two, None);
+    let told = uncovered(Push::Z, Update::None);
+    let verdict = |middle: &[Instruction]| {
+        let mut run = vec![uniform(5), held(5), covered, lanes];
+        run.extend_from_slice(middle);
+        run.extend([address, returned, chosen(6, Cond::IfNa), nop(), rotated()]);
+        fragments(&shaded(&run), vec![Uniform::Constant(0)])
+    };
+    assert_eq!(verdict(&[told]), Ok(()));
+    assert_eq!(
+        verdict(&[told, fewer, narrowed]),
+        Err(Refusal::Crossing(11))
+    );
+    assert_eq!(verdict(&[fewer, narrowed, told]), Ok(()), "told since");
+}
+
+/// `umul24` adds what the last `multop` left, in the lanes that ran it: under a condition
+/// the rest keep what an earlier one, or another context's, left there.
+#[test]
+fn a_multop_is_run_by_every_lane() {
+    let (five, nowhere) = (Some(Dest::Reg(rf(5))), Dest::Magic(Magic::Nop));
+    let product = |op, dest, a: u8, cond| {
+        let Instruction::Alu(mut alu) = multiply(op, a) else {
+            panic!("a product");
+        };
+        (alu.mul.dest, alu.cond) = (
+            Some(dest),
+            CondField::Flags(Flags {
+                mul_cond: cond,
+                ..Flags::NONE
+            }),
+        );
+        Instruction::Alu(alu)
+    };
+    let of = |cond| {
+        let run = [
+            sig(Signals::LDUNIFRF, five),
+            test(5),
+            product(MulOp::MultOp, nowhere, 5, Cond::Always),
+            product(MulOp::MultOp, nowhere, 0, cond),
+            product(MulOp::UMul24, R1, 5, Cond::Always),
+            nop(),
+            rotated(),
+        ];
+        verdict(PART, &run)
+    };
+    assert_eq!(of(Cond::IfNa), Err(Refusal::Operation(3)));
+    assert_eq!(
+        of(Cond::Always),
+        Err(Refusal::Crossing(6)),
+        "a lane never started's"
+    );
+}
+
+/// An SFU's result lands over what the instruction after writes in its register, so
+/// nothing is written there then; nor is one made by some lanes alone.
+#[test]
+fn nothing_is_written_where_an_sfu_s_result_is_yet_to_land() {
+    let result = |cond| {
+        let Instruction::Alu(mut alu) = op(
+            AddOp::Recip,
+            Some(Dest::Reg(rf(5))),
+            Some(Operand::Rf(0)),
+            None,
+        ) else {
+            panic!("an operation");
+        };
+        alu.cond = CondField::Flags(Flags {
+            add_cond: cond,
+            ..Flags::NONE
+        });
+        Instruction::Alu(alu)
+    };
+    let run = |cond, between: &[Instruction], write: Instruction| {
+        let mut run = vec![uniform(6), test(6), result(cond)];
+        run.extend_from_slice(between);
+        run.extend([write, nop(), held(5), nop(), rotated()]);
+        verdict(PART, &run)
+    };
+    let over = mov(Dest::Reg(rf(5)), 6, Cond::Always);
+    assert_eq!(
+        run(Cond::Always, &[], over),
+        Err(Refusal::Sequence(3)),
+        "the move"
+    );
+    assert_eq!(
+        run(Cond::Always, &[], uniform(5)),
+        Err(Refusal::Sequence(3)),
+        "the load"
+    );
+    assert_eq!(run(Cond::Always, &[nop()], over), Ok(()), "landed");
+    let beside = mov(Dest::Reg(rf(7)), 6, Cond::Always);
+    assert_eq!(
+        run(Cond::Always, &[], beside),
+        Err(Refusal::Crossing(7)),
+        "another register's write leaves it"
+    );
+    assert_eq!(run(Cond::IfA, &[nop()], over), Err(Refusal::Operation(2)));
+    // Landed by the way round, and not by the branch taken straight after it.
+    let round = |way: &[Instruction]| {
+        let by = i32::try_from(way.len()).expect("few");
+        let mut run = vec![uniform(6), test(6), branch(BranchCond::AnyA, by)];
+        run.extend([nop(), nop(), result(Cond::Always)]);
+        run.extend_from_slice(way);
+        run.push(over);
+        verdict_of(FULL, &run, true, vec![Uniform::Constant(0); 2])
+    };
+    assert_eq!(round(&[nop()]), Err(Refusal::Sequence(7)));
+}
+
+/// Nothing says which of an instruction's two writes of one place lands last, so none
+/// makes two: of a register, an accumulator, or `r5`, which a uniform's load writes unsaid.
+#[test]
+fn an_instruction_writes_a_place_once() {
+    let signalled = |inst: Instruction, signal, dest: Option<Dest>| {
+        let Instruction::Alu(mut alu) = inst else {
+            panic!("an operation");
+        };
+        alu.signals = signal;
+        if let Some(dest) = dest {
+            alu.cond = CondField::SignalDest(dest);
+        }
+        Instruction::Alu(alu)
+    };
+    let moved = |dest| mov(dest, 0, Cond::Always);
+    let both = |dest: Dest| {
+        let Instruction::Alu(mut alu) = moved(dest) else {
+            panic!("an operation");
+        };
+        alu.add = Slot {
+            op: AddOp::Eidx,
+            dest: Some(dest),
+            pack: Pack::None,
+            a: None,
+            b: None,
+        };
+        Instruction::Alu(alu)
+    };
+    let (five, six) = (Dest::Reg(rf(5)), Dest::Reg(rf(6)));
+    for (name, inst, ok) in [
+        (
+            "two registers",
+            signalled(moved(five), Signals::LDUNIFRF, Some(six)),
+            true,
+        ),
+        (
+            "one",
+            signalled(moved(five), Signals::LDUNIFRF, Some(five)),
+            false,
+        ),
+        ("one by both ALUs", both(five), false),
+        ("one accumulator", both(R1), false),
+        ("nothing twice", both(Dest::Magic(Magic::Nop)), true),
+        (
+            "another beside r5",
+            signalled(moved(R1), Signals::LDUNIF, None),
+            true,
+        ),
+        (
+            "r5 spread as it is loaded",
+            signalled(moved(SPREAD), Signals::LDUNIF, None),
+            false,
+        ),
+    ] {
+        let expected = if ok {
+            Ok(())
+        } else {
+            Err(Refusal::Operation(0))
+        };
+        assert_eq!(verdict(FULL, &[inst]), expected, "{name}");
+    }
 }

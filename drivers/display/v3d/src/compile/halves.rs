@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use super::mach::{Loc, MBlock, MInst, Op, Src};
+use super::mach::{readers, writers, Loc, MBlock, MInst, Op, Src};
 use super::select::{TempInfo, Value};
 use super::{filled, imm, push, Refusal};
 use crate::qpu::{AddOp, Cond, MulOp, Pack, SmallImm, Unpack};
@@ -72,31 +72,11 @@ fn rounding(inst: &MInst) -> Option<(u32, u32)> {
     }
 }
 
-/// How often each of `temps` temporaries is written, and read.
-fn counts(blocks: &[MBlock], temps: usize) -> Result<(Vec<u32>, Vec<u32>), Refusal> {
-    let mut written = filled(temps, 0u32)?;
-    let mut read = filled(temps, 0u32)?;
-    let count = |list: &mut Vec<u32>, loc| match loc {
-        Loc::Temp(t) => match list.get_mut(t as usize) {
-            Some(slot) => {
-                *slot = slot.saturating_add(1);
-                Ok(())
-            }
-            None => Err(Refusal::Malformed),
-        },
-        _ => Ok(()),
-    };
-    for inst in blocks.iter().flat_map(|block| &block.insts) {
-        inst.reads().try_for_each(|loc| count(&mut read, loc))?;
-        inst.dst.map_or(Ok(()), |loc| count(&mut written, loc))?;
-    }
-    Ok((written, read))
-}
-
 /// Each half in `blocks` rounded where it is computed, where nothing else reads
 /// what is rounded.
 pub(super) fn round_in_place(blocks: &mut [MBlock], temps: &[TempInfo]) -> Result<(), Refusal> {
-    let (written, read) = counts(blocks, temps.len())?;
+    let written = writers(blocks, temps.len())?;
+    let read = readers(blocks, temps.len())?;
     let times = |list: &[u32], t: u32| list.get(t as usize).copied().unwrap_or(0);
     // Where in the block being gone through each temporary is written.
     let mut place = filled(temps.len(), (NONE, NONE))?;

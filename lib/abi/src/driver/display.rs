@@ -1080,7 +1080,9 @@ pub trait Display {
     ///   its size.
     /// * [`DriverError::NotFound`] for an id this driver did not allocate.
     /// * [`DriverError::LengthOutOfRange`] for a malformed damage list.
-    /// * [`DriverError::Busy`] while a queued present has not latched.
+    /// * [`DriverError::Busy`] while a queued present has not latched, or where
+    ///   the device answers but is behind.
+    /// * [`DriverError::DeviceOffline`] where the device did not answer in time.
     /// * [`DriverError::OutOfMemory`] when memory the present needs cannot be
     ///   had.
     /// * [`DriverError::DeviceFault`] if the device refused it.

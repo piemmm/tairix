@@ -4,7 +4,7 @@ wintersun — percorrere un mondo generato proceduralmente
 
 ## SYNOPSIS
 
-`wintersun [--seed SEED | --reference-scene]`
+`wintersun [--seed SEED | --reference-scene | --time]`
 
 ## DESCRIPTION
 
@@ -58,8 +58,10 @@ di altro lavoro sulla macchina non costa nulla e una finestra più grande non
 lo porta al minimo, e non disegna mai le figure troppo piccole per essere
 leggibili.
 
-Una finestra più grande di quanto il renderer software possa riempire è
-disegnata al massimo a 2560×1440 e ingrandita fino alla finestra.
+Se la macchina ha una GPU in grado di disegnare il gioco, lo disegna la GPU,
+alla piena risoluzione della finestra. Altrimenti lo disegna il processore, e
+una finestra più grande di 2560×1440 è disegnata al massimo a quella dimensione
+e poi ingrandita.
 
 ## OPTIONS
 
@@ -69,11 +71,20 @@ disegnata al massimo a 2560×1440 e ingrandita fino alla finestra.
   seme nuovo e lo riporta sul flusso di informazioni standard, il descrittore 3,
   così che lo stesso mondo possa essere riaperto. Non insieme a
   `--reference-scene`, che è un unico mondo fisso.
-- `--reference-scene` — disegnare la scena di riferimento fissa e tenerla
-  ferma: un solo mondo, gli stessi personaggi e lo stesso istante, identici su
-  ogni macchina, così che un'immagine della finestra possa essere confrontata
-  con una disegnata altrove. `F11` ed `Esc` cambiano ancora le dimensioni
-  della finestra; nient'altro si muove.
+- `--reference-scene` — disegnare la scena di riferimento fissa e tenerla ferma:
+  un solo mondo, gli stessi personaggi e lo stesso istante su ogni macchina,
+  così che un'immagine della finestra possa essere confrontata con una disegnata
+  altrove. Due immagini disegnate dal processore sono identiche; una disegnata
+  da una GPU differisce leggermente lungo i contorni. `F11` ed `Esc` cambiano
+  ancora le dimensioni della finestra; nient'altro si muove.
+- `--time` — senza aprire alcuna finestra, misurare quanto tempo richiede il
+  disegno di un fotogramma della scena di riferimento: con ogni GPU in grado di
+  disegnarla, poi con il processore, a 1280×720 e a 1920×1080, nella veduta con
+  cui si apre il gioco e in una rasoterra, fin dove arriva lo sguardo. Per ogni
+  misura il gioco stampa la mediana dei tempi per fotogramma e il più lungo, e
+  li scrive anche nel registro di sistema, da cui si può copiare il risultato.
+  Nessun tempo è sbagliato: servono a confrontare una macchina con un'altra. Non
+  insieme a `--seed` o `--reference-scene`.
 
 ## EXIT STATUS
 

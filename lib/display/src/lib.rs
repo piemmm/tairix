@@ -21,8 +21,9 @@
 //! The crate also hosts [`framebuffer::Framebuffer`] — the generic
 //! linear-surface engine — [`winframe`], the pixel/byte boundary of a
 //! **window** frame, which is the scan-out path's channel-order decision and
-//! so is defined beside it, and [`sleep::DisplaySleep`], how a presenter
-//! switches its display off for energy and wakes it again.
+//! so is defined beside it, [`sleep::DisplaySleep`], how a presenter
+//! switches its display off for energy and wakes it again, and
+//! [`retry::Retry`], when it asks one again whose device was late.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -36,6 +37,7 @@ pub mod framebuffer;
 pub mod memory;
 pub mod presenter;
 pub mod region;
+pub mod retry;
 #[cfg(feature = "rt")]
 pub mod rt;
 pub mod scanout;
@@ -58,6 +60,7 @@ pub use memory::{
 };
 pub use presenter::{Base, BaseFrame, CursorPlane, DrawInPlace, LayerPresenter, Presenter};
 pub use region::{FrameRegion, SharedFrame, ShmMapper};
+pub use retry::{Retry, RETRY_WITHIN_NS};
 #[cfg(feature = "rt")]
 pub use rt::{
     called_to_the_screen, establish_display, FramesRefused, RtBufferMapper, RtBufferMemory,
@@ -89,7 +92,8 @@ use tairix_abi::{DriverError, Errno};
 /// distinct "you lost the seat" signal a compositor tears down on;
 /// [`Errno::SeatNotOwner`] and every other authority refusal surface as
 /// `PermissionDenied`, exactly as the kernel-side present gate reports
-/// them). Conditions with no driver-level equivalent fail closed as
+/// them), and a device that did not answer is told from one that failed.
+/// Conditions with no driver-level equivalent fail closed as
 /// `DeviceFault`: the remote display is the device, and an
 /// uninterpretable refusal from it must read as "unhealthy", never as
 /// success.
@@ -111,6 +115,7 @@ pub fn driver_error_from_errno(err: Errno) -> DriverError {
         Errno::NoSpace => DriverError::NoSpace,
         Errno::SeatRevoked => DriverError::SeatRevoked,
         Errno::EndpointStalled => DriverError::EndpointStalled,
+        Errno::DeviceOffline => DriverError::DeviceOffline,
         Errno::Stale => DriverError::Stale,
         // `Errno::DeviceFault` maps to itself; every other condition has
         // no driver-level equivalent and fails closed as a fault too.

@@ -5,7 +5,8 @@
 use alloc::vec::Vec;
 
 use tairix_geometry::{Rect, Scale};
-use tairix_raster::{Canvas, Occlusion, ScanScratch};
+use tairix_raster::surface::Piece;
+use tairix_raster::{Canvas, Occlusion, Region, ScanScratch};
 use tairix_raster::{Color, Surface};
 use tairix_util::mathf;
 
@@ -135,6 +136,25 @@ impl Canvas for Recorder {
         _: &mut ScanScratch,
     ) {
         unreachable!("nothing stands in front of the ranges");
+    }
+
+    fn fill_interior_subpixel(
+        &mut self,
+        _: &[&[(i32, i32)]],
+        _: Region,
+        _: Color,
+        _: &[Occlusion<'_>],
+        _: &mut ScanScratch,
+    ) {
+        unreachable!("the ranges lay nothing beneath them");
+    }
+
+    fn fill_pieces_subpixel<const N: usize>(
+        &mut self,
+        _: [Piece<'_>; N],
+        _: &mut [ScanScratch; N],
+    ) {
+        unreachable!("the ranges fill each shape on its own");
     }
 }
 

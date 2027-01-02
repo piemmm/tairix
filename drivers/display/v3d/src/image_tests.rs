@@ -107,6 +107,31 @@ fn an_image_is_placed_zeroed_over_what_it_spans() {
         .all(|&b| b == 0xa5));
 }
 
+/// An image no pass keeps is placed within its memory as any other is, past it refused, and
+/// what its memory held is left.
+#[test]
+fn an_image_no_pass_keeps_is_placed_within_its_memory_and_zeroed_nowhere() {
+    let (backend, context) = backend();
+    let desc = ImageDesc {
+        mip_levels: 1,
+        array_layers: 1,
+        usage: ImageUsage::COLOR_ATTACHMENT.with(ImageUsage::TRANSIENT),
+        ..cube_array(100)
+    };
+    let (image, requirements) = backend.image(&context, &desc).expect("an image");
+    let size = requirements.size + PAGE;
+    let memory = filled(&backend, &context, size, 0x5a);
+    for past in [2 * PAGE, size, u64::MAX - PAGE + 1] {
+        let refused = backend.place(&image, &memory, past);
+        assert_eq!(refused, Err(Error::OutOfRange), "{past:#x}");
+    }
+    backend
+        .place(&image, &memory, PAGE)
+        .expect("placed at the end");
+    let held = bytes(&backend, &memory, 0, size);
+    assert!(held.iter().all(|&b| b == 0x5a));
+}
+
 /// An image is placed once, within its memory: a second placement, or one
 /// past the memory, is refused and zeroes nothing.
 #[test]

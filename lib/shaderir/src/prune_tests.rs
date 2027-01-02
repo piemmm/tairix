@@ -4,8 +4,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use tairix_spirv::write::{Flat, Real, Shader as Stage};
+
 use super::*;
-use crate::ir::{Fixed, Named, Op2};
+use crate::ir::{Fixed, Image, Named, Op2};
 use crate::lower::tests::{insts, located, lowered};
 
 const POSITION: Carries = Carries::Fixed(Fixed::Position);
@@ -60,20 +62,14 @@ OpFunctionEnd
 }
 
 /// `text`'s `main` with the outputs `keep` asks for kept: every word live in
-/// it written by all that wrote it before.
+/// it written by all that wrote it before, and nothing it keeps reading any
+/// other.
 fn kept(text: &str, keep: impl FnMut(Carries) -> bool) -> Shader {
     let mut shader = lowered(text, "main").expect("lowered");
-    let before = Written::of(&mut shader);
+    let before = Written::of(&shader);
     shader.keep_outputs(keep).expect("cut");
-    let after = Written::of(&mut shader);
-    let mut chains = shader.steps.clone();
-    let mut images = shader.images.clone();
-    let parts = Parts {
-        steps: &mut chains,
-        images: &mut images,
-        plans: &shader.plans,
-    };
-    let live = Live::of(&shader, parts).expect("walked").expect("bounded");
+    let after = Written::of(&shader);
+    let live = Live::of(&shader).expect("walked").expect("bounded");
     for (bits, before, after) in [
         (&live.registers, &before.registers, &after.registers),
         (&live.held, &before.held, &after.held),
@@ -82,7 +78,36 @@ fn kept(text: &str, keep: impl FnMut(Carries) -> bool) -> Shader {
             assert_eq!(before.get(&word), after.get(&word), "live word {word}");
         }
     }
+    let read = |reg: Reg, words: u32| {
+        for word in 0..if reg.is_constant() { 0 } else { words } {
+            let word = virtual_word(reg.at(word)).expect("virtual") as usize;
+            assert_eq!(live.registers.get(word), Some(true), "word {word} read");
+        }
+    };
+    for inst in insts(&shader) {
+        inst.names(shader.beside(), &mut |reg, named| {
+            read(reg, if named.written { 0 } else { named.words });
+        });
+    }
+    for copy in copies(&shader) {
+        read(copy.from, copy.words);
+    }
     shader
+}
+
+/// The copies of every edge of `shader`.
+fn copies(shader: &Shader) -> impl Iterator<Item = &Move<Reg>> {
+    let edges = shader.blocks.iter().flat_map(|block| block.term.edges());
+    edges.flat_map(|edge| &edge.copies)
+}
+
+/// Each run of held words `shader`'s loads, or its stores, move through constant
+/// pointers.
+fn moves(shader: &Shader, stores: bool) -> Vec<Range<u32>> {
+    let moving = insts(shader).filter(|inst| matches!(inst, Inst::Store { .. }) == stores);
+    moving
+        .filter_map(|inst| shader.moved(inst).expect("lowered"))
+        .collect()
 }
 
 /// How many instructions, copies and ports write each register's and each
@@ -93,7 +118,7 @@ struct Written {
 }
 
 impl Written {
-    fn of(shader: &mut Shader) -> Self {
+    fn of(shader: &Shader) -> Self {
         let mut held = BTreeMap::new();
         let mut count = |words: Range<u32>| {
             for word in words {
@@ -126,16 +151,17 @@ impl Written {
                 }
             }
         };
-        let mut parts = Parts {
-            steps: &mut shader.steps,
-            images: &mut shader.images,
-            plans: &shader.plans,
-        };
-        for block in &mut shader.blocks {
-            for inst in &mut block.insts {
-                inst.visit(&mut parts, &mut |reg, named| note(*reg, named));
+        for block in &shader.blocks {
+            for inst in &block.insts {
+                inst.names(shader.beside(), &mut note);
             }
-            block.term.visit(&mut |reg, named| note(*reg, named));
+        }
+        for copy in copies(shader) {
+            let named = Named {
+                words: copy.words,
+                written: true,
+            };
+            note(copy.to, named);
         }
         Self { registers, held }
     }
@@ -211,7 +237,9 @@ fn an_output_is_kept_component_by_component() {
             (located(2, 1, 0), 1),
         ]
     );
-    assert_eq!(count(&shader, |inst| matches!(inst, Inst::Store { .. })), 2);
+    let [first, second, third] = [0, 1, 2].map(|at| shader.outputs[at]);
+    let stored = [first, second, third].map(|port| port.first..port.first + port.words);
+    assert_eq!(moves(&shader, true), stored);
     // Location 1 multiplies whole vectors, so each it reads is read whole.
     assert_eq!(
         carried(&shader.inputs),
@@ -258,6 +286,60 @@ OpReturn";
         [(located(2, 2, 0), 1)],
         "the one component its shuffles carry there"
     );
+}
+
+/// What moves words moves those that are read and no more: a copy, a store, a load
+/// and what an edge carries, each parted where a word between them is not.
+#[test]
+fn only_the_words_read_are_moved() {
+    let decls = "%fn_v4 = OpTypePointer Function %v4float
+%v2v4 = OpTypeMatrix %v4float 2";
+    let body = "%local = OpVariable %fn_v4 Function
+%p = OpLoad %v4float %in0
+%c = OpLoad %v4float %in1
+%pair = OpCompositeConstruct %v2v4 %p %c
+%x = OpCompositeExtract %float %p 0
+%b = OpFOrdLessThan %bool %x %fone
+OpSelectionMerge %met None
+OpBranchConditional %b %one_way %met
+%one_way = OpLabel
+OpBranch %met
+%met = OpLabel
+%either = OpPhi %v4float %p %entry %c %one_way
+OpStore %local %either
+%back = OpLoad %v4float %local
+%made = OpCompositeConstruct %v2v4 %back %back
+%of = OpCompositeExtract %v4float %made 1
+OpStore %out1 %of
+OpReturn";
+    let text = vertex(decls, body);
+    let wanted = [located(1, 0, 0), located(1, 2, 0), located(1, 3, 0)];
+    let shader = kept(&text, |carries| wanted.contains(&carries));
+    let parted = |words: &[Range<u32>]| {
+        let base = words[0].start;
+        let from = words.iter().map(|run| run.start - base..run.end - base);
+        from.collect::<Vec<_>>()
+    };
+    let read = [0..1, 2..4];
+    for stores in [false, true] {
+        let moved = moves(&shader, stores);
+        let (pairs, rest) = moved.as_chunks::<2>();
+        assert!(!pairs.is_empty() && rest.is_empty());
+        for pair in pairs {
+            assert_eq!(parted(pair), read, "stores: {stores}");
+        }
+    }
+    let inputs = [0, 1].map(|at| [located(at, 0, 0), located(at, 2, 0)]);
+    let inputs = inputs.concat().into_iter().zip([1, 2, 1, 2]);
+    assert!(carried(&shader.inputs).into_iter().eq(inputs));
+    let carried: Vec<u32> = copies(&shader).map(|copy| copy.words).collect();
+    assert_eq!(carried, [1, 2, 1, 2]);
+    let copied = insts(&shader).filter_map(|inst| match inst {
+        Inst::Copy { words, .. } => Some(*words),
+        _ => None,
+    });
+    let copied: Vec<u32> = copied.collect();
+    assert!(!copied.is_empty() && copied.chunks(2).all(|words| words == [1, 2]));
 }
 
 /// A variable indexed as it is loaded keeps every store to it, and what each
@@ -429,4 +511,137 @@ fn a_value_is_followed_through_every_variable_it_passes() {
         count(&placed, |inst| matches!(inst, Inst::Store { .. })),
         LINKS + 2
     );
+}
+
+/// `text` with binding `name` among what its stage reaches, and `decorations` among its own.
+fn bound(name: &str, decorations: &str, text: &str) -> String {
+    let first = "%void = OpTypeVoid";
+    let binding = format!("OpDecorate {name} DescriptorSet 0\nOpDecorate {name} Binding 0");
+    text.replacen(first, &format!("{decorations}\n{binding}\n{first}"), 1)
+        .replacen("\"main\"", &format!("\"main\" {name}"), 1)
+}
+
+/// The images of a stage that samples twice at its input, the second result kept whole and
+/// of the first one channel alone: what `position` keeps reads that.
+fn sampled(decorations: &str, keep: impl FnMut(Carries) -> bool) -> Vec<Image> {
+    let decls = "%image_t = OpTypeImage %float 2D 0 0 0 1 Unknown
+%si_t = OpTypeSampledImage %image_t
+%si_ptr = OpTypePointer UniformConstant %si_t
+%image = OpVariable %si_ptr UniformConstant";
+    let body = "%at = OpLoad %v4float %in0
+%place = OpVectorShuffle %v2float %at %at 0 1
+%other = OpVectorShuffle %v2float %at %at 2 3
+%si = OpLoad %si_t %image
+%first = OpImageSampleExplicitLod %v4float %si %place Lod %fzero
+%second = OpImageSampleExplicitLod %v4float %si %other Lod %fzero
+%green = OpCompositeExtract %float %first 1
+%greens = OpCompositeConstruct %v4float %green %green %green %green
+OpStore %position %greens
+OpStore %out1 %second
+OpReturn";
+    let shader = kept(&bound("%image", decorations, &vertex(decls, body)), keep);
+    let images = insts(&shader).filter_map(|inst| match *inst {
+        Inst::Image(at) => Some(shader.images[at as usize]),
+        _ => None,
+    });
+    images.collect()
+}
+
+/// An image is told which of its result's words anything left reads.
+#[test]
+fn an_image_is_told_which_of_its_words_are_read() {
+    let wanted = |images: &[Image]| images.iter().map(|image| image.wanted).collect::<Vec<u8>>();
+    assert_eq!(wanted(&sampled("", |_| true)), [0b0010, 0b1111]);
+    assert_eq!(
+        wanted(&sampled("", |carries| carries == POSITION)),
+        [0b0010]
+    );
+}
+
+/// A result said to need no more than a half's bits is, and no other.
+#[test]
+fn an_image_is_told_where_halves_hold_its_result() {
+    let images = sampled("OpDecorate %first RelaxedPrecision", |_| true);
+    let halves: Vec<bool> = images.iter().map(|image| image.halves).collect();
+    assert_eq!(halves, [true, false]);
+}
+
+/// So is a texture a stage is written to read by halves, and a comparison of four depths, which
+/// answers ones and noughts.
+#[test]
+fn a_texture_read_by_halves_is_written_so() {
+    let mut stage = Stage::fragment();
+    let place = stage.input::<Real, 2>(0);
+    let colour = stage.output::<Real, 4>(0);
+    let whole = stage.texture::<Flat>(0);
+    let rounded = stage.texture::<Flat>(1).by_halves();
+    let depths = stage.depths(2);
+    let module = stage.main(|s| {
+        let place = s.read(place);
+        let sum = s.sample(whole, place) + s.sample(rounded, place);
+        s.write(colour, sum * s.compare_four(depths, place, place.x()));
+    });
+    let admitted = module.expect("written");
+    let specialized = admitted.specialize(&[]).expect("specialized");
+    let point = &admitted.entry_points()[0];
+    let shader = crate::lower(
+        &admitted,
+        point,
+        &specialized,
+        [1; 3],
+        crate::Lanes::ManyWorkgroups,
+    );
+    let shader = shader.expect("lowered");
+    let mut halves: Vec<(u32, bool)> = insts(&shader)
+        .filter_map(|inst| match *inst {
+            Inst::Image(at) => Some(&shader.images[at as usize]),
+            _ => None,
+        })
+        .map(|image| (image.binding, image.halves))
+        .collect();
+    halves.sort_unstable();
+    assert_eq!(halves, [(0, false), (1, true), (2, true)]);
+}
+
+/// A load or store of a lane's own words through a constant pointer tells which it moves; one
+/// through a computed pointer, and a buffer's, does not.
+#[test]
+fn a_move_of_held_words_tells_which() {
+    let decorations = "OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0";
+    let decls = "%array = OpTypeArray %v4float %four
+%own_ptr = OpTypePointer Function %array
+%element = OpTypePointer Function %v4float
+%block = OpTypeStruct %v4float
+%block_ptr = OpTypePointer Uniform %block
+%member = OpTypePointer Uniform %v4float
+%buffer = OpVariable %block_ptr Uniform";
+    let body = "%own = OpVariable %own_ptr Function
+%p = OpLoad %v4float %in0
+%known = OpAccessChain %element %own %two
+OpStore %known %p
+%i = OpLoad %int %index
+%computed = OpAccessChain %element %own %i
+%a = OpLoad %v4float %computed
+%b = OpLoad %v4float %known
+%place = OpAccessChain %member %buffer %zero
+%c = OpLoad %v4float %place
+%ab = OpFAdd %v4float %a %b
+%abc = OpFAdd %v4float %ab %c
+OpStore %position %abc
+OpReturn";
+    let shader = kept(&bound("%buffer", decorations, &vertex(decls, body)), |_| {
+        true
+    });
+    let moved = |inst: &Inst| shader.moved(inst).expect("a plan");
+    let stored: Vec<_> = insts(&shader)
+        .filter(|inst| matches!(inst, Inst::Store { .. }) && moved(inst).is_some())
+        .map(moved)
+        .collect();
+    let loads = insts(&shader).filter(|inst| matches!(inst, Inst::Load { .. }));
+    let loaded: Vec<_> = loads.map(moved).collect();
+    let own = stored[0].clone().expect("held");
+    assert_eq!(own.len(), 4);
+    assert!(loaded.contains(&Some(own)), "{loaded:?}");
+    assert_eq!(loaded.iter().filter(|held| held.is_none()).count(), 2);
 }

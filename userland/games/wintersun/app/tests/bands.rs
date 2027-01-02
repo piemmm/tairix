@@ -151,7 +151,7 @@ fn draw(runner: &dyn JobRunner, view: &Viewport, ground: &Ground) -> Vec<Pixel> 
         )
         .expect("the frame draws");
     assert_eq!(
-        renderer.figures(),
+        renderer.describer().figures(),
         Species::ALL.len(),
         "a figure was culled"
     );

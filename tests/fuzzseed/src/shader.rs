@@ -230,6 +230,7 @@ OpDecorate %push_words ArrayStride 4
 %private = OpVariable %private_ptr Private
 %held = OpVariable %held_ptr Private %held_zero
 %helper_fn = OpTypeFunction %uint %uint %uint
+%seek_fn = OpTypeFunction %uint %uint
 %helper = OpFunction %uint None %helper_fn
 %ha = OpFunctionParameter %uint
 %hb = OpFunctionParameter %uint
@@ -244,6 +245,33 @@ OpReturnValue %hd
 %h_merge = OpLabel
 %hf = OpIAdd %uint %hd %c1
 OpReturnValue %hf
+OpFunctionEnd
+%seek = OpFunction %uint None %seek_fn
+%sn = OpFunctionParameter %uint
+%s_entry = OpLabel
+%s_few = OpBitwiseAnd %uint %sn %c3
+OpBranch %s_head
+%s_head = OpLabel
+%s_i = OpPhi %uint %c0 %s_entry %s_next %s_cont
+OpLoopMerge %s_merge %s_cont None
+OpBranch %s_test
+%s_test = OpLabel
+%s_early = OpIEqual %bool %s_i %s_few
+OpSelectionMerge %s_go None
+OpBranchConditional %s_early %s_ret %s_go
+%s_ret = OpLabel
+OpReturnValue %sn
+%s_go = OpLabel
+%s_at = OpAccessChain %word_ptr %in %c0 %s_i
+%s_v = OpLoad %uint %s_at
+%s_big = OpUGreaterThan %bool %s_v %sn
+OpBranchConditional %s_big %s_merge %s_cont
+%s_cont = OpLabel
+%s_next = OpIAdd %uint %s_i %c1
+OpBranch %s_head
+%s_merge = OpLabel
+%s_r = OpIAdd %uint %s_v %s_i
+OpReturnValue %s_r
 OpFunctionEnd
 %main = OpFunction %void None %fn
 %entry = OpLabel
@@ -659,6 +687,27 @@ const ATOMIC_BINARY: [&str; 10] = [
     "OpAtomicXor",
 ];
 
+/// A construct being written that what is within it may leave for its end, or a loop's for
+/// its next turn.
+enum Around {
+    /// A switch: its merge, and the last value of each kind and the block of each that leaves.
+    Switch { merge: String, left: Vec<Arm> },
+    /// A loop: its next turn and its merge, and the value each that leaves for either carries
+    /// there, and its block.
+    Loop {
+        next: String,
+        merge: String,
+        continued: Vec<(String, String)>,
+        broke: Vec<(String, String)>,
+        /// Whether it has been tested: none leaves it before, since what is worked out until
+        /// then is read past it, and one going round again untested might do so for ever.
+        tested: bool,
+    },
+}
+
+/// The last value of each kind where a construct is left for its merge, and the block that is.
+type Arm = ([String; KINDS.len()], String);
+
 /// A module being generated: its text, a fresh name for each value, and the
 /// values in scope, by kind.
 struct Generator<'r> {
@@ -670,6 +719,8 @@ struct Generator<'r> {
     scope: [Vec<String>; KINDS.len()],
     /// The label of the block instructions are being written into.
     block: String,
+    /// The constructs about it that it may leave, the innermost last.
+    around: Vec<Around>,
     budget: u32,
     /// Whether some invocations may have returned while others run on, past
     /// which a barrier would wait for invocations that never reach it.
@@ -1365,7 +1416,8 @@ impl Generator<'_> {
         self.line(&format!(
             "OpSelectionMerge {merge} None\nOpBranchConditional {condition} {then} {other}"
         ));
-        self.arms(depth, &[then, other], &merge);
+        let arms = self.arms(depth, &[then, other], &merge);
+        self.merged(&merge, &arms);
     }
 
     /// A switch over two bits of a value: up to three cases and the default,
@@ -1399,12 +1451,20 @@ impl Generator<'_> {
             let _ = write!(text, " {literal} {label}");
         }
         self.line(&text);
-        self.arms(depth, &labels, &merge);
+        self.around.push(Around::Switch {
+            merge: merge.clone(),
+            left: Vec::new(),
+        });
+        let mut arms = self.arms(depth, &labels, &merge);
+        if let Some(Around::Switch { left, .. }) = self.around.pop() {
+            arms.extend(left);
+        }
+        self.merged(&merge, &arms);
     }
 
     /// Each of `labels` a construct's arm, every arm then branching to
-    /// `merge`, where a phi of each kind takes each arm's last value.
-    fn arms(&mut self, depth: u32, labels: &[String], merge: &str) {
+    /// `merge` with what is answered of it.
+    fn arms(&mut self, depth: u32, labels: &[String], merge: &str) -> Vec<Arm> {
         let saved = self.scope.each_ref().map(Vec::len);
         let mut arms = Vec::new();
         for label in labels {
@@ -1417,18 +1477,71 @@ impl Generator<'_> {
                 values.truncate(saved[k]);
             }
         }
+        arms
+    }
+
+    /// `merge`, where a phi of each kind takes the last value of each of `arms`.
+    fn merged(&mut self, merge: &str, arms: &[Arm]) {
         self.line(&format!("{merge} = OpLabel"));
         self.block = merge.into();
         for kind in Kind::of(self.profile) {
             let k = kind.index();
             let name = self.fresh("phi");
             let mut line = format!("{name} = OpPhi {}", kind.ty());
-            for (values, from) in &arms {
+            for (values, from) in arms {
                 let _ = write!(line, " {} {from}", values[k]);
             }
             self.line(&line);
             self.scope[k].push(name);
         }
+    }
+
+    /// Invocations a value picks, or every one or none, leaving a construct about them from
+    /// within others: the innermost switch or loop for its end, or the innermost loop for its
+    /// next turn.
+    fn leave(&mut self) {
+        let Some(innermost) = self.around.len().checked_sub(1) else {
+            return;
+        };
+        let looped = |around: &Around| matches!(around, Around::Loop { .. });
+        let turned = self.around.iter().rposition(looped);
+        let (at, on) = match turned.filter(|_| self.rng.below(2) == 0) {
+            Some(at) => (at, true),
+            None => (innermost, false),
+        };
+        if matches!(self.around[at], Around::Loop { tested: false, .. }) {
+            return;
+        }
+        let condition = if self.rng.below(3) == 0 {
+            let (word, bound) = (self.rng.below(4), self.rng.below(4));
+            let name = self.fresh("whole");
+            self.line(&format!(
+                "{name} = OpULessThan %bool %push{word} %push{bound}"
+            ));
+            name
+        } else {
+            self.some(Kind::Bool)
+        };
+        let (stay, from) = (self.fresh("stay"), self.block.clone());
+        let (carried, values) = (self.some(Kind::Uint), self.latest());
+        let label = match &mut self.around[at] {
+            Around::Switch { merge, left } => {
+                left.push((values, from));
+                merge.clone()
+            }
+            Around::Loop {
+                next, continued, ..
+            } if on => {
+                continued.push((carried, from));
+                next.clone()
+            }
+            Around::Loop { merge, broke, .. } => {
+                broke.push((carried, from));
+                merge.clone()
+            }
+        };
+        self.line(&format!("OpSelectionMerge {stay} None\nOpBranchConditional {condition} {label} {stay}\n{stay} = OpLabel"));
+        self.block = stay;
     }
 
     /// What a whole number of the data changes by across its quad of pixels,
@@ -1480,7 +1593,8 @@ impl Generator<'_> {
 
     /// A loop of as many iterations as a value says, at most sixteen,
     /// carrying a sum of what its body computes, and breaking early where a
-    /// value says to.
+    /// value says to; tested at its top or past some of its work, whose values
+    /// outlive it.
     fn iteration(&mut self, depth: u32) {
         let bound = self.some(Kind::Uint);
         let trips = self.define(
@@ -1507,42 +1621,56 @@ impl Generator<'_> {
         self.line(&format!(
             "OpLoopMerge {merge} {next} None\nOpBranch {check}\n{check} = OpLabel"
         ));
-        let go = self.fresh("go");
+        self.scope[Kind::Uint.index()].extend([i.clone(), sum.clone()]);
+        self.block = check;
+        self.around.push(Around::Loop {
+            next: next.clone(),
+            merge: merge.clone(),
+            continued: Vec::new(),
+            broke: Vec::new(),
+            tested: false,
+        });
+        if self.rng.below(2) == 0 {
+            for _ in 0..=self.rng.below(4) {
+                if depth < 2 && self.rng.below(4) == 0 {
+                    self.selection(depth + 1);
+                } else {
+                    self.straight();
+                }
+            }
+        }
+        let (go, check) = (self.fresh("go"), self.block.clone());
         self.line(&format!("{go} = OpULessThan %bool {i} {trips}\nOpBranchConditional {go} {body} {merge}\n{body} = OpLabel"));
         let saved = self.scope.each_ref().map(Vec::len);
-        self.scope[Kind::Uint.index()].extend([i.clone(), sum.clone()]);
         self.block = body;
+        if let Some(Around::Loop { tested, .. }) = self.around.last_mut() {
+            *tested = true;
+        }
         self.body(depth + 1);
-        // Lanes a value picks skip the rest of the turn, with the sum a value
-        // carries to the continue target.
-        let continued = (self.rng.below(3) == 0).then(|| {
-            let (skip, kept) = (self.some(Kind::Bool), self.some(Kind::Uint));
-            let (rest, from) = (self.fresh("rest"), self.block.clone());
-            self.line(&format!("OpSelectionMerge {rest} None\nOpBranchConditional {skip} {next} {rest}\n{rest} = OpLabel"));
-            self.block = rest;
+        // Lanes leaving the rest of the turn, or the loop, from no other construct.
+        if self.rng.below(2) == 0 {
+            self.leave();
             self.body(depth + 1);
-            (kept, from)
-        });
-        // Lanes a value picks leave the loop, each with a value of its own.
-        let broke = (self.rng.below(3) == 0).then(|| {
-            let (leave, taken) = (self.some(Kind::Bool), self.some(Kind::Uint));
-            let (stay, from) = (self.fresh("stay"), self.block.clone());
-            self.line(&format!("OpSelectionMerge {stay} None\nOpBranchConditional {leave} {merge} {stay}\n{stay} = OpLabel"));
-            self.block = stay;
-            (taken, from)
-        });
+        }
+        let (continued, broke) = match self.around.pop() {
+            Some(Around::Loop {
+                continued, broke, ..
+            }) => (continued, broke),
+            _ => (Vec::new(), Vec::new()),
+        };
         let carried = self.some(Kind::Uint);
         let (end, last) = (self.fresh("sum"), self.block.clone());
         self.line(&format!(
             "{end} = OpIAdd %uint {sum} {carried}\nOpBranch {next}\n{next} = OpLabel"
         ));
-        match continued {
-            Some((kept, from)) => {
-                self.line(&format!(
-                    "{sum_next} = OpPhi %uint {kept} {from} {end} {last}"
-                ));
+        if continued.is_empty() {
+            self.line(&format!("{sum_next} = OpCopyObject %uint {end}"));
+        } else {
+            let mut line = format!("{sum_next} = OpPhi %uint {end} {last}");
+            for (kept, from) in &continued {
+                let _ = write!(line, " {kept} {from}");
             }
-            None => self.line(&format!("{sum_next} = OpCopyObject %uint {end}")),
+            self.line(&line);
         }
         self.line(&format!(
             "{i_next} = OpIAdd %uint {i} %c1\nOpBranch {head}\n{merge} = OpLabel"
@@ -1551,12 +1679,13 @@ impl Generator<'_> {
             values.truncate(saved[k]);
         }
         self.block.clone_from(&merge);
-        self.scope[Kind::Uint.index()].extend([i, sum.clone()]);
-        if let Some((taken, from)) = broke {
+        if !broke.is_empty() {
             let left = self.fresh("left");
-            self.line(&format!(
-                "{left} = OpPhi %uint {sum} {check} {taken} {from}"
-            ));
+            let mut line = format!("{left} = OpPhi %uint {sum} {check}");
+            for (taken, from) in &broke {
+                let _ = write!(line, " {taken} {from}");
+            }
+            self.line(&line);
             self.scope[Kind::Uint.index()].push(left);
         }
     }
@@ -1608,7 +1737,12 @@ impl Generator<'_> {
             5 => self.memory(),
             6 => {
                 let (a, b) = (self.some(Kind::Uint), self.some(Kind::Uint));
-                self.define(Kind::Uint, &format!("OpFunctionCall %uint %helper {a} {b}"));
+                let call = if self.rng.below(3) == 0 {
+                    format!("%seek {a}")
+                } else {
+                    format!("%helper {a} {b}")
+                };
+                self.define(Kind::Uint, &format!("OpFunctionCall %uint {call}"));
             }
             7 => self.atomic_own(),
             _ => self.store_own(),
@@ -1635,6 +1769,7 @@ impl Generator<'_> {
                 18 if depth < 3 => self.switch(depth),
                 19 if depth < 2 => self.bottom_tested(),
                 20 => self.early_return(depth),
+                23 => self.leave(),
                 _ => self.store_own(),
             }
         }
@@ -1658,6 +1793,16 @@ impl Generator<'_> {
     /// The module closed: the last value of each kind a word of the
     /// invocation's own, stored or given as its stage gives it.
     fn finish(mut self) -> String {
+        // Half of a draw's stages end on what they give alone, one value of it worked out
+        // last, a rate across its quad or a float, whichever word that is.
+        let given = !matches!(self.stage, Stage::Compute(_)) && self.rng.below(2) == 0;
+        if given {
+            match self.stage {
+                Stage::Fragment if !self.parted && self.rng.below(2) == 0 => self.quad(),
+                _ if self.profile.floats => self.value(Kind::Float),
+                _ => {}
+            }
+        }
         let finals = self.latest();
         let mut words = Vec::new();
         // A 16-bit value ends in the word of the kind it is a narrower of.
@@ -1699,6 +1844,10 @@ impl Generator<'_> {
             ));
             words.push(both);
         }
+        if given {
+            let by = self.rng.below(words.len());
+            words.rotate_left(by);
+        }
         let (four, two) = (words[..4].join(" "), words[4..].join(" "));
         match self.stage {
             Stage::Compute(_) => {}
@@ -1723,7 +1872,7 @@ impl Generator<'_> {
                 ));
             }
         }
-        if self.profile.stores {
+        if self.profile.stores && !given {
             for (word, cast) in words.iter().enumerate() {
                 let (slot, at) = (self.fresh("slot"), self.fresh("at"));
                 self.line(&format!(
@@ -2080,6 +2229,7 @@ pub fn generate(rng: &mut Prng, stage: Stage, profile: Profile) -> String {
             module.numbered("h", Kind::Half),
         ],
         block: String::from("%entry"),
+        around: Vec::new(),
         budget: 160,
         parted: false,
         passes_shorts: module.passes_shorts,
@@ -2087,6 +2237,30 @@ pub fn generate(rng: &mut Prng, stage: Stage, profile: Profile) -> String {
     };
     generator.body(0);
     generator.finish()
+}
+
+/// The generated fragment stage `text`, giving the words of its colour as floats: none of
+/// one giving 16-bit integers.
+#[must_use]
+pub fn in_floats(text: &str) -> Option<String> {
+    [
+        (
+            "%v4u_out = OpTypePointer Output %v4uint\n",
+            "%v4u_out = OpTypePointer Output %v4float\n",
+        ),
+        (
+            "OpStore %colour %zero4\n",
+            "%none = OpBitcast %v4float %zero4\nOpStore %colour %none\n",
+        ),
+        (
+            "OpStore %colour %all\n",
+            "%singles = OpBitcast %v4float %all\nOpStore %colour %singles\n",
+        ),
+    ]
+    .into_iter()
+    .try_fold(String::from(text), |text, (from, to)| {
+        text.contains(from).then(|| text.replace(from, to))
+    })
 }
 
 /// `module`'s bytes with a few of its words past the header changed.

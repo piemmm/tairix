@@ -85,6 +85,7 @@ pub mod display;
 mod qmp;
 pub mod riscv64;
 pub mod screendump;
+mod vnc;
 pub mod x86_64;
 
 /// I/O port the QEMU `isa-debug-exit` device listens on for x86_64 tests.
@@ -719,9 +720,10 @@ impl MouseButton {
 ///
 /// A guest cannot observe its own scan-out after a present (the frame
 /// left its address space), so the *host* takes the evidence: once
-/// [`ready_marker`](Self::ready_marker) has appeared the runner sends one
-/// `screendump <path>` through the QEMU monitor, which writes the current
-/// display surface as a binary PPM ([`screendump::parse_ppm`]). The dump
+/// [`ready_marker`](Self::ready_marker) has appeared the runner writes the
+/// current display surface to a binary PPM ([`screendump::parse_ppm`]): by one
+/// `screendump <path>` through the QEMU monitor, or read over VNC where
+/// OpenGL draws the screen, which the monitor finds no surface of. The dump
 /// is then read back and fully parsed before the next dump — or any
 /// still-unsent pointer step — is allowed to fire, so a PASS chain that
 /// ends on a pointer witness cannot outrun the dump and the file can
@@ -1074,6 +1076,27 @@ pub(crate) fn virtio_pci_options(spec: &Spec) -> &'static str {
     }
 }
 
+/// The `-display` a test run draws through: none, or for a Venus GPU, whose
+/// renderer needs an OpenGL display, the headless EGL one. Nothing for a
+/// windowed run, whose back end the runner selects as it starts.
+pub(crate) fn display_backend_args(spec: &Spec) -> Vec<OsString> {
+    if spec.session != SessionKind::HeadlessTest {
+        return Vec::new();
+    }
+    let backend = if spec.devices.display.venus() {
+        "egl-headless"
+    } else {
+        "none"
+    };
+    vec!["-display".into(), backend.into()]
+}
+
+/// The run's display, attached to a board whose virtio devices sit on `bus`.
+pub(crate) fn display_device_args(spec: &Spec, bus: VirtioBus) -> Vec<OsString> {
+    let display = spec.devices.display.device(bus, virtio_pci_options(spec));
+    display.map_or_else(Vec::new, |display| vec!["-device".into(), display.into()])
+}
+
 /// `edu` functions raising MSIs on demand, a slot each from
 /// [`MESSAGE_SOURCE_SLOT`], for a vertical proving which messages the
 /// interrupt translation lets through.
@@ -1156,19 +1179,26 @@ pub enum Display {
         /// Whether it takes Venus work: QEMU's OpenGL device with Venus and
         /// blob resources, run under its headless EGL display with Mesa's
         /// software Vulkan driver, so a vertical needs no GPU and draws the
-        /// same on every host. Only the x86_64 board attaches it.
+        /// same on every host. It is a PCI function of whichever board.
         venus: bool,
     },
 }
 
+/// Where a board's virtio devices sit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VirtioBus {
+    /// Functions of its PCI host.
+    Pci,
+    /// Its virtio-mmio transports, beside a PCI host.
+    Mmio,
+}
+
 impl Display {
-    /// The `-device` argument attaching `self`: the virtio GPU on the PCI
-    /// transport with `pci` options and a host-visible region where a
-    /// board's virtio devices are PCI functions, else on virtio-mmio, which
-    /// carries none. `None` for no display, or for a Venus GPU off PCI, which
-    /// [`Runner::run`] refuses first.
-    #[must_use]
-    pub fn device(self, pci: Option<&str>) -> Option<String> {
+    /// The `-device` argument attaching `self` to a board whose virtio devices
+    /// sit on `bus` and whose PCI functions take `pci`'s options; `None` for no
+    /// display. A Venus GPU is a PCI function of any board, the one transport
+    /// carrying the host-visible region it needs.
+    pub(crate) fn device(self, bus: VirtioBus, pci: &str) -> Option<String> {
         match self {
             Self::None => None,
             Self::Ramfb => Some(format!("ramfb,id={DISPLAY_ID}")),
@@ -1179,16 +1209,13 @@ impl Display {
             } => {
                 let mode = format!("id={DISPLAY_ID},xres={width},yres={height}");
                 let region = format!("hostmem={VIRTIO_GPU_HOST_VISIBLE}");
-                match (pci, venus) {
-                    (Some(options), false) => {
-                        Some(format!("virtio-gpu-pci,{mode},{region},{options}"))
+                Some(match (bus, venus) {
+                    (_, true) => {
+                        format!("virtio-gpu-gl-pci,{mode},{region},venus=on,blob=on,{pci}")
                     }
-                    (Some(options), true) => Some(format!(
-                        "virtio-gpu-gl-pci,{mode},{region},venus=on,blob=on,{options}"
-                    )),
-                    (None, false) => Some(format!("virtio-gpu-device,{mode}")),
-                    (None, true) => None,
-                }
+                    (VirtioBus::Pci, false) => format!("virtio-gpu-pci,{mode},{region},{pci}"),
+                    (VirtioBus::Mmio, false) => format!("virtio-gpu-device,{mode}"),
+                })
             }
         }
     }
@@ -1564,7 +1591,7 @@ pub struct Spec {
     /// the previous step's match) before writing its line. Empty leaves
     /// stdin closed (`null`). Used by the interactive-session verticals.
     pub serial_input: Vec<SerialInjection>,
-    /// When non-empty, take the QEMU monitor `screendump`s of the guest's
+    /// When non-empty, take the screendumps of the guest's
     /// display strictly in order, each once its readiness marker appears,
     /// holding later dumps and any still-unsent pointer steps back until
     /// the current dumped image has been read back and fully parsed — so
@@ -2198,7 +2225,7 @@ impl Spec {
         self
     }
 
-    /// Append one monitor `screendump` of the guest display into `path`,
+    /// Append one screendump of the guest display into `path`,
     /// taken once `ready_marker` has appeared `occurrences` times
     /// (clamped at `>= 1`) on the serial console. Dumps run strictly in
     /// declaration order; later dumps and still-unsent pointer steps are
@@ -2449,6 +2476,16 @@ impl Runner {
         } else {
             None
         };
+        let viewer = if spec.devices.display.venus() && !spec.screendumps.is_empty() {
+            let viewer = reserve("vnc")?;
+            let mut server = OsString::from("unix:");
+            server.push(viewer.path());
+            server.push(format!(",display={DISPLAY_ID}"));
+            cmd.arg("-vnc").arg(server);
+            Some(viewer)
+        } else {
+            None
+        };
 
         if std::env::var_os("TAIRIX_QEMU_DEBUG").is_some() {
             launch.note(format_args!("tairix-qemu: {cmd:?}"));
@@ -2466,7 +2503,8 @@ impl Runner {
 
         let child = launch.spawn(&mut cmd, false)?;
         let pid = child.id();
-        let outcome = supervise(child, spec, Some(&monitor), control);
+        let servers = Servers { control, viewer };
+        let outcome = supervise(child, spec, Some(&monitor), servers);
         launch.reaped(pid);
         outcome
     }
@@ -2586,9 +2624,8 @@ fn validate_boot_inputs(spec: &Spec) -> io::Result<()> {
             .then_some("only the translated x86_64 q35 board's PCI host bypasses its unit")
     })
     .or_else(|| {
-        (spec.devices.display.venus()
-            && (spec.arch != Arch::X86_64 || spec.session != SessionKind::HeadlessTest))
-            .then_some("a Venus GPU is a PCI function only the headless x86_64 board attaches")
+        (spec.devices.display.venus() && spec.session != SessionKind::HeadlessTest)
+            .then_some("a Venus GPU renders through the headless display only a test run has")
     })
     .or_else(|| {
         (spec.raspberry_pi_4.is_some()
@@ -2686,6 +2723,15 @@ fn attach_monitor(cmd: &mut Command, socket: &ReservedSocket, id: &str, mode: &s
     cmd.arg("-mon").arg(format!("chardev={id},mode={mode}"));
 }
 
+/// What QEMU serves a run beside its human monitor, each where it needs one.
+#[derive(Default)]
+struct Servers {
+    /// The control monitor the touchscreen's taps are sent over.
+    control: Option<ReservedSocket>,
+    /// The VNC server the screen is read through.
+    viewer: Option<ReservedSocket>,
+}
+
 /// Supervise a spawned QEMU child to completion: drain its serial output
 /// on a background thread, inject a key once the guest signals readiness
 /// (if requested), enforce the inactivity deadline, and assemble the
@@ -2697,7 +2743,7 @@ fn supervise(
     mut child: Child,
     spec: &Spec,
     monitor: Option<&ReservedSocket>,
-    control: Option<ReservedSocket>,
+    servers: Servers,
 ) -> io::Result<Outcome> {
     // The inactivity heartbeat: the guest is declared hung once `spec.timeout`
     // elapses with no new serial output. A guest that is merely running slowly
@@ -2749,7 +2795,7 @@ fn supervise(
     };
     let mut err_reader = Some(err_reader);
 
-    let mut injections = InjectionState::new(spec, control);
+    let mut injections = InjectionState::new(spec, servers);
     // Serial-input script cursor: the next step to send, and the byte
     // offset in the captured serial log just past the previous step's
     // matched marker. Matching only ever advances, so each marker must
@@ -4054,6 +4100,9 @@ struct InjectionState {
     conn: Option<MonitorConn>,
     /// The touchscreen's control monitor, when the run attaches one.
     touchscreen: Option<TouchScreen>,
+    /// The VNC server the screen is read through, where OpenGL draws it and
+    /// the monitor finds no surface to dump.
+    viewer: Option<ReservedSocket>,
 }
 
 /// The control monitor a run's taps are sent over: the socket QEMU serves
@@ -4096,10 +4145,18 @@ impl TouchScreen {
 /// the dumped image has been read back and fully parsed — at which point
 /// the cursor advances to the next requested dump. A pending (sent but
 /// unverified) dump holds every still-unsent pointer step back.
-#[derive(Clone, Copy, Eq, PartialEq)]
 enum DumpState {
     NotSent,
     Sent,
+    /// It is being read through the run's VNC server into its file.
+    Viewed(std::thread::JoinHandle<io::Result<()>>),
+}
+
+/// Read the screen the VNC server at `viewer` shows into the file at `to`, off the
+/// loop that watches the guest.
+fn view(viewer: &Path, to: &Path) -> std::thread::JoinHandle<io::Result<()>> {
+    let (viewer, to) = (viewer.to_owned(), to.to_owned());
+    std::thread::spawn(move || std::fs::write(to, vnc::screen(&viewer)?.to_ppm()))
 }
 
 /// Milliseconds a typed key is held down (`sendkey <key> <hold>`).
@@ -4131,7 +4188,7 @@ struct InjectionMarkers<'a> {
 impl InjectionState {
     /// Each cursor starts "done" only through its list being empty, so
     /// [`Self::drive`] only ever acts on requested injections.
-    fn new(spec: &Spec, control: Option<ReservedSocket>) -> Self {
+    fn new(spec: &Spec, Servers { control, viewer }: Servers) -> Self {
         Self {
             key_sent: spec.input_keyboard.is_none(),
             pointer_step: 0,
@@ -4144,6 +4201,7 @@ impl InjectionState {
             monitor_step: 0,
             conn: None,
             touchscreen: control.map(TouchScreen::new),
+            viewer,
         }
     }
 
@@ -4200,7 +4258,7 @@ impl InjectionState {
         if let Some(dump) = spec.screendumps.get(self.dump_step) {
             let taken = match self.dump_state {
                 DumpState::NotSent => "not taken",
-                DumpState::Sent => "taken but its image is not yet complete",
+                DumpState::Sent | DumpState::Viewed(_) => "taken but its image is not yet complete",
             };
             pending.push(format!(
                 "screendump {} of {} {taken}, {}",
@@ -4219,6 +4277,63 @@ impl InjectionState {
         }
         (!pending.is_empty())
             .then(|| format!("injection script incomplete: {}", pending.join("; ")))
+    }
+
+    /// Take the next requested dump once its marker has appeared, and pass on to the
+    /// one after once it holds a whole image.
+    ///
+    /// # Errors
+    ///
+    /// The failing dump's message; the caller kills the child.
+    fn drive_screendumps(
+        &mut self,
+        spec: &Spec,
+        monitor: Option<&ReservedSocket>,
+        dump_seen: &[Arc<AtomicBool>],
+    ) -> Result<(), String> {
+        let Some(dump) = spec.screendumps.get(self.dump_step) else {
+            return Ok(());
+        };
+        let dump_seen = dump_seen
+            .get(self.dump_step)
+            .is_some_and(|seen| seen.load(Ordering::Acquire));
+        if dump_seen && matches!(self.dump_state, DumpState::NotSent) {
+            self.dump_state = if let Some(viewer) = &self.viewer {
+                DumpState::Viewed(view(viewer.path(), &dump.path))
+            } else {
+                let command = spec.devices.display.screendump(&dump.path);
+                self.send(monitor, "screendump", &command)?;
+                DumpState::Sent
+            };
+        }
+        // QEMU writes the PPM inside the monitor command, but the
+        // write races this poll loop: the dump is trusted only once
+        // the file on disk parses as a complete image. Until then any
+        // still-unsent pointer step — and every later dump — stays
+        // held back, so a dump can never capture a frame its script
+        // position has already moved past.
+        let whole = match std::mem::replace(&mut self.dump_state, DumpState::NotSent) {
+            DumpState::NotSent => false,
+            DumpState::Viewed(viewing) if viewing.is_finished() => {
+                let read = viewing.join().unwrap_or_else(|_| {
+                    Err(io::Error::other("the thread reading the screen panicked"))
+                });
+                read.map_err(|e| format!("screendump over VNC failed: {e}"))?;
+                true
+            }
+            DumpState::Sent
+                if std::fs::read(&dump.path)
+                    .is_ok_and(|bytes| screendump::parse_ppm(&bytes).is_ok()) =>
+            {
+                true
+            }
+            waiting => {
+                self.dump_state = waiting;
+                false
+            }
+        };
+        self.dump_step += usize::from(whole);
+        Ok(())
     }
 
     /// Send the next raw monitor command if its readiness marker has
@@ -4299,34 +4414,7 @@ impl InjectionState {
                 }
             }
         }
-        if let Some(dump) = spec.screendumps.get(self.dump_step) {
-            let dump_seen = markers
-                .screendump
-                .get(self.dump_step)
-                .is_some_and(|seen| seen.load(Ordering::Acquire));
-            if self.dump_state == DumpState::NotSent && dump_seen {
-                self.send(
-                    monitor,
-                    "screendump",
-                    &spec.devices.display.screendump(&dump.path),
-                )?;
-                self.dump_state = DumpState::Sent;
-            }
-            // QEMU writes the PPM inside the monitor command, but the
-            // write races this poll loop: the dump is trusted only once
-            // the file on disk parses as a complete image. Until then any
-            // still-unsent pointer step — and every later dump — stays
-            // held back, so a dump can never capture a frame its script
-            // position has already moved past.
-            if self.dump_state == DumpState::Sent {
-                if let Ok(bytes) = std::fs::read(&dump.path) {
-                    if screendump::parse_ppm(&bytes).is_ok() {
-                        self.dump_step += 1;
-                        self.dump_state = DumpState::NotSent;
-                    }
-                }
-            }
-        }
+        self.drive_screendumps(spec, monitor, markers.screendump)?;
         // A pointer step fires strictly in script order, once its own
         // marker was seen and no earlier-requested dump is pending: a dump
         // whose marker has appeared must hold the pixels it was keyed on
@@ -4393,13 +4481,11 @@ impl InjectionState {
     /// and verified, which holds every further injection back so the dump
     /// captures the frame it was keyed on.
     fn dump_pending(&self, spec: &Spec, markers: &InjectionMarkers<'_>) -> bool {
-        spec.screendumps.get(self.dump_step).is_some_and(|_| {
-            self.dump_state == DumpState::Sent
-                || markers
-                    .screendump
-                    .get(self.dump_step)
-                    .is_some_and(|seen| seen.load(Ordering::Acquire))
-        })
+        self.dump_step < spec.screendumps.len()
+            && markers
+                .screendump
+                .get(self.dump_step)
+                .is_some_and(|seen| seen.load(Ordering::Acquire))
     }
 
     /// Send the tracked button-state mask as a `mouse_button` command.
@@ -4914,42 +5000,40 @@ mod tests {
             Display::Ramfb.screendump(path),
             "screendump /tmp/screen.ppm display0"
         );
-        assert_eq!(
-            Display::Ramfb.device(None),
-            Some("ramfb,id=display0".into())
-        );
-        assert_eq!(
-            Display::VirtioGpu {
-                width: 640,
-                height: 480,
-                venus: false
-            }
-            .device(Some("disable-legacy=on")),
-            Some(
-                "virtio-gpu-pci,id=display0,xres=640,yres=480,hostmem=67108864,disable-legacy=on"
-                    .into()
-            )
-        );
-        let venus = Display::VirtioGpu {
+        let options = "disable-legacy=on";
+        let gpu = |venus| Display::VirtioGpu {
             width: 640,
             height: 480,
-            venus: true,
+            venus,
         };
+        for bus in [VirtioBus::Pci, VirtioBus::Mmio] {
+            assert_eq!(
+                Display::Ramfb.device(bus, options).as_deref(),
+                Some("ramfb,id=display0")
+            );
+            assert_eq!(
+                gpu(true).device(bus, options).as_deref(),
+                Some(
+                    "virtio-gpu-gl-pci,id=display0,xres=640,yres=480,hostmem=67108864,venus=on,\
+                     blob=on,disable-legacy=on"
+                ),
+                "a Venus GPU is a PCI function of a board on {bus:?}"
+            );
+            assert_eq!(Display::None.device(bus, options), None);
+        }
         assert_eq!(
-            venus.device(Some("disable-legacy=on")),
-            Some(
-                "virtio-gpu-gl-pci,id=display0,xres=640,yres=480,hostmem=67108864,venus=on,\
-                 blob=on,disable-legacy=on"
-                    .into()
-            )
+            gpu(false).device(VirtioBus::Pci, options).as_deref(),
+            Some("virtio-gpu-pci,id=display0,xres=640,yres=480,hostmem=67108864,disable-legacy=on")
         );
-        assert_eq!(venus.device(None), None, "no Venus GPU off PCI");
-        assert!(venus.venus() && !Display::Ramfb.venus());
-        assert_eq!(Display::None.device(None), None);
+        assert_eq!(
+            gpu(false).device(VirtioBus::Mmio, options).as_deref(),
+            Some("virtio-gpu-device,id=display0,xres=640,yres=480")
+        );
+        assert!(gpu(true).venus() && !gpu(false).venus() && !Display::Ramfb.venus());
     }
 
     #[test]
-    fn a_venus_gpu_is_refused_off_the_headless_x86_64_board() {
+    fn a_venus_gpu_is_refused_a_windowed_run() {
         let kernel = std::env::current_exe().expect("a file that exists");
         let venus = Display::VirtioGpu {
             width: 640,
@@ -4961,24 +5045,14 @@ mod tests {
             Arch::Aarch64 => Spec::for_aarch64_kernel(kernel.clone()),
             Arch::Riscv64 => Spec::for_riscv64_kernel(kernel.clone()),
         };
-        for (arch, session) in [
-            (Arch::Aarch64, SessionKind::HeadlessTest),
-            (Arch::Riscv64, SessionKind::HeadlessTest),
-            (Arch::X86_64, SessionKind::WindowedInteractive),
-        ] {
+        for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {
             let mut spec = board(arch);
-            spec.session = session;
             spec.devices.display = venus;
+            validate_boot_inputs(&spec).expect("a test run attaches it");
+            spec.session = SessionKind::WindowedInteractive;
             let refused = validate_boot_inputs(&spec).expect_err("refused");
-            assert_eq!(
-                refused.kind(),
-                io::ErrorKind::Unsupported,
-                "{arch:?} {session:?}"
-            );
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "{arch:?}");
         }
-        let mut spec = board(Arch::X86_64);
-        spec.devices.display = venus;
-        validate_boot_inputs(&spec).expect("the headless x86_64 board attaches it");
     }
 
     #[test]
@@ -5027,7 +5101,7 @@ mod tests {
         };
         let at = |step: usize| InjectionState {
             pointer_step: step,
-            ..InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), None)
+            ..InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), Servers::default())
         };
 
         let exhaustive = script(false);
@@ -5081,7 +5155,7 @@ mod tests {
             typed_step: 1,
             typed_in_step: 2,
             dump_state: DumpState::Sent,
-            ..InjectionState::new(&spec, None)
+            ..InjectionState::new(&spec, Servers::default())
         };
         let report = stalled
             .incomplete_report(&spec, "shown focused revealed")
@@ -5101,7 +5175,7 @@ mod tests {
             typed_step: 2,
             dump_step: 1,
             monitor_step: 1,
-            ..InjectionState::new(&spec, None)
+            ..InjectionState::new(&spec, Servers::default())
         };
         assert_eq!(finished.incomplete_report(&spec, ""), None);
     }
@@ -5643,7 +5717,8 @@ mod tests {
 
         let spec = Spec::for_riscv64_kernel("/tmp/k").with_timeout(Duration::from_secs(2));
         let started = Instant::now();
-        let outcome = supervise(child, &spec, None, None).expect("supervision must not error");
+        let outcome =
+            supervise(child, &spec, None, Servers::default()).expect("supervision must not error");
         let elapsed = started.elapsed();
 
         match outcome {
@@ -6302,7 +6377,7 @@ mod tests {
             screendump: &dumps,
             monitor: &[],
         };
-        let mut state = InjectionState::new(&spec, None);
+        let mut state = InjectionState::new(&spec, Servers::default());
 
         state.drive(&spec, Some(&socket), &markers).expect("drives");
         let (mut peer, _) = listener.accept().expect("the runner connected");
@@ -6335,6 +6410,73 @@ mod tests {
             "the key follows the dump: {then:?}"
         );
         let _ = std::fs::remove_file(&dump);
+    }
+
+    /// A screen OpenGL draws is read through its VNC server and never asked of
+    /// the monitor, a key waits for it as it does for any other dump, and one
+    /// that cannot be read fails the run rather than leaving it to its deadline.
+    #[test]
+    fn a_screen_opengl_draws_is_dumped_through_its_vnc_server() {
+        use std::os::unix::net::UnixListener;
+
+        let dump =
+            std::env::temp_dir().join(format!("tairix-qemu-view-{}.ppm", std::process::id()));
+        let _ = std::fs::remove_file(&dump);
+        let spec = Spec::for_aarch64_kernel("/kernel")
+            .with_screendump("shown", 1, &dump)
+            .with_named_keys("shown", 1, &[NamedKey::F11]);
+        let seen = || Arc::new(AtomicBool::new(true));
+        let (typing, dumps) = ([seen()], [seen()]);
+        let key = AtomicBool::new(false);
+        let markers = InjectionMarkers {
+            key: &key,
+            typing: &typing,
+            pointer: &[],
+            screendump: &dumps,
+            monitor: &[],
+        };
+        // Drive until the dump is taken or refused: the reading is a thread's.
+        let taken = |says: Vec<u8>| {
+            let viewer = ReservedSocket::reserve("view").expect("a socket path");
+            let path = viewer.path().to_owned();
+            let server = UnixListener::bind(&path).expect("the server binds");
+            let serving = std::thread::spawn(move || {
+                let (mut peer, _) = server.accept().expect("the runner connected");
+                // One that hangs up early leaves the runner nothing to write to.
+                let _ = peer.write_all(&says);
+                peer
+            });
+            let servers = Servers {
+                control: None,
+                viewer: Some(viewer),
+            };
+            let mut state = InjectionState::new(&spec, servers);
+            let refused = loop {
+                // No monitor is there: asking one for the dump, or sending the key
+                // while the dump is pending, would be an error of its own.
+                match state.drive(&spec, None, &markers) {
+                    Ok(()) => std::thread::yield_now(),
+                    Err(refused) => break refused,
+                }
+            };
+            // One the runner never came to is still waiting for someone.
+            let _ = std::os::unix::net::UnixStream::connect(&path);
+            drop(serving.join());
+            (state.dump_step, refused)
+        };
+
+        let (step, then) = taken(vnc::tests::all_of([1, 2, 3]));
+        assert_eq!(step, 1, "{then}");
+        assert!(then.contains("typed-text"), "the key follows it: {then}");
+        let image = std::fs::read(&dump).expect("the dump");
+        let image = screendump::parse_ppm(&image).expect("a whole image");
+        assert_eq!((image.width, image.height), (3, 2));
+        assert_eq!(image.pixels, [1, 2, 3].repeat(6));
+        let _ = std::fs::remove_file(&dump);
+
+        let (step, refused) = taken(b"RFB 003.003\n".to_vec());
+        assert_eq!(step, 0);
+        assert!(refused.contains("screendump over VNC failed"), "{refused}");
     }
 
     /// How a [`fake_monitor`] answers one command, after echoing it as QEMU
@@ -6404,7 +6546,8 @@ mod tests {
     /// The CPU report a runner takes over `socket`, with no kernel image to
     /// name code from.
     fn report_over(socket: &ReservedSocket, fault: Option<FaultSite>) -> CpuState {
-        let mut state = InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), None);
+        let mut state =
+            InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), Servers::default());
         state.cpu_report(Some(socket), Path::new("/nonexistent/kernel"), fault)
     }
 
@@ -6488,7 +6631,8 @@ mod tests {
     fn an_injection_s_echo_never_reaches_a_later_reply() {
         let socket = ReservedSocket::reserve("echodiag").expect("a socket path");
         let monitor = fake_monitor(&socket, one_core);
-        let mut state = InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), None);
+        let mut state =
+            InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), Servers::default());
         for key in ["a", "b", "ret"] {
             state
                 .send(Some(&socket), "key", &format!("sendkey {key}"))
@@ -6566,7 +6710,8 @@ mod tests {
                 String::new()
             })
         });
-        let mut state = InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), None);
+        let mut state =
+            InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), Servers::default());
         let deadline = Instant::now() + MONITOR_READ_BUDGET;
         let conn = state.connected(Some(&socket)).expect("the runner connects");
         assert_eq!(
@@ -6628,7 +6773,8 @@ mod tests {
             let (_peer, _) = listener.accept().expect("the runner connected");
             let _ = held.recv();
         });
-        let mut state = InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), None);
+        let mut state =
+            InjectionState::new(&Spec::for_aarch64_kernel("/kernel"), Servers::default());
         let conn = state.connected(Some(&socket)).expect("the runner connects");
         // Refused as macOS refuses it on a socket its peer has shut both ways.
         conn.read_slice = Duration::ZERO;
@@ -6864,7 +7010,11 @@ mod tests {
             screendump: &[],
             monitor: &[],
         };
-        let mut state = InjectionState::new(&spec, control);
+        let servers = Servers {
+            control,
+            viewer: None,
+        };
+        let mut state = InjectionState::new(&spec, servers);
         let driven = state.drive(&spec, None, &markers);
         (driven, state.pointer_done(&spec))
     }

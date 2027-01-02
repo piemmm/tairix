@@ -1,6 +1,6 @@
 use super::*;
 use crate::ir::{BinOp, Block, Builder, Cond, Width};
-use crate::verify::reverse_postorder;
+use crate::lower::reverse_postorder;
 
 const NEVER: Folding = Folding {
     inst: |_, _, _, _| false,

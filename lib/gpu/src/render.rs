@@ -271,6 +271,18 @@ pub struct ColourTarget {
     pub write_mask: ColourMask,
 }
 
+impl ColourTarget {
+    /// Every channel of a target of `format`, written by `blend`.
+    #[must_use]
+    pub const fn new(format: Format, blend: Option<Blend>) -> Self {
+        Self {
+            format,
+            blend,
+            write_mask: ColourMask::ALL,
+        }
+    }
+}
+
 /// How a render pipeline is made.
 #[derive(Copy, Clone, Debug)]
 pub struct RenderPipelineDesc<'a> {

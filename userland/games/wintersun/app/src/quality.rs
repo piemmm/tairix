@@ -25,7 +25,7 @@ use tairix_wintersun_art::material::Quality as MaterialQuality;
 use tairix_wintersun_figure::actor::{readable, Shade};
 
 use crate::camera::{focus_step, Zoom};
-use crate::view::Viewport;
+use crate::view::{Reach, Viewport};
 
 /// How shadows are drawn across the frame.
 ///
@@ -357,9 +357,9 @@ impl Ladder {
         }
     }
 
-    /// The deepest `auto` may shed in a `width` × `height` window at `zoom`:
-    /// the last step whose frame still draws every figure at the camera's
-    /// focus at a size the art harness holds readable.
+    /// The deepest `auto` may shed in a `window` at `zoom`, drawn by an engine
+    /// that reaches `reach` of it: the last step whose frame still draws every
+    /// figure at the camera's focus at a size the art harness holds readable.
     ///
     /// Every rung but the render scale leaves a figure as legible as it was —
     /// its contact shadow stops at hard and never goes — so the floor falls
@@ -369,12 +369,12 @@ impl Ladder {
     /// player chose has made that call, and the floor is the last step before
     /// the render scale moves at all.
     #[must_use]
-    pub fn floor(width: u32, height: u32, zoom: Zoom) -> Self {
+    pub fn floor(window: (u32, u32), reach: Reach, zoom: Zoom) -> Self {
         let mut floor = Self::FULL;
         let mut ladder = Self::FULL;
         while let Some(next) = ladder.shed() {
             let scale = next.detail().resolution.scale();
-            let legible = Viewport::new(width, height, scale)
+            let legible = Viewport::reaching(window, scale, reach)
                 .is_ok_and(|view| readable(focus_step(zoom, &view)));
             if !scale.is_native() && !legible {
                 break;

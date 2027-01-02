@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use tairix_spirv::enumerant::{Decoration, Dim, FPRoundingMode, ImageOperands, MemorySemantics};
-use tairix_spirv::{Id, ImageType, Instruction, Op, Type, TypeId};
+use tairix_spirv::{Component, Id, ImageType, Instruction, Op, Type, TypeId};
 
 use super::layout::{Built, Instance};
 use super::{component, num, Count, Lowering, Part, Val, MAX_PROGRAM_INSTRUCTIONS};
@@ -1319,6 +1319,13 @@ impl Selection<'_, '_, '_> {
                 ImageOp::Sample { .. } | ImageOp::Gather { .. } | ImageOp::QueryLod
             )
         });
+        let relaxed = |id| {
+            self.l
+                .decoration(id, Decoration::RELAXED_PRECISION)
+                .is_some()
+        };
+        let made = self.l.module().result(&self.i);
+        let halves = component == Component::Float && made.is_some_and(relaxed);
         let images = &mut self.l.shader.images;
         let at = u32::try_from(images.len()).map_err(|_| Fault::Budget)?;
         let image = Image {
@@ -1332,6 +1339,8 @@ impl Selection<'_, '_, '_> {
             coord_num,
             operands,
             component,
+            halves,
+            wanted: u8::MAX,
             dst,
         };
         push(images, image, MAX_PROGRAM_INSTRUCTIONS)?;
@@ -1391,7 +1400,7 @@ impl Selection<'_, '_, '_> {
     }
 
     /// What the texels of an image of `image` read as.
-    fn texel_component(&self, image: &ImageType) -> Result<tairix_spirv::Component, Fault> {
+    fn texel_component(&self, image: &ImageType) -> Result<Component, Fault> {
         let Type::Scalar(scalar) = self.l.ty(image.sampled)? else {
             return Err(Fault::Malformed);
         };

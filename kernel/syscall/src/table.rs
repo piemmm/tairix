@@ -8820,6 +8820,31 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_ended_as_it_waits_is_audited_as_that_not_rejected() {
+        // A process that quits with a thread waiting on a call's answer.
+        let sink = RecordingSink::new();
+        let caps = build_caps(&[], &sink);
+        let ctx = CallerContext {
+            task_id: TaskId(7),
+            caps: &caps,
+        };
+        let h = MockHandlers {
+            force_err: Some(Errno::Interrupted),
+            ..Default::default()
+        };
+        let d = Dispatcher::new(&h, &sink);
+        let mut args = RawArgs::ZERO;
+        args.0[0] = 1;
+        args.0[1] = 0x2000;
+        args.0[2] = 4;
+        assert_eq!(
+            d.dispatch(&ctx, u64::from(SyscallNumber::IPC_SEND.as_u16()), args),
+            Err(Errno::Interrupted)
+        );
+        assert_eq!(sink.ids(), [AuditEvent::SyscallHandlerInterrupted.id().0]);
+    }
+
+    #[test]
     fn a_would_block_outcome_is_audited_as_pending_not_rejected() {
         // `WouldBlock` is the `abi-v1` "nothing yet, retry" signal, not a
         // rejection: an audited syscall returning it must emit the benign,

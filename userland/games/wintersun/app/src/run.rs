@@ -10,9 +10,10 @@
 //!   the next frame's deadline so a still window costs no spin;
 //! * a worker the chunk generation is handed to, because a frame owes
 //!   the window a picture and cannot wait on a realm being solved;
-//! * the frame drawn straight into the window's own surface where the
-//!   render scale is native, and through a resample only when the
-//!   degradation ladder has shrunk the target;
+//! * the frame drawn by a GPU where one can draw the game, the window its
+//!   swapchain (`drawn`), and otherwise by the CPU, straight into the
+//!   window's own surface where the render scale is native and through a
+//!   resample only when the degradation ladder has shrunk the target;
 //! * the player's figure: the default preset read once, before the window
 //!   opens, from the bundle's own `Resources/`, and posed each frame at the
 //!   moment that frame shows;
@@ -23,10 +24,11 @@
 //!   the same channel and event mailbox, its picture retained and repainted
 //!   only where its controls report a change;
 //! * `--reference-scene`: the one fixed scene (`reference`) in the same
-//!   window, drawn on a worker only when the window's extent changes and
-//!   presented again when the session asks for the window's picture, so a
-//!   picture of the window can be checked against the scene drawn elsewhere
-//!   and a resize never holds the window's events.
+//!   window, drawn only when the window's extent changes and shown again when
+//!   the session asks for the window's picture, so a picture of the window can
+//!   be checked against the scene drawn elsewhere: its ground, and the CPU's
+//!   frames of it, are made on a worker, so a resize never holds the window's
+//!   events.
 //!
 //! On the host it is an inert stub so `cargo build --workspace`, clippy,
 //! and fmt still cover the file.
@@ -39,7 +41,16 @@
 extern crate alloc;
 
 #[cfg(all(freestanding, feature = "run"))]
+#[path = "run/drawn.rs"]
+mod drawn;
+
+#[cfg(all(freestanding, feature = "run"))]
+#[path = "run/timed.rs"]
+mod timed;
+
+#[cfg(all(freestanding, feature = "run"))]
 mod program {
+    use alloc::boxed::Box;
     use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -49,7 +60,7 @@ mod program {
     use tairix_abi::fs::OpenFlags;
     use tairix_abi::input::KeyInput;
     use tairix_abi::window_ipc::{WindowEvent, WindowSizing};
-    use tairix_abi::Errno;
+    use tairix_abi::{Errno, ProcId};
     use tairix_appdata::RtHost;
     use tairix_appdata::{Opening, Publication, PublishWorker, Settings};
     use tairix_controls::damage::{self, Repaint};
@@ -59,11 +70,14 @@ mod program {
     use tairix_parallel::{JobRunner, Pool};
     use tairix_raster::surface::Surface;
     use tairix_rt::io::{StdInfo, Write};
+    use tairix_rt::sync::WorkerWake;
     use tairix_rt::work::{Worker, WorkerGuard};
-    use tairix_rt::File;
+    use tairix_rt::{ClockDelay, File, LogSink};
     use tairix_theme::ThemeRegistry;
+    use tairix_util::defer::JobQueue;
     use tairix_window::app::{self, AppWindow, Wake, WindowPane, EXIT_CHANNEL_LOST};
     use tairix_window::desktop::Desktop;
+    use tairix_window::standing::Standing;
     use tairix_window::{
         damage_in, key_input_event, pointer_input_events, pointer_point, Answer, EventDrain,
         EventError, EventMailbox, EventSource, Parked, WindowClient, WindowEvents,
@@ -74,7 +88,7 @@ mod program {
     use tairix_wintersun_app::cli::{self, drawn_seed_record, CliError, Launch, USAGE};
     use tairix_wintersun_app::error::ClientError;
     use tairix_wintersun_app::figures::{submerged, Cast};
-    use tairix_wintersun_app::frame::{Clock, Renderer, Scene};
+    use tairix_wintersun_app::frame::{Renderer, Scene};
     use tairix_wintersun_app::graphics::Graphics;
     use tairix_wintersun_app::input::{Command, Controls, Zoom as ZoomWay};
     use tairix_wintersun_app::landfall::{landfall, Landfall};
@@ -82,11 +96,11 @@ mod program {
     use tairix_wintersun_app::pacing::{Cadence, Motion, Pacer};
     use tairix_wintersun_app::presets;
     use tairix_wintersun_app::quality::{Detail, Ladder, RenderScale, Resolution};
-    use tairix_wintersun_app::reference;
     use tairix_wintersun_app::settings::{self, Request, SettingsWindow, Shown};
-    use tairix_wintersun_app::shell::{self, Shell};
+    use tairix_wintersun_app::shell;
     use tairix_wintersun_app::terrain::{Ask, ChunkDesk, HeldGround, Holding, Made, RoadDecals};
-    use tairix_wintersun_app::view::{Reduced, Viewport};
+    use tairix_wintersun_app::view::{Reach, Reduced, Viewport};
+    use tairix_wintersun_app::{record, reference};
     use tairix_wintersun_art::cache::MaterialCache;
     use tairix_wintersun_art::decal::{Bounds, Decal, Fray};
     use tairix_wintersun_art::splat::Warp;
@@ -110,6 +124,8 @@ mod program {
     use tairix_wintersun_world::params::RealmParams;
     use tairix_wintersun_world::realm::RealmField;
 
+    use crate::drawn::{Bringing, Drawn, Ended};
+
     /// The wait-set token the chunk worker's answer wake arrives under.
     const QUARRY_TOKEN: u64 = app::FIRST_APP_TOKEN;
 
@@ -121,6 +137,11 @@ mod program {
     /// under.
     const SCENE_TOKEN: u64 = app::FIRST_APP_TOKEN + 2;
 
+    /// The wait-set token the answers of the worker making what a GPU's frames
+    /// lack arrive under, and the one its swapchain's fills do.
+    pub(crate) const MAKER_TOKEN: u64 = app::FIRST_APP_TOKEN + 3;
+    pub(crate) const FILL_TOKEN: u64 = app::FIRST_APP_TOKEN + 4;
+
     /// Exit code for a realm that would not generate.
     const EXIT_NO_REALM: i32 = 85;
 
@@ -128,7 +149,7 @@ mod program {
     const EXIT_NO_FIGURE: i32 = 86;
 
     /// Exit code for a reference scene that could not be drawn.
-    const EXIT_NO_SCENE: i32 = 87;
+    pub(crate) const EXIT_NO_SCENE: i32 = 87;
 
     /// Exit code for a command line outside the grammar.
     const EXIT_USAGE: i32 = 2;
@@ -138,7 +159,7 @@ mod program {
     const PLAYER_KIND: EntityKind = EntityKind(1);
 
     /// The name this program states its refusals under.
-    const APP_NAME: &str = "wintersun";
+    pub(crate) const APP_NAME: &str = "wintersun";
 
     /// The client's park: its event mailbox, the chunk worker's answer
     /// wake, and the deadline of the next frame it owes.
@@ -151,8 +172,8 @@ mod program {
         /// The graphics store worker, or `None` for a scene that keeps no
         /// choice.
         publisher: Option<&'a Publisher>,
-        /// The reference scene's worker, or `None` in play.
-        scene: Option<&'a SceneWorker>,
+        /// The wake of the reference scene's worker, or `None` in play.
+        scene: Option<&'a WorkerWake>,
         /// What the loop and the park tell each other.
         signals: &'a Signals,
     }
@@ -171,6 +192,11 @@ mod program {
         /// Set when the park woke for a new desktop state, cleared when the
         /// loop adopts it.
         desktop_moved: Cell<bool>,
+        /// Set when the park woke for something a GPU's frames lacked being
+        /// made, and for one of its frames being filled, each cleared as the
+        /// loop takes it in.
+        made: Cell<bool>,
+        filled: Cell<bool>,
     }
 
     impl EventDrain for Park<'_> {
@@ -208,8 +234,16 @@ mod program {
                 }
                 Wake::App(SCENE_TOKEN) => {
                     if let Some(scene) = self.scene {
-                        scene.wake().drain();
+                        scene.drain();
                     }
+                    Ok(Parked::Interrupted)
+                }
+                Wake::App(MAKER_TOKEN) => {
+                    self.signals.made.set(true);
+                    Ok(Parked::Interrupted)
+                }
+                Wake::App(FILL_TOKEN) => {
+                    self.signals.filled.set(true);
                     Ok(Parked::Interrupted)
                 }
                 // The band moved, so the material tiles the frame holds
@@ -227,15 +261,6 @@ mod program {
                 }
                 Wake::Event | Wake::PressureUnchanged | Wake::App(_) => Ok(Parked::Served),
             }
-        }
-    }
-
-    /// The monotonic clock the per-pass measurement reads.
-    struct Monotonic;
-
-    impl Clock for Monotonic {
-        fn now_ns(&self) -> u64 {
-            tairix_rt::clock_get()
         }
     }
 
@@ -564,8 +589,13 @@ mod program {
 
     /// Everything the loop owns between frames.
     struct Session<'a> {
+        /// The channel, and the window where the CPU draws it.
         window: AppWindow,
-        shell: Shell,
+        /// The window where a GPU does.
+        drawn: Option<Box<Drawn>>,
+        /// Why a GPU draws the window no more, until the loop has the CPU do.
+        ended: Option<Ended>,
+        standing: Standing,
         camera: Camera,
         follow: Motion,
         /// The way the player's body faced at the last tick.
@@ -592,8 +622,10 @@ mod program {
         settings: Option<SettingsPane>,
         /// The desktop the windows are drawn for.
         look: Look,
-        /// The mailbox every window's events are addressed to.
+        /// The mailbox every window's events are addressed to, and the
+        /// wait-set the loop parks on.
         endpoint: u64,
+        set: u64,
         /// Whether the last settings present was refused, so a run of them
         /// is reported once.
         settings_refusing: bool,
@@ -603,11 +635,13 @@ mod program {
     }
 
     /// The window's side of a session: the window, the desktop it is drawn
-    /// for, and the mailbox its events reach.
+    /// for, the mailbox its events reach, and the wait-set they wake.
     struct Opened {
         window: AppWindow,
+        drawn: Option<Box<Drawn>>,
         look: Look,
         endpoint: u64,
+        set: u64,
     }
 
     impl<'a> Session<'a> {
@@ -624,18 +658,23 @@ mod program {
         ) -> Self {
             let Opened {
                 window,
+                drawn,
                 look,
                 endpoint,
+                set,
             } = opened;
+            let governor = Governor::new(reach(drawn.as_deref()));
             Self {
                 window,
-                shell: Shell::new(),
+                drawn,
+                ended: None,
+                standing: Standing::new(),
                 camera: Camera::new(start, Zoom::DEFAULT, bounds),
                 follow: Motion::still(start),
                 facing: Facing(0),
                 pacer: Pacer::new(TickRate::default_rate()),
                 controls: Controls::new(),
-                governor: Governor::new(),
+                governor,
                 renderer: Renderer::new(),
                 cache,
                 scaled: Reduced::default(),
@@ -648,9 +687,50 @@ mod program {
                 settings: None,
                 look,
                 endpoint,
+                set,
                 settings_refusing: false,
                 redraw_asked: false,
             }
+        }
+
+        /// The game's window.
+        fn window_id(&self) -> Option<u64> {
+            match &self.drawn {
+                Some(drawn) => Some(drawn.window()),
+                None => self.window.window_id(),
+            }
+        }
+
+        /// Its shape.
+        fn mode(&self) -> Option<DisplayMode> {
+            match &self.drawn {
+                Some(drawn) => Some(drawn.mode()),
+                None => self.window.mode().copied(),
+            }
+        }
+
+        /// The CPU draws the game from here on, in a window of its own: the
+        /// GPU's was lost for `reason`. The exit code where none can be
+        /// asked for ends the client.
+        fn fall_back(&mut self, reason: &Ended) -> Result<(), i32> {
+            let Some(drawn) = self.drawn.take() else {
+                return Ok(());
+            };
+            let reason = alloc::format!("{reason}");
+            drawn.give_up(self.window.client(), self.set, &reason);
+            self.standing = Standing::new();
+            // The window its keys went down in tells of none coming up.
+            self.controls.release_all();
+            self.governor = Governor::new(Reach::Capped);
+            open_window(&mut self.window, &self.look.desktop, self.endpoint)
+        }
+    }
+
+    /// How much of the window what draws it reaches: a GPU's engine all of it.
+    fn reach(drawn: Option<&Drawn>) -> Reach {
+        match drawn {
+            Some(_) => Reach::Whole,
+            None => Reach::Capped,
         }
     }
 
@@ -731,14 +811,19 @@ mod program {
     /// The deepest step of the ladder that still draws figures readably in a
     /// `mode` window at the camera's zoom.
     fn readable_floor(session: &Session<'_>, mode: &DisplayMode) -> Ladder {
-        Ladder::floor(mode.width_px, mode.height_px, session.camera.zoom())
+        let window = (mode.width_px, mode.height_px);
+        Ladder::floor(
+            window,
+            reach(session.drawn.as_deref()),
+            session.camera.zoom(),
+        )
     }
 
     /// The coarsest render scale that still draws figures readably in the
     /// game's window at its zoom.
     fn readable(session: &Session<'_>) -> Resolution {
-        session.window.mode().map_or(Resolution::Half, |mode| {
-            readable_floor(session, mode).detail().resolution
+        session.mode().map_or(Resolution::Half, |mode| {
+            readable_floor(session, &mode).detail().resolution
         })
     }
 
@@ -746,8 +831,8 @@ mod program {
     /// and present the frame — on `auto`, no deeper down the ladder than the
     /// window and the zoom let figures stay readable.
     ///
-    /// Answers whether a frame reached the window, so only a frame that was
-    /// drawn is measured against the budget.
+    /// Answers whether a frame was drawn, so only one that was is measured
+    /// against the budget.
     fn draw(
         session: &mut Session<'_>,
         world: &World,
@@ -755,8 +840,8 @@ mod program {
         player: EntityId,
         runner: &dyn JobRunner,
         now: u64,
-    ) -> Result<bool, Errno> {
-        let Some(mode) = session.window.mode().copied() else {
+    ) -> Result<bool, i32> {
+        let Some(mode) = session.mode() else {
             return Ok(false);
         };
         if *session.choice.live() == Graphics::Auto {
@@ -764,9 +849,14 @@ mod program {
             session.governor.hold(floor);
         }
         match draw_frame(session, (world, decals), player, runner, now, &mode) {
-            Ok(()) => {
+            Ok(drawn) => {
                 session.refusing = false;
-                Ok(true)
+                Ok(drawn)
+            }
+            // Its frames are the CPU's from here on, the next of them soon.
+            Err(Unpresented::Ended(ended)) => {
+                session.fall_back(&ended)?;
+                Ok(false)
             }
             // Said once for a run of refused frames rather than once a frame.
             Err(Unpresented::Refused(err)) => {
@@ -775,7 +865,11 @@ mod program {
                 }
                 Ok(false)
             }
-            Err(Unpresented::Lost(err)) => Err(err),
+            Err(Unpresented::Lost(err)) => Err(app::fail(
+                APP_NAME,
+                EXIT_CHANNEL_LOST,
+                format_args!("present refused ({err})"),
+            )),
         }
     }
 
@@ -785,6 +879,18 @@ mod program {
         Refused(ClientError),
         /// The session would not take it.
         Lost(Errno),
+        /// A GPU draws the game no more.
+        Ended(Ended),
+    }
+
+    impl From<Ended> for Unpresented {
+        fn from(ended: Ended) -> Self {
+            match ended {
+                // No fault of the GPU's: it is described again, as the CPU's is.
+                Ended::Client(err) => Self::Refused(err),
+                ended => Self::Ended(ended),
+            }
+        }
     }
 
     impl From<ClientError> for Unpresented {
@@ -799,8 +905,9 @@ mod program {
         }
     }
 
-    /// Draw the frame `mode`'s window shows and present it, withholding one
-    /// that could not be drawn so the window keeps the last one that was.
+    /// Draw the frame `mode`'s window shows and present it, answering whether
+    /// one was, and withholding one that could not be drawn so the window
+    /// keeps the last one that was.
     fn draw_frame(
         session: &mut Session<'_>,
         (world, decals): (&World, &[Decal<'_>]),
@@ -808,9 +915,8 @@ mod program {
         runner: &dyn JobRunner,
         now: u64,
         mode: &DisplayMode,
-    ) -> Result<(), Unpresented> {
+    ) -> Result<bool, Unpresented> {
         let detail = in_force(session);
-        let view = Viewport::new(mode.width_px, mode.height_px, detail.resolution.scale())?;
         pose_player(session, world.ground().solved(), player, now);
         let scene = Scene {
             camera: session.camera,
@@ -824,6 +930,12 @@ mod program {
             cast: &session.cast,
         };
 
+        if let Some(drawn) = &mut session.drawn {
+            let took = drawn.draw(session.window.client(), &scene, (runner, &ClockDelay))?;
+            session.times = took.unwrap_or(session.times);
+            return Ok(took.is_some());
+        }
+        let view = Viewport::new(mode.width_px, mode.height_px, detail.resolution.scale())?;
         let (renderer, cache, scaled) = (
             &mut session.renderer,
             &mut session.cache,
@@ -831,16 +943,16 @@ mod program {
         );
         let mut times = FrameTimes::new();
         let Some(whole) = DamageList::whole(mode) else {
-            return Ok(());
+            return Ok(false);
         };
         session.window.try_present(&whole, |surface| {
             view.draw_into(surface, scaled, |target| {
-                renderer.render(target, &view, &scene, cache, runner, &Monotonic)
+                renderer.render(target, &view, &scene, cache, runner, &ClockDelay)
             })
             .map(|measured| times = measured)
         })??;
         session.times = times;
-        Ok(())
+        Ok(true)
     }
 
     /// What one read of the event stream came to.
@@ -861,7 +973,10 @@ mod program {
                     if let Some(pane) = session.settings.take() {
                         let _ = pane.pane.close(session.window.client());
                     }
-                    let _ = session.window.close();
+                    let _ = match session.drawn.take() {
+                        Some(drawn) => session.window.client().close(drawn.window()),
+                        None => session.window.close(),
+                    };
                     return Served::Stop(0);
                 }
                 Served::Applied
@@ -872,7 +987,10 @@ mod program {
                 app::report(APP_NAME, refused);
                 // A game window the desktop would not open leaves the client
                 // nothing to be.
-                if session.window.refused(&refused) {
+                let drawn = session.drawn.as_ref().map(|drawn| drawn.window());
+                if session.window.refused(&refused)
+                    || drawn.is_some_and(|window| app::refused_create(&refused, window))
+                {
                     return Served::Stop(app::fail(
                         APP_NAME,
                         EXIT_CHANNEL_LOST,
@@ -905,8 +1023,14 @@ mod program {
                 continue;
             };
             let Session {
-                window, settings, ..
+                window,
+                settings,
+                drawn,
+                ..
             } = session;
+            if let Some(drawn) = drawn.as_mut().filter(|drawn| drawn.window() == window_id) {
+                drawn.look_again();
+            }
             if let Some(pane) = settings.as_mut().filter(|pane| pane.id() == window_id) {
                 let _ = pane.pane.present_deferred(window.client(), &pane.surface);
             }
@@ -927,24 +1051,36 @@ mod program {
             }
             return false;
         }
-        if window.is_some() && window != session.window.window_id() {
+        if window.is_some() && window != session.window_id() {
             return false;
+        }
+        if let Some(drawn) = &mut session.drawn {
+            if drawn.event(event) {
+                return false;
+            }
+        }
+        let moved = session.standing.hear(event);
+        if moved.let_go {
+            session.controls.release_all();
+        }
+        if let Some(drawn) = session.drawn.as_mut().filter(|_| moved.on_show) {
+            drawn.look_again();
         }
         match *event {
             WindowEvent::Resized {
                 width_px,
                 height_px,
-                state,
                 ..
-            } => {
-                session.shell.resized(width_px, height_px, state);
-                session.window.resize(app::mode_for(width_px, height_px));
-            }
-            WindowEvent::Focus { focused, .. } => {
-                if session.shell.focus(focused) {
-                    session.controls.release_all();
+            } => match &mut session.drawn {
+                Some(drawn) => {
+                    if let Err(ended) = drawn.resize((width_px, height_px)) {
+                        session.ended = Some(ended);
+                    }
                 }
-            }
+                None => {
+                    session.window.resize(app::mode_for(width_px, height_px));
+                }
+            },
             WindowEvent::Key { key, .. } => {
                 if let Some(command) = session.controls.apply_key(&key) {
                     return command_applied(session, command);
@@ -953,10 +1089,17 @@ mod program {
             WindowEvent::Pointer { x, y, action, .. } => {
                 session.controls.apply_pointer(x, y, action);
             }
-            WindowEvent::Minimized { .. } => session.shell.minimized(),
             WindowEvent::CloseRequested { .. } => return true,
-            WindowEvent::ContentReleased { .. } => session.window.release_frames(),
-            WindowEvent::RedrawRequested { .. } => session.redraw_asked = true,
+            WindowEvent::ContentReleased { .. } => match &mut session.drawn {
+                Some(drawn) => drawn.release_frames(),
+                None => session.window.release_frames(),
+            },
+            WindowEvent::RedrawRequested { .. } => {
+                session.redraw_asked = true;
+                if let Some(drawn) = &mut session.drawn {
+                    drawn.redraw();
+                }
+            }
             WindowEvent::AppBarMenu { item, .. } => match BarCommand::from_item(item) {
                 Some(BarCommand::Settings) => open_settings(session),
                 Some(BarCommand::Quit) => return true,
@@ -1201,12 +1344,12 @@ mod program {
             }
             Command::Resize(want) => {
                 let want = if want.is_fullscreen() {
-                    session.shell.fullscreen_toggle()
+                    session.standing.fullscreen_toggle()
                 } else {
                     want
                 };
-                if let Some(ask) = session.shell.request(want) {
-                    if let Some(id) = session.window.window_id() {
+                if let Some(ask) = session.standing.request(want) {
+                    if let Some(id) = session.window_id() {
                         if let Err(err) = session.window.client().set_size_state(id, ask) {
                             app::report(APP_NAME, format_args!("size state refused: {err}"));
                         }
@@ -1251,8 +1394,23 @@ mod program {
         let (width, height) = desktop.window_size(shell::OPEN_WIDTH, shell::OPEN_HEIGHT);
         let mode = app::mode_for(width, height);
         window
-            .open(endpoint, &mode, "WinterSun", shell::SIZING)
+            .open(endpoint, &mode, shell::TITLE, shell::SIZING)
             .map_err(|err| app::fail(APP_NAME, err.code(), err))
+    }
+
+    /// Open the game's window: drawn by what came of `gpu`, or in `window` by the
+    /// CPU. The exit code where neither can be asked for ends the client.
+    fn open_drawn(
+        (window, gpu): (&mut AppWindow, Option<Bringing>),
+        desktop: &Desktop,
+        (endpoint, set): (u64, u64),
+    ) -> Result<Option<Box<Drawn>>, i32> {
+        let size = desktop.window_size(shell::OPEN_WIDTH, shell::OPEN_HEIGHT);
+        let drawn = gpu.and_then(|gpu| gpu.finish(window.client(), (endpoint, set), size));
+        if drawn.is_none() {
+            open_window(window, desktop, endpoint)?;
+        }
+        Ok(drawn)
     }
 
     /// The client's whole life.
@@ -1269,6 +1427,7 @@ mod program {
         // reference scene.
         let world = match launch {
             Launch::Help => return tairix_help::print_own_short_help(APP_NAME, Some(USAGE)),
+            Launch::Time => return crate::timed::time(),
             Launch::ReferenceScene => None,
             Launch::Play(named) => {
                 Some(named.map_or_else(|| (drawn_seed(), true), |seed| (seed, false)))
@@ -1287,6 +1446,8 @@ mod program {
             return reference_scene(window, look, binding.endpoint(), binding.set());
         };
 
+        // Made ready while the realm is generated, which takes longer.
+        let gpu = Bringing::begin(binding.set());
         let params = RealmParams::default_realm(seed);
         let Ok(field) = RealmField::generate(params) else {
             return app::fail(APP_NAME, EXIT_NO_REALM, "the realm could not be generated");
@@ -1308,13 +1469,13 @@ mod program {
                 "the motion set's clips could not be built",
             );
         };
-        play(window, look, &binding, field, &clips)
+        play((window, gpu), look, &binding, field, &clips)
     }
 
     /// Play in the realm `field` holds, with figures moving through `clips`,
-    /// until the player leaves.
+    /// until the player leaves, in a window what came of `gpu` draws.
     fn play(
-        mut window: AppWindow,
+        (mut window, gpu): (AppWindow, Option<Bringing>),
         look: Look,
         binding: &app::Binding,
         field: RealmField,
@@ -1372,9 +1533,11 @@ mod program {
         // A declared presence belongs to the process, so it goes out before
         // the window: the slot carries its menu from the moment it appears.
         declare_app_bar(window.client(), binding.endpoint(), false);
-        if let Err(code) = open_window(&mut window, &look.desktop, binding.endpoint()) {
-            return code;
-        }
+        let (endpoint, set) = (binding.endpoint(), binding.set());
+        let drawn = match open_drawn((&mut window, gpu), &look.desktop, (endpoint, set)) {
+            Ok(drawn) => drawn,
+            Err(code) => return code,
+        };
         let Some(server) = window.client().session() else {
             return app::fail(
                 APP_NAME,
@@ -1386,8 +1549,10 @@ mod program {
         let mut session = Session::new(
             Opened {
                 window,
+                drawn,
                 look,
-                endpoint: binding.endpoint(),
+                endpoint,
+                set,
             },
             (start, realm_bounds(params)),
             cast,
@@ -1578,8 +1743,15 @@ mod program {
                 .settings
                 .as_mut()
                 .and_then(|pane| pane.content.deadline_ns(now));
-            let frame = session.shell.running().then(|| cadence.due());
-            signals.deadline_ns.set(frame.into_iter().chain(held).min());
+            let frame = session.standing.on_show().then(|| match &session.drawn {
+                None => Some(cadence.due()),
+                // The display paces a GPU's frames: an event says when the
+                // next may be drawn.
+                Some(drawn) => drawn.due(now),
+            });
+            signals
+                .deadline_ns
+                .set(frame.flatten().into_iter().chain(held).min());
             let waited = events.wait(session.window.client());
             if signals.pressure_moved.replace(false) {
                 session.cache.enforce_pressure();
@@ -1593,13 +1765,18 @@ mod program {
             if let Some(code) = drain(session, waited, &mut events) {
                 return code;
             }
+            if let Err(ended) = took_in(session, signals) {
+                if let Err(code) = session.fall_back(&ended) {
+                    return code;
+                }
+            }
             advance_settings(session);
             // After the drain, so a write the worker was woken for and one a
             // machine with no worker carried out inline are both adopted
             // before the frame they affect.
             collect_published(session);
             let now = tairix_rt::clock_get();
-            if session.shell.running() {
+            if session.standing.on_show() {
                 if session.pacer.paused() {
                     session.pacer.resume(now);
                 }
@@ -1611,8 +1788,10 @@ mod program {
 
             let alpha = session.pacer.alpha();
             session.camera.look_at(session.follow.at(alpha));
-            if let Some(mode) = session.window.mode().copied() {
-                if let Ok(view) = Viewport::new(mode.width_px, mode.height_px, RenderScale::ONE) {
+            if let Some(mode) = session.mode() {
+                let window = (mode.width_px, mode.height_px);
+                let reach = reach(session.drawn.as_deref());
+                if let Ok(view) = Viewport::reaching(window, RenderScale::ONE, reach) {
                     world.request_visible(&session.camera, &view, quarry, armed);
                 }
             }
@@ -1621,16 +1800,36 @@ mod program {
             // frames — input, a worker's answer, the settings window — leaves
             // the picture to the next, and a minimized window keeps the
             // region the session released.
-            if session.shell.running() && cadence.is_due(now) {
+            let due = match &session.drawn {
+                Some(drawn) => drawn.due(now).is_some_and(|due| due <= now),
+                None => cadence.is_due(now),
+            };
+            if session.standing.on_show() && due {
                 cadence.begun(now, session.look.desktop.refresh());
                 match draw(session, world, decals, player, pool, now) {
                     Ok(true) => governed(session, now),
                     Ok(false) => {}
-                    Err(_) => return app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused"),
+                    Err(code) => return code,
                 }
             }
             refresh_settings(session);
         }
+    }
+
+    /// Take in what a GPU's frames were given and what became of them, or why it
+    /// draws the window no more.
+    fn took_in(session: &mut Session<'_>, signals: &Signals) -> Result<(), Ended> {
+        let made = signals.made.replace(false);
+        let filled = signals.filled.replace(false);
+        if let Some(drawn) = &mut session.drawn {
+            if made {
+                drawn.wake().drain();
+            }
+            if let Err(ended) = drawn.service(session.window.client(), filled) {
+                session.ended.get_or_insert(ended);
+            }
+        }
+        session.ended.take().map_or(Ok(()), Err)
     }
 
     /// On `auto`, hand the governor the frame just drawn, saying once when
@@ -1639,7 +1838,7 @@ mod program {
         if *session.choice.live() != Graphics::Auto {
             return;
         }
-        let Some(mode) = session.window.mode().copied() else {
+        let Some(mode) = session.mode() else {
             return;
         };
         let floored = session.governor.floored();
@@ -1722,35 +1921,36 @@ mod program {
         }
     }
 
+    /// The reference scene's realm, generated across `pool`, and what its figures
+    /// move through, or the exit code of the refusal, stated.
+    pub(crate) fn reference_stage(pool: &Pool) -> Result<(reference::World, Set), i32> {
+        let world = reference::World::generate(pool)
+            .map_err(|_| (EXIT_NO_REALM, "the reference realm could not be generated"));
+        let motion = Set::new().map_err(|_| (EXIT_NO_FIGURE, "the motion set could not be built"));
+        let stage = world.and_then(|world| Ok((world, motion?)));
+        let (world, motion) = stage.map_err(|(code, why)| app::fail(APP_NAME, code, why))?;
+        if motion.clips().is_err() {
+            let why = "the motion set's clips could not be built";
+            return Err(app::fail(APP_NAME, EXIT_NO_FIGURE, why));
+        }
+        Ok((world, motion))
+    }
+
     /// The reference scene in the game's window, held still until the player
     /// leaves.
     fn reference_scene(mut window: AppWindow, look: Look, endpoint: u64, set: u64) -> i32 {
+        let gpu = Bringing::begin(set);
         let online = tairix_procinfo::online_cpus(&tairix_procinfo::IpcTransport);
         let pool = app::pool_across(APP_NAME, online, "generating the reference realm");
-        let Ok(world) = reference::World::generate(&pool) else {
-            return app::fail(
-                APP_NAME,
-                EXIT_NO_REALM,
-                "the reference realm could not be generated",
-            );
+        let (world, motion) = match reference_stage(&pool) {
+            Ok(stage) => stage,
+            Err(code) => return code,
         };
-        let Ok(motion) = Set::new() else {
-            return app::fail(
-                APP_NAME,
-                EXIT_NO_FIGURE,
-                "the motion set could not be built",
-            );
+        let opened = open_drawn((&mut window, gpu), &look.desktop, (endpoint, set));
+        let drawn = match opened {
+            Ok(drawn) => drawn,
+            Err(code) => return code,
         };
-        if motion.clips().is_err() {
-            return app::fail(
-                APP_NAME,
-                EXIT_NO_FIGURE,
-                "the motion set's clips could not be built",
-            );
-        }
-        if let Err(code) = open_window(&mut window, &look.desktop, endpoint) {
-            return code;
-        }
         let Some(server) = window.client().session() else {
             return app::fail(
                 APP_NAME,
@@ -1758,6 +1958,16 @@ mod program {
                 "the desktop did not identify itself",
             );
         };
+        let opened = Opened {
+            window,
+            drawn,
+            look,
+            endpoint,
+            set,
+        };
+        if opened.drawn.is_some() {
+            return drawn_scene(opened, (world, &motion), &Arc::new(pool), server);
+        }
         let bounds = realm_bounds(world.params());
         let scene = Arc::new(SceneWorker::new(
             paint_scene,
@@ -1776,12 +1986,26 @@ mod program {
         // The scene keeps no choice and declares no slot, so no settings
         // window is ever asked for; it draws nothing of its own either, its
         // worker drawing every frame.
-        let mut session = Session::new(
-            Opened {
-                window,
-                look,
-                endpoint,
-            },
+        let mut session = still_session(opened, bounds);
+        // Never armed: nothing in the scene moves, so no frame is ever owed.
+        let signals = Signals::default();
+        let events = WindowEvents::new(Park {
+            mailbox: EventMailbox::new(endpoint, server),
+            set,
+            quarry: None,
+            publisher: None,
+            scene: Some(scene.wake()),
+            signals: &signals,
+        });
+        reference_loop(&mut session, &scene, events, &signals)
+    }
+
+    /// The session a window holding the scene is served by: it keeps no choice and
+    /// declares no slot, so no settings window is ever asked for, and has no tile of
+    /// its own, the scene's being kept with it.
+    fn still_session<'a>(opened: Opened, bounds: Bounds) -> Session<'a> {
+        Session::new(
+            opened,
             (WorldPoint { x: 0, y: 0 }, bounds),
             Cast::new(),
             Publication::new(Graphics::Ultra),
@@ -1792,18 +2016,158 @@ mod program {
                 tairix_rt::pressure::gauge(),
                 &Journal,
             ),
-        );
-        // Never armed: nothing in the scene moves, so no frame is ever owed.
+        )
+    }
+
+    /// The scene's world, sent to have the ground a window of a size needs made,
+    /// and back with what came of it.
+    type Errand = (Box<reference::World>, (u32, u32));
+    type Returned = (Errand, Result<(), ClientError>);
+
+    /// The worker that ground is made on, so it holds up none of the window's
+    /// events.
+    type Groundwork = Worker<
+        Arc<Pool>,
+        Option<Errand>,
+        Option<Returned>,
+        JobQueue<Option<Errand>, Option<Returned>>,
+    >;
+
+    fn make_ground(pool: &mut Arc<Pool>, errand: &mut Option<Errand>) -> Option<Returned> {
+        let (mut world, size) = errand.take()?;
+        let made = Viewport::reaching(size, RenderScale::ONE, Reach::Whole)
+            .and_then(|view| world.prepare(reference::Shot::window(&view), &**pool));
+        Some(((world, size), made))
+    }
+
+    /// The scene drawn by a GPU: its frames are drawn as a game's are until
+    /// nothing of one is yet to come, and again as the window's size changes or
+    /// the session asks for its picture. A GPU lost ends the client: another
+    /// picture in the scene's place would defeat the one thing this mode is for.
+    fn drawn_scene(
+        opened: Opened,
+        (world, motion): (reference::World, &Set),
+        pool: &Arc<Pool>,
+        server: ProcId,
+    ) -> i32 {
+        let (endpoint, set) = (opened.endpoint, opened.set);
+        let bounds = realm_bounds(world.params());
+        let groundwork = Worker::queued(make_ground, Arc::clone(pool), WorkerWake::create(), 1);
+        let Ok(groundwork) = groundwork.map(Arc::new) else {
+            return app::fail(APP_NAME, EXIT_NO_SCENE, "no memory for the scene's worker");
+        };
+        app::start_worker(APP_NAME, &groundwork, set, SCENE_TOKEN, "scene");
+        let _guard = WorkerGuard::new(&groundwork);
+        let mut session = still_session(opened, bounds);
         let signals = Signals::default();
-        let events = WindowEvents::new(Park {
+        let mut events = WindowEvents::new(Park {
             mailbox: EventMailbox::new(endpoint, server),
             set,
             quarry: None,
             publisher: None,
-            scene: Some(&scene),
+            scene: Some(groundwork.wake()),
             signals: &signals,
         });
-        reference_loop(&mut session, &scene, events, &signals)
+        let mut still = Still {
+            world: Some(Box::new(world)),
+            ground: None,
+            owed: true,
+            recorded: None,
+        };
+        let undrawn = |reason: String| {
+            record::not_drawn_by_a_gpu(&LogSink, &reason);
+            app::fail(APP_NAME, EXIT_NO_SCENE, reason)
+        };
+        loop {
+            match still.advance(&mut session, (&groundwork, motion, pool)) {
+                Ok(again) => signals.deadline_ns.set(again.then(tairix_rt::clock_get)),
+                Err(reason) => return undrawn(reason),
+            }
+            let waited = events.wait(session.window.client());
+            adopt_desktop(&mut session, &signals.desktop_moved);
+            if let Some(code) = drain(&mut session, waited, &mut events) {
+                return code;
+            }
+            if let Err(ended) = took_in(&mut session, &signals) {
+                return undrawn(alloc::format!("{ended}"));
+            }
+            still.owed |= core::mem::take(&mut session.redraw_asked);
+        }
+    }
+
+    /// The scene a GPU draws, held still.
+    struct Still {
+        /// Its world, while no ground is being made for it.
+        world: Option<Box<reference::World>>,
+        /// The window whose ground is made.
+        ground: Option<(u32, u32)>,
+        /// Whether a frame is to be drawn whatever the last one showed: there is
+        /// none of this size, or the session wants it again.
+        owed: bool,
+        /// The extent the scene was last recorded as on screen at.
+        recorded: Option<(u32, u32)>,
+    }
+
+    impl Still {
+        /// Ask for the ground the window's size needs, or draw a frame where one is
+        /// owed and may be drawn: whether another may be drawn at once.
+        fn advance(
+            &mut self,
+            session: &mut Session<'_>,
+            (groundwork, motion, pool): (&Groundwork, &Set, &Pool),
+        ) -> Result<bool, String> {
+            let size = loop {
+                while let Some(((world, size), made)) = groundwork.collect().flatten() {
+                    made.map_err(|err| {
+                        alloc::format!("the scene's ground could not be made: {err}")
+                    })?;
+                    self.world = Some(world);
+                    self.ground = Some(size);
+                }
+                let Some(size) = window_extent(session) else {
+                    return Ok(false);
+                };
+                if self.ground == Some(size) {
+                    break size;
+                }
+                self.owed = true;
+                // One world, so its one errand has the queue's room.
+                let world = self.world.take();
+                let asked = world.map(|world| groundwork.submit(Some((world, size))));
+                // Carried out here for want of a worker, its answer is waiting.
+                if !matches!(asked, Some(Ok(true))) {
+                    return Ok(false);
+                }
+            };
+            let (Some(world), Some(drawn)) = (&mut self.world, &mut session.drawn) else {
+                return Ok(false);
+            };
+            if drawn.lacks_for_good() {
+                let why = "the reference scene could not be drawn: a ground's tile was refused";
+                return Err(String::from(why));
+            }
+            if !self.owed && !drawn.fuller() {
+                if drawn.settled() && self.recorded != Some(size) && drawn.idle() {
+                    record::reference_shown(&LogSink, size);
+                    self.recorded = Some(size);
+                }
+                return Ok(false);
+            }
+            let clips = motion.clips().map_err(|_| ClientError::Figure);
+            let view = Viewport::reaching(size, RenderScale::ONE, Reach::Whole);
+            let client = session.window.client();
+            let drew = clips
+                .and_then(|clips| {
+                    let view = view?;
+                    world.scene(&clips, reference::Shot::window(&view), pool, |scene| {
+                        Ok(drawn.draw(client, scene, (pool, &ClockDelay)))
+                    })
+                })
+                .map_err(|err| alloc::format!("the reference scene could not be drawn: {err}"))?
+                .map_err(|ended| alloc::format!("{ended}"))?;
+            self.owed &= drew.is_none();
+            Ok((self.owed || drawn.fuller()) && drawn.supplied())
+        }
     }
 
     /// Serve the reference scene's window: a frame is asked of the scene's
@@ -1879,10 +2243,7 @@ mod program {
 
     /// The extent the window's mode reports, where it has one.
     fn window_extent(session: &Session<'_>) -> Option<(u32, u32)> {
-        session
-            .window
-            .mode()
-            .map(|mode| (mode.width_px, mode.height_px))
+        session.mode().map(|mode| (mode.width_px, mode.height_px))
     }
 
     /// Present `shown`, the scene's last frame, where the window is the extent

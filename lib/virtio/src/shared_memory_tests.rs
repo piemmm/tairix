@@ -100,6 +100,21 @@ fn parts_are_whole_pages_placed_first_fit_until_the_region_is_full() {
 }
 
 #[test]
+fn a_part_given_back_tells_how_much_is_free_about_it() {
+    let mut held = region(6);
+    let parts = [1, 2, 1, 2].map(|pages| held.reserve(pages * PAGE).expect("room"));
+    let [first, second, third, last] = parts;
+    assert_eq!(held.release(second).expect("held"), 2 * PAGE, "alone");
+    assert_eq!(held.release(last).expect("held"), 2 * PAGE, "to the end");
+    assert_eq!(
+        held.release(first).expect("held"),
+        3 * PAGE,
+        "from the start"
+    );
+    assert_eq!(held.release(third).expect("held"), 6 * PAGE, "all of it");
+}
+
+#[test]
 fn a_mapped_part_is_never_released_and_its_pages_are_not_reused() {
     let mapper = Mapper::over(4 * PAGE);
     let mut held = region(4);

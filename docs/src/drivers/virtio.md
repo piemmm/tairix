@@ -73,28 +73,29 @@ and the device drivers carry only the device-specific wire format.
   hold them with `VirtioError::QueueTooShallow`, before any ring is carved or
   handed to the device, rather than capping the queue silently and failing a
   request once the driver has begun it.
-- **One batch of requests at a time** (`RequestQueue`), over a split queue:
-  the one submit-and-wait the request/response drivers (virtio-blk,
-  virtio-crypto, the virtio-sound and virtio-net control queues, virtio-gpu's
-  cursor queue) share. `submit_and_wait` is a batch of one;
-  `submit_all_and_wait` publishes a chain per request with one notify, and
-  publishes nothing unless the queue holds every chain at once. A batch waits
-  at most its budget in all — each wait after a wake is given what is left of it,
-  measured on the host's clock (`VirtioHost::now_ns`), so a device that keeps
-  waking the driver cannot stretch it — and a storm of wakes ends sooner at
-  `MAX_COMPLETION_WAKES`. A wait that times out, or could not be made at all
-  (a host answers a revoked or refused interrupt binding with an immediate
-  `TimedOut`), ends the batch `DeviceOffline` once the ring has been read
-  again, so a completion whose interrupt was lost is still taken; a wake that
-  brings part of a batch is no idle wake. With nothing out, a completion in
-  the ring answers nothing, so a batch is refused rather than published over
-  it. A batch the device leaves unanswered fails to its caller, but every
-  chain not yet back, and every buffer it names, stays the device's: `settle`
-  retires the batch once the device hands its last chain back, notifying the
-  device again meanwhile at most once per the batch's budget however often it
-  is called, and until then nothing is published, so a late completion is
-  never taken for a later request's and no request stages over memory the
-  device may still read or write. Every driver stages
+- **One request at a time** (`RequestQueue`), over a split queue: the one
+  submit-and-wait the request/response drivers (virtio-blk, virtio-crypto, the
+  virtio-sound and virtio-net control queues, virtio-gpu's cursor queue)
+  share. A request waits at most its budget in all — each wait after a wake is
+  given what is left of it, measured on the host's clock
+  (`VirtioHost::now_ns`), so a device that keeps waking the driver cannot
+  stretch it — and a storm of the device's own wakes ends sooner at
+  `MAX_COMPLETION_WAKES`. A wake the device did not raise (`ack_interrupt`
+  says) is another's on a shared line, and no storm of this one's. A wait that
+  times out, or could not be made at all (a host answers a revoked or refused
+  interrupt binding with an immediate `TimedOut`), ends the request
+  `DeviceOffline` once the ring has been read again, so a completion whose
+  interrupt was lost is still taken. A wake that leaves a request out has the
+  device's interrupt acknowledged before the next wait, which a wired line
+  still raised would end at once, and the ring is read again after. With
+  nothing out, a completion in the ring answers nothing, so a request is
+  refused rather than published over it. A request the device leaves
+  unanswered fails to its caller, but its chain, and every buffer it names,
+  stays the device's: `settle` retires it once the device hands the chain
+  back, notifying the device again meanwhile at most once per the request's
+  budget however often it is called, and until then nothing is published, so a
+  late completion is never taken for a later request's and no request stages
+  over memory the device may still read or write. Every driver stages
   a status no device writes into each reply before the request, so a
   completion that wrote none is refused rather than read as the last
   request's, and a payload the device writes into reused staging — a
@@ -117,9 +118,10 @@ and the device drivers carry only the device-specific wire format.
   answer is attributed by the head of the chain the device hands back, so a
   late answer is still its own request's: no request waits on another's, and
   a request's buffers stay the device's until its own answer comes. `wait`
-  waits for a set of tickets alone, taking every other answer meanwhile, on
-  the same budget and wake-storm bound as `RequestQueue` (the two share one
-  wait loop). Records answered but not yet retired count against the queue's
+  waits for a set of tickets alone, taking every other answer meanwhile and
+  any posted before its last acknowledgement, which no later interrupt would
+  tell of, on the same budget and wake-storm bound as `RequestQueue` (the two
+  share one wait loop). Records answered but not yet retired count against the queue's
   size, so a caller that never retires is refused rather than growing the
   table without bound.
 - **Drains are bounded.** A pass over a used ring the driver drains in bulk
@@ -427,11 +429,16 @@ keeping the provenance strict-provenance miri checks, and an extent
 running past its slab is a `DeviceFault`, as a device confined by a
 translation unit finds nothing there. It is the one test host every virtio
 driver's tests run on: each wait plays a scripted `MockWait` (the device
-answers, a wake with nothing done, silence for the whole budget, a wait
-refused at once, or a completion whose interrupt is lost) and advances the
+answers, a wake of its own with nothing done, one of another's on its line,
+silence for the whole budget, a wait refused at once, or a completion whose
+interrupt is lost) and advances the
 host's clock by what that wait would have taken, and an attached shared
 `MockTransport` (`MockTransport::into_shared`) is drained on the waited
-queue, as a device completing on its interrupt would.
+queue, as a device completing on its interrupt would; with none attached a
+wait hears nothing. The mock holds its line raised from each completion until
+it is acknowledged, as a wired one is, and a wait the device would answer
+fires with nothing more done while it is; `before_next_ack` has the device act
+in the moment before an acknowledgement reaches it.
 
 ### Kernel host (`KernelVirtioHost`)
 

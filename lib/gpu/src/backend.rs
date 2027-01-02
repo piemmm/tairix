@@ -62,6 +62,8 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
     /// Whether the model's deadlines need watching from outside: a backend
     /// that meters its own work ends an overrun itself.
     const WATCHED: bool;
+    /// Whether each thing made of a context may wait behind another being made.
+    const IN_TURN: bool;
 
     /// The host bytes a memory of `size` keeps beside the bytes asked for.
     fn overhead(size: u64) -> u64;
@@ -133,7 +135,8 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
     ) -> Result<(Self::Image, MemoryRequirements), Error>;
 
     /// Place `image` at `offset` into `memory`, where its requirements of
-    /// `size` bytes were proved met, its every texel then reading zero. Made
+    /// `size` bytes were proved met, its every texel then reading zero but of
+    /// one no pass keeps, which only a pass reads and clears first. Made
     /// without the device's lock.
     fn place(
         &self,

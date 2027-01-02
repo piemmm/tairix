@@ -24,6 +24,7 @@ pub mod bounded;
 pub mod ir;
 mod lower;
 mod prune;
+mod settle;
 
 pub use lower::{lower, Lanes, MAX_PROGRAM_INSTRUCTIONS};
 

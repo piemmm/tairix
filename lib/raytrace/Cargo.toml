@@ -32,6 +32,8 @@ tairix-colour = { path = "../colour", version = "=0.0.0" }
 # Water's work on a land: drainage, incision, creep and slumping, droplet
 # erosion, and the router a road finds its way by.
 tairix-terrain = { path = "../terrain", version = "=0.0.0" }
+# The transform its running water is worked out by.
+tairix-fourier = { path = "../fourier", version = "=0.0.0" }
 # The countryside a farmed land is laid out in: its holdings, the ways between
 # its farms and villages, its fields, their boundaries and gates, and the
 # farmsteads' yards.

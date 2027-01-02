@@ -64,8 +64,8 @@ process sees it.
   it is answered, and host-visible memory is a blob mapped into the
   host-visible region. The display loop alone touches the device: the GPU
   side's orders reach it through a desk it serves after every display command
-  it waited for, roused through a port only this process may send to, so no
-  GPU request holds the display back and no 3D answer waits on a later wake.
+  it waited for, roused through a port only this process may send to, so the
+  display waits for no GPU request and no 3D answer waits on a later wake.
 - **Compute.** Bind sets of buffers, compute pipelines and dispatches. A
   module is folded before it is sent — specialized as the seam specialized
   it, and every value it could read unwritten defined — and then guarded

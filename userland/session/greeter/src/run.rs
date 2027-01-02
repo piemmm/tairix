@@ -20,8 +20,9 @@
 //!
 //! Left untouched for the energy-saving wait, the screen goes back to rest
 //! and black and its display is switched off, or kept black where it cannot
-//! be; from then on it presents nothing and arms no timer until input wakes
-//! it, and the gesture that does reaches nothing behind it.
+//! be; once the display has taken that black, nothing is presented and no timer
+//! armed until input wakes it, and the gesture that does reaches nothing behind
+//! it. With no display to be shown on, it draws nothing at all.
 //!
 //! A verified secret fades the screen to black and then exits `0`; the
 //! authority is watching for that exit and gives the screen to the session it
@@ -64,7 +65,7 @@ mod program {
     use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
     use tairix_display::{
         called_to_the_screen, establish_display, DisplayClient, FrameRing, FramesRefused,
-        RtDisplay, RtDisplayTransport, SwitchedOff,
+        Presenter, RtDisplay, RtDisplayTransport, SwitchedOff,
     };
     use tairix_geometry::Scale;
     use tairix_greeter::{Courier, Ticket, Verdict};
@@ -324,10 +325,15 @@ mod program {
         );
     }
 
+    /// The display held, as the screen asks things of it.
+    fn presenter(display: &mut Option<Ring>) -> Option<&mut dyn Presenter> {
+        display.as_mut().map(|ring| ring as &mut dyn Presenter)
+    }
+
     /// Show `screen` on the display, when there is an output to show it on.
     fn show(display: &mut Option<Ring>, screen: &mut Screen) {
         if let Some(ring) = display.as_mut() {
-            screen.show(ring);
+            screen.show(ring, tairix_rt::clock_get());
         }
     }
 
@@ -502,6 +508,7 @@ mod program {
     fn follow_output(screen: &mut Screen, (display, set): (&mut Option<Ring>, u64)) {
         let output = DisplayClient::new(RtDisplayTransport, SEAT_PRIMARY).query();
         let _ = hold_display(set, display, None);
+        screen.lose_display();
         // A refused query is a lost seat, which the next drain observes.
         let Ok(Some(OutputMode { mode, refresh })) = output else {
             return;
@@ -699,7 +706,7 @@ mod program {
     /// changed once, puts the display to sleep once the screen has been left
     /// alone long enough, and then parks on `set` until input or an answer
     /// arrives or the nearest of those falls due. A sleeping screen arms no
-    /// timer at all.
+    /// timer once its display has taken the black it sleeps on.
     fn park_loop(
         screen: &mut Screen,
         display: &mut Option<Ring>,
@@ -735,11 +742,7 @@ mod program {
             }
             let now = tairix_rt::clock_get();
             let wall = wall_now();
-            let woke = match display.as_mut() {
-                Some(ring) => screen.wake(ring, now, wall),
-                None => Ok(false),
-            };
-            match woke {
+            match screen.wake(presenter(display), now, wall) {
                 Ok(false) => {}
                 Ok(true) => told_unwakeable = false,
                 Err(refusal) => {
@@ -757,16 +760,14 @@ mod program {
             // nothing, so they add to the round's frame and to no verdict.
             screen.refresh(now, wall);
             show(display, screen);
-            let slept = display
-                .as_mut()
-                .and_then(|ring| screen.sleep_if_idle(ring, tairix_rt::clock_get()));
+            let slept = screen.sleep_if_idle(presenter(display), tairix_rt::clock_get());
             match slept {
                 Some(SwitchedOff::Off) => record(
                     DISPLAY_ASLEEP,
                     Level::Info,
                     "greeter: the screen sat untouched, so its display was switched off",
                 ),
-                Some(SwitchedOff::Blanked) if !told_unswitchable => {
+                Some(SwitchedOff::Blanked) if display.is_some() && !told_unswitchable => {
                     told_unswitchable = true;
                     record(
                         DISPLAY_KEPT_BLACK,

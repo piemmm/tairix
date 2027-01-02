@@ -278,9 +278,8 @@ read unless the caller holds that seat's live lease.
   the backing of a 2D resource made at its first present, which transfers it
   whole. A present is one batch on the control queue — a transfer per damage
   rectangle, the scan-out switch, a flush per rectangle — published with one
-  notify and answered on the used-ring interrupt (`RequestQueue` carries one
-  batch at a time), so the frame is free when the call returns
-  (`Presented::Shown`). The batch relies on the device processing its control
+  notify and answered on the used-ring interrupt (`TicketQueue`), so the frame
+  is free when the call returns (`Presented::Shown`). The batch relies on the device processing its control
   queue in order, which QEMU's device does and virtio 1.2 does not require
   (§2.6, §5.7.6). A frame given back while shown keeps its resource until
   replaced; a

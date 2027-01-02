@@ -25,7 +25,7 @@ use super::{
     attached, corners, draw, filled, from_instance, plane, rect, square, Fixed, Held, Instance,
     Programs, Shades, Target, ONE_SAMPLE, SQUARE,
 };
-use crate::images::{bound_in_order, global_id, read_back, resource, words_buffer, CHANNELS};
+use crate::images::{bound_in_order, global_id, read_back, words_buffer, CHANNELS};
 use crate::{buffer, bytes_of, compute_pipeline, family, in_binding_order, submit};
 
 /// The places along each side of a picture, and the pixels along each side of
@@ -584,7 +584,7 @@ fn reading(component: Component) -> Result<Admitted, BuildError> {
         storage: false,
         format: ImageFormat::UNKNOWN,
     })?;
-    let image = resource(&mut b, image_t, 0)?;
+    let image = b.resource(image_t, 0)?;
     let (out, word) = words_buffer(&mut b, uint, 1)?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {

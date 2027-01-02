@@ -258,6 +258,16 @@ pub enum AddOp {
 }
 
 impl AddOp {
+    /// Whether the SFU performs it, its result landing in its register during the next
+    /// instruction, which stalls where it reads it.
+    #[must_use]
+    pub const fn is_sfu(self) -> bool {
+        matches!(
+            self,
+            Self::Recip | Self::Rsqrt | Self::Exp | Self::Log | Self::Sin | Self::Rsqrt2
+        )
+    }
+
     /// Every add operation.
     pub const ALL: [Self; core::mem::variant_count::<Self>()] = [
         Self::FAdd,

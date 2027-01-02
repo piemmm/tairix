@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use tairix_abi::DriverError;
 use tairix_gpu::{
     Aspects, Depth, Device, Features, Format, FormatFeatures, Granularity, MemoryProperties,
-    QueueCapabilities, QueueFamily, MAX_BINDING_NUMBER, MAX_FILTER_PRECISION_BITS, MAX_LOD_BIAS,
-    MAX_SUBGROUP_SIZE,
+    MemoryType, QueueCapabilities, QueueFamily, MAX_BINDING_NUMBER, MAX_FILTER_PRECISION_BITS,
+    MAX_LOD_BIAS, MAX_SUBGROUP_SIZE,
 };
 use tairix_inline::ArrayVec;
 use tairix_spirv::enumerant::Capability;
@@ -21,7 +21,8 @@ use crate::venus::reply::{
     RobustAlignments, MAX_CHAINED,
 };
 use crate::venus::testing::{
-    drawn, every_extension, every_use, Idle, Still, DRAWN, DRAW_FEATURES, OLDER_FORMAT_FEATURES,
+    drawn, every_extension, every_use, Idle, Still, DRAWN, DRAW_FEATURES, FEW,
+    OLDER_FORMAT_FEATURES,
 };
 use crate::venus::{
     api_version, extension, format_feature, memory, queue, Structure, API_VERSION, CORE_FEATURES,
@@ -30,6 +31,7 @@ use crate::venus::{
 
 fn host_limits() -> HostLimits {
     HostLimits {
+        few: FEW,
         image_1d: 16384,
         image_2d: 16384,
         image_3d: 2048,
@@ -240,6 +242,49 @@ impl Host {
             multisampled: &self.multisampled,
         })
     }
+}
+
+/// A host the CPU reaches all of the memory of, as an integrated GPU's or a software
+/// renderer's is, has its fastest stated first as one the CPU does not reach: memory
+/// that takes no room of the region the device shares.
+#[test]
+fn a_host_the_cpu_reaches_all_of_states_memory_it_does_not() {
+    let every = MemoryProperties::DEVICE_LOCAL
+        .with(MemoryProperties::HOST_VISIBLE)
+        .with(MemoryProperties::HOST_COHERENT)
+        .with(MemoryProperties::HOST_CACHED);
+    let mut reached = Host::every();
+    // The two the seam does not name, and the one of every property.
+    reached.memory.types.truncate(3);
+    let statement = reached.narrowed().expect("stated");
+    let stated: Vec<MemoryType> = statement.info.memory_types.iter().copied().collect();
+    let kind = |properties| MemoryType {
+        heap: 0,
+        properties,
+    };
+    assert_eq!(stated, [kind(MemoryProperties::DEVICE_LOCAL), kind(every)]);
+    assert_eq!(statement.memory_types.as_slice(), &[2, 2]);
+    let required = HostRequirements {
+        size: 1,
+        alignment: 1,
+        type_bits: 1 << 2,
+    };
+    let needs = statement.image_requirements(required).expect("stated");
+    assert_eq!(needs.memory_types, 0b11, "an image may lie in either");
+
+    let mut full = Host::every();
+    let [.., one, _, _] = full.memory.types.as_slice() else {
+        unreachable!("five types");
+    };
+    let one = *one;
+    full.memory.types.clear();
+    while full.memory.types.try_push(one).is_ok() {}
+    let statement = full.narrowed().expect("stated");
+    assert_eq!(
+        statement.info.memory_types.len(),
+        tairix_gpu::MAX_MEMORY_TYPES,
+        "a host stating as many as the seam does has no room for another"
+    );
 }
 
 #[test]

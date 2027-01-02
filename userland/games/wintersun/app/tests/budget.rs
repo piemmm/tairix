@@ -22,6 +22,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use tairix_abi::time::MonotonicClock;
 use tairix_parallel::{JobRunner, Threaded};
 use tairix_raster::color::Pixel;
 use tairix_raster::surface::Surface;
@@ -30,7 +31,7 @@ use tairix_reclaim::{PressureBand, ReportedPressure};
 use tairix_wintersun_app::budget::{FrameTimes, Pass, BASELINE_HEIGHT, BASELINE_WIDTH, FRAME_NS};
 use tairix_wintersun_app::camera::{realm_bounds, Camera, Tilt, Zoom};
 use tairix_wintersun_app::figures::Cast;
-use tairix_wintersun_app::frame::{Clock, Renderer, Scene, Stopped};
+use tairix_wintersun_app::frame::{Renderer, Scene, Stopped};
 use tairix_wintersun_app::light::{Sky, Sun};
 use tairix_wintersun_app::quality::{Detail, RenderScale};
 use tairix_wintersun_app::terrain::{HeldGround, RoadDecals, CHUNK_SUB_UNITS, SOLVE_RADIUS};
@@ -75,7 +76,7 @@ const ACTIVITIES: [(Option<Kind>, i32, i32); 6] = [
 /// A clock that reads the host's monotonic time.
 struct Host(Instant);
 
-impl Clock for Host {
+impl MonotonicClock for Host {
     fn now_ns(&self) -> u64 {
         u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
@@ -347,9 +348,12 @@ fn measure(runner: &dyn JobRunner, baseline: &Baseline) -> Measured {
         let times = renderer
             .render(&mut target, &view, &scene, &mut cache, runner, &clock)
             .expect("the frame draws");
-        assert!(renderer.complete(), "a timed frame built a mesh");
+        assert!(
+            renderer.describer().complete(),
+            "a timed frame built a mesh"
+        );
         assert_eq!(
-            renderer.figures() as u64,
+            renderer.describer().figures() as u64,
             RIGS,
             "a rig was culled from the view it stands in"
         );
@@ -363,7 +367,7 @@ fn measure(runner: &dyn JobRunner, baseline: &Baseline) -> Measured {
     Measured {
         times: best,
         placement_ns: placement_ns(&cast, &seen, held),
-        meshes: renderer.drawn(),
+        meshes: renderer.describer().drawn(),
         pixels: target.pixels().to_vec(),
     }
 }

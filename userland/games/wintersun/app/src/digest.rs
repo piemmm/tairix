@@ -45,7 +45,7 @@ use crate::view::Viewport;
 /// engine or the world generator beneath them changes this. It is the
 /// record of what the game looks like, not a number to be re-derived when a
 /// test fails.
-pub const REFERENCE_DIGEST: u64 = 0xBBC9_032F_812C_2E12;
+pub const REFERENCE_DIGEST: u64 = 0x6234_6CED_F59E_AB87;
 
 /// The window the reference frames are drawn at.
 ///
@@ -85,8 +85,8 @@ const FRAMES: [(Detail, Zoom, Tilt); 2] = [
 pub fn reference() -> Result<u64, ClientError> {
     let mut hasher = FastHash::with_seed(reference::SEED);
     draw_frames(|target, renderer| {
-        fold_frame(&mut hasher, target.pixels(), renderer.drawn());
-        hasher.write_u64(u64::try_from(renderer.figures()).unwrap_or(u64::MAX));
+        fold_frame(&mut hasher, target.pixels(), renderer.describer().drawn());
+        hasher.write_u64(u64::try_from(renderer.describer().figures()).unwrap_or(u64::MAX));
     })?;
     // The ground the frames are drawn from, so a change to the art moves
     // this number too — the coverage the art crate does not carry.

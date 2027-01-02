@@ -11,9 +11,9 @@ use super::field::{
 };
 use super::op::Operation;
 use super::{
-    AddOp, Alu, Branch, BranchCond, CondField, Dest, Flags, Input, Instruction, Magic, MsfIgnore,
-    MulOp, Mux, Pack, Push, ReadB, Refusal, Reg, Rotation, Signals, Slot, SmallImm, Target,
-    UniformTarget, Unit, Unpack, Update,
+    AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
+    MsfIgnore, MulOp, Mux, Pack, Push, ReadB, Refusal, Reg, Rotation, Signals, Slot, SmallImm,
+    Target, UniformTarget, Unit, Unpack, Update,
 };
 
 /// Mesa's V3D 4.2 disassembler vectors (`src/broadcom/qpu/tests/qpu_disasm.c`,
@@ -881,4 +881,44 @@ fn each_word_no_instruction_is_refused_naming_why() {
         refused(branch | BRANCH_BDI.put(2) | BRANCH_ADDR_LOW.put(1)),
         Refusal::Unread
     );
+}
+
+/// A condition turned answers of flags each the other way round as it did of them.
+#[test]
+fn a_condition_turned_reads_the_other_flag() {
+    let writes = |cond: Cond, [a, b]: [bool; 2]| match cond {
+        Cond::Always => true,
+        Cond::IfA => a,
+        Cond::IfB => b,
+        Cond::IfNa => !a,
+        Cond::IfNb => !b,
+    };
+    let taken = |cond: BranchCond, lanes: [bool; 3]| match cond {
+        BranchCond::Always => true,
+        BranchCond::A0 => lanes[0],
+        BranchCond::Na0 => !lanes[0],
+        BranchCond::AllA => lanes.iter().all(|&set| set),
+        BranchCond::AnyNa => lanes.iter().any(|&set| !set),
+        BranchCond::AnyA => lanes.iter().any(|&set| set),
+        BranchCond::AllNa => lanes.iter().all(|&set| !set),
+    };
+    for bits in 0..8u32 {
+        let set = core::array::from_fn(|lane| bits >> lane & 1 != 0);
+        let clear = set.map(|set: bool| !set);
+        for cond in [
+            BranchCond::Always,
+            BranchCond::A0,
+            BranchCond::Na0,
+            BranchCond::AllA,
+            BranchCond::AnyNa,
+            BranchCond::AnyA,
+            BranchCond::AllNa,
+        ] {
+            assert_eq!(taken(cond.turned(), clear), taken(cond, set), "{cond:?}");
+        }
+        let (set, clear) = ([set[0], set[1]], [clear[0], clear[1]]);
+        for cond in [Cond::Always, Cond::IfA, Cond::IfB, Cond::IfNa, Cond::IfNb] {
+            assert_eq!(writes(cond.turned(), clear), writes(cond, set), "{cond:?}");
+        }
+    }
 }

@@ -33,7 +33,10 @@ pub trait Presenter {
     /// # Errors
     ///
     /// * [`DriverError::Busy`] while the previous frame waits for the
-    ///   display's next frame start; the frame is owed again.
+    ///   display's next frame start, or where its device answers but is
+    ///   behind; the frame is owed again.
+    /// * [`DriverError::DeviceOffline`] where the display's device did not
+    ///   answer in time; the frame is owed again.
     /// * [`DriverError::Stale`] once the output moved off the mode.
     /// * [`DriverError::LengthOutOfRange`] for a malformed damage list.
     /// * [`DriverError::BufferTooSmall`] for a frame shorter than the mode.

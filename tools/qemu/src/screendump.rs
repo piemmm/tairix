@@ -20,7 +20,7 @@
 /// (`width * height`) — a validation bound on the (host-produced, but
 /// still parsed fail-closed) input, comfortably above any scan-out mode
 /// the verticals emulate (16384 × 16384).
-const MAX_PIXELS: u64 = 16_384 * 16_384;
+pub(crate) const MAX_PIXELS: u64 = 16_384 * 16_384;
 
 /// One pixel of a dump, as `(r, g, b)`.
 pub type Rgb = (u8, u8, u8);
@@ -55,6 +55,16 @@ impl Image {
             self.pixels[index + 1],
             self.pixels[index + 2],
         ))
+    }
+}
+
+impl Image {
+    /// It as the binary PPM [`parse_ppm`] reads.
+    #[must_use]
+    pub fn to_ppm(&self) -> Vec<u8> {
+        let mut bytes = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+        bytes.extend_from_slice(&self.pixels);
+        bytes
     }
 }
 
@@ -161,6 +171,12 @@ mod tests {
         assert_eq!(image.pixel(0, 0), Ok((255, 0, 0)));
         assert_eq!(image.pixel(1, 1), Ok((0, 0, 255)));
         assert!(image.pixel(2, 0).is_err(), "out of bounds is refused");
+    }
+
+    #[test]
+    fn a_written_image_is_read_back() {
+        let image = parse_ppm(&sample()).expect("well-formed image parses");
+        assert_eq!(parse_ppm(&image.to_ppm()), Ok(image));
     }
 
     #[test]

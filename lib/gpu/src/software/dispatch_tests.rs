@@ -538,10 +538,11 @@ fn calls_of_a_function_that_makes_nothing_are_refused_past_the_lowering_budget()
     );
 }
 
-/// A chain of `blocks` blocks, each adding one to the invocation's index.
+/// A chain of `blocks` blocks, each adding one to the invocation's index, and one between
+/// each and the next that no lane takes, so none are made one.
 fn chain(blocks: u64) -> String {
     let mut text = String::from(HEADER);
-    text.push_str("%main = OpFunction %void None %fn\n%entry = OpLabel\n%id = OpLoad %v3uint %gid\n%v0 = OpCompositeExtract %uint %id 0\nOpBranch %b1\n");
+    text.push_str("%bool = OpTypeBool\n%main = OpFunction %void None %fn\n%entry = OpLabel\n%id = OpLoad %v3uint %gid\n%v0 = OpCompositeExtract %uint %id 0\n%none = OpULessThan %bool %v0 %zero\nOpBranch %b1\n");
     for k in 1..=blocks {
         let _ = writeln!(
             text,
@@ -549,7 +550,11 @@ fn chain(blocks: u64) -> String {
             k - 1
         );
         if k < blocks {
-            let _ = writeln!(text, "OpBranch %b{}", k + 1);
+            let next = k + 1;
+            let _ = writeln!(
+                text,
+                "OpSelectionMerge %b{next} None\nOpBranchConditional %none %s{k} %b{next}\n%s{k} = OpLabel\nOpBranch %b{next}"
+            );
         }
     }
     let _ = write!(

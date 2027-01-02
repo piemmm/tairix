@@ -132,10 +132,25 @@ afterwards without a multisampled buffer.
 
 A fill that is not a mesh can still stand behind one: `DepthPlane` is a
 polygon's own reciprocal depth across the screen and `Occlusion` tests it
-against a buffer a mesh drew, so `Canvas::fill_polygon_subpixel_occluded` draws
-a figure's strips hidden wherever the ground is nearer. The buffer is read and
-never written, so the figure's own parts still cover one another by their
-paint order alone.
+against a buffer a mesh drew, so what is filled is hidden wherever the ground is
+nearer: a figure's shadow by `Canvas::fill_polygon_subpixel_occluded`, and its
+surfaces a piece at a time, as below. The buffer is read and never written, so the
+figure's own parts still cover one another by their paint order alone.
+
+A shape filled in pieces, each in its own colour, would let what is behind it
+through: two pieces that each cover their own part of a pixel are laid one over
+the other, and neither covers it. `Canvas::fill_pieces_subpixel` fills them as
+the one shape they make: every piece's coverage of a row is worked out, and each
+pixel is laid once, in each piece's colour by its share. Where two shapes cannot
+be filled together, `Canvas::fill_interior_subpixel` lays a bed for both: the
+pixels of a rectangle that lie wholly inside what several outlines cover between
+them, hidden where any of several occlusions hides them. Shares cannot tell it
+which those are, since two outlines that hold the same half of a pixel come to all
+of it, so every point of a pixel is held to the outlines instead: the edges are
+walked down a row at a time, cut where one begins, ends or crosses another, and
+between two cuts a gap is straight-sided and reaches whole columns. Each outline
+winds on its own account, so which way one goes round, or whether it crosses
+itself, takes nothing from another it lies over.
 
 ## The general pipeline's stages
 

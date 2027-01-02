@@ -29,20 +29,22 @@ use tairix_util::mathf;
 
 use crate::csd::{Packing, Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT, RESIDENT_SUPERGROUPS};
 use crate::image::ViewWords;
+use crate::lookup::{Coordinate, Issue};
 use crate::program::{
-    index_bits, Program, ProgramWord, Threads, Uniform, ViewportTerm, LANES, MAX_INSTRUCTIONS,
-    PAYLOAD, RECORD_BYTES, THREAD_SLOTS,
+    index_bits, Program, ProgramWord, Threads, Uniform, ViewportTerm, ENTRY_REGISTERS, LANES,
+    MAX_INSTRUCTIONS, PAYLOAD, RECORD_BYTES, THREAD_SLOTS,
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
-    MulOp, Mux, Pack, Push, ReadB, Signals, Target, UniformTarget, Unpack, Update, ACCUMULATORS,
+    MulOp, Mux, Pack, Push, ReadB, Reg, Signals, Target, UniformTarget, Unpack, Update,
+    ACCUMULATORS,
 };
 use crate::texture::{
     sampler_word, texture_word, AccessType, ACCESS_BLOCK_BYTES, ACCESS_OP, ACCESS_PER_LANE,
     ACCESS_TYPE,
 };
 use draw::{quads, Given};
-use tmu::{Coordinate, Issue, Pending, Written};
+use tmu::{Pending, Written};
 
 mod draw;
 mod tmu;
@@ -75,10 +77,11 @@ pub enum Fault {
     Unmodelled(usize),
     /// A register, accumulator or flag read before anything wrote it.
     Undefined(usize),
-    /// A register past the thread's part of the register file.
+    /// A register past the thread's part of the register file; or as the thread ends,
+    /// by when its successor may hold them, one written or one of those it is given read.
     Partition(usize),
-    /// A uniform read past the stream's end, or one the QPU fetches ahead
-    /// where nothing is reached.
+    /// A uniform read past the stream's end or as the thread ends, a branch to past that
+    /// end, or a uniform the QPU fetches ahead where nothing is reached.
     Uniforms(usize),
     /// A uniform the dispatch does not supply.
     Unsupplied(usize),
@@ -86,30 +89,36 @@ pub enum Fault {
     Memory(usize),
     /// A TMU queue overflowed: more writes toward an access than a thread's
     /// share of the input queue, or more words returned than its share of
-    /// the output queue; or the output queue was read empty.
+    /// the output queue; or the output queue was read empty or left holding words.
     Queue(usize),
-    /// A TMU lookup the model holds undefined: a configuration or state no
-    /// lookup Mesa's reading describes sets, a coordinate written twice or
-    /// not by every lane issuing it, a fetch or write past its texture, or
-    /// writes toward an access left unissued across a thread switch.
+    /// A TMU lookup no reading of the 4.2 describes: a configuration none
+    /// sets, a coordinate written twice or not by every lane issuing it,
+    /// writes toward an access left unissued across a thread switch, or work
+    /// given the TMU or a barrier as the thread ends.
     Lookup(usize),
+    /// A lookup of what the texture or sampler it names does not hold: a texel,
+    /// level or layer past it, a reference or offset past what either takes, or
+    /// a state unlike what the lookup makes of it.
+    Texel(usize),
     /// A row of the VPM read that nothing filled or a program wrote over, one
-    /// written past its batch's or not by every lane, or a thread ended while
-    /// one landed.
+    /// written past its batch's or not by every lane, the VPM reached or waited
+    /// for as the thread ends, or a thread ended while a row landed.
     Vpm(usize),
     /// A varying loaded past the last, in a thread switch's delay slots, or
     /// where another load lands its constant; or a thread ended with one
     /// unloaded.
     Varying(usize),
-    /// A lane told to cover a sample it did not.
+    /// A lane told to cover a sample it did not, the coverage narrowed as the thread
+    /// ends, or a branch voting over it just as it was narrowed.
     Coverage(usize),
     /// An accumulator rotated by the instruction after one wrote it: a Pi 4
     /// takes some lanes of it as they were.
     Rotated(usize),
     /// The tile buffer reached before the last segment or under a
     /// configuration no program of the driver's gives it, written by some
-    /// lanes alone, or read once written or of what it does not hold; or a
-    /// thread ended in the middle of an access.
+    /// lanes alone, or read once written or of what it does not hold; the lanes'
+    /// coverage gone by once it was reached, or as it is; or a thread ended in the
+    /// middle of an access.
     Tile(usize),
     /// Execution left the program, or the instruction the QPU fetches ahead
     /// lies where nothing is reached.
@@ -136,6 +145,7 @@ impl Fault {
             | Self::Memory(ip)
             | Self::Queue(ip)
             | Self::Lookup(ip)
+            | Self::Texel(ip)
             | Self::Vpm(ip)
             | Self::Varying(ip)
             | Self::Coverage(ip)
@@ -403,14 +413,18 @@ impl Supply {
                 };
                 held.to_bits()
             }
-            Uniform::Texture { record, channels } => texture_word(self.record(record)?, channels),
-            Uniform::Sampler { record, quads } => {
+            Uniform::Texture { record, words } => texture_word(self.record(record)?, words),
+            Uniform::Sampler {
+                record,
+                halves,
+                quads,
+            } => {
                 let named = program.records.get(record as usize)?;
                 let unnormalized = *self
                     .unnormalized
                     .get(named.binding as usize)?
                     .get(named.element as usize)?;
-                sampler_word(self.record(record)?, unnormalized, quads)
+                sampler_word(self.record(record)?, halves, unnormalized, quads)
             }
             Uniform::View {
                 binding,
@@ -451,6 +465,8 @@ struct Late {
 struct Thread {
     rf: Vec<Lanes>,
     rf_set: Vec<bool>,
+    /// The step each register was last written at.
+    rf_written: Vec<Option<u64>>,
     acc: [Lanes; ACCUMULATORS],
     acc_set: [bool; ACCUMULATORS],
     a: [bool; N],
@@ -471,14 +487,17 @@ struct Thread {
     last_switch: bool,
     last_thrsw_at: Option<usize>,
     ended: Option<u32>,
+    /// Whether this step is one of the three the thread ends in.
+    closing: bool,
+    /// Whether the step before narrowed the coverage.
+    narrowed: bool,
     late: Vec<Late>,
     /// The step each accumulator was last written at.
     written: [Option<u64>; ACCUMULATORS],
     tmu: Pending,
     out: VecDeque<Lanes>,
     rtop: Lanes,
-    /// Whether an unconditional `multop` has set rtop since the thread began
-    /// or last switched.
+    /// Whether a `multop` has set rtop since the thread began or last switched.
     rtop_set: bool,
     barrier_request: bool,
     waiting: bool,
@@ -534,7 +553,13 @@ fn unpack(x: u32, unpack: Unpack) -> Option<u32> {
     clippy::cast_precision_loss,
     reason = "each cast is the QPU operation's own conversion"
 )]
-fn add_op(op: AddOp, x: u32, y: u32, lane: u32, tidx: u32) -> Option<(u32, Option<bool>)> {
+pub(crate) fn add_op(
+    op: AddOp,
+    x: u32,
+    y: u32,
+    lane: u32,
+    tidx: u32,
+) -> Option<(u32, Option<bool>)> {
     let fx = f(x);
     let fy = f(y);
     Some(match op {
@@ -561,10 +586,11 @@ fn add_op(op: AddOp, x: u32, y: u32, lane: u32, tidx: u32) -> Option<(u32, Optio
         AddOp::Neg => (x.wrapping_neg(), None),
         AddOp::FAdd => (bits(fx + fy), None),
         AddOp::FSub => (bits(fx - fy), None),
-        // Which a `NaN` beside a number answers is not known.
+        // Which a `NaN` beside a number answers is not known. Of two zeros it is not either, and
+        // no shader may tell: the lesser is taken by its sign.
         AddOp::FMin | AddOp::FMax if fx.is_nan() || fy.is_nan() => (UNGIVEN, None),
-        AddOp::FMin => (bits(fx.min(fy)), None),
-        AddOp::FMax => (bits(fx.max(fy)), None),
+        AddOp::FMin => (bits(if fx.total_cmp(&fy).is_le() { fx } else { fy }), None),
+        AddOp::FMax => (bits(if fx.total_cmp(&fy).is_ge() { fx } else { fy }), None),
         AddOp::FCmp => {
             let r = bits(fx - fy);
             (r, Some(!fx.is_nan() && !fy.is_nan() && fx <= fy))
@@ -642,7 +668,7 @@ fn rounded(fx: f32, x: u32, g: fn(f64) -> f64) -> u32 {
     }
 }
 
-fn mul_op(op: MulOp, x: u32, y: u32, rtop: &mut u32) -> Option<(u32, Option<bool>)> {
+pub(crate) fn mul_op(op: MulOp, x: u32, y: u32, rtop: &mut u32) -> Option<(u32, Option<bool>)> {
     Some(match op {
         MulOp::Add => {
             let (r, c) = x.overflowing_add(y);
@@ -675,13 +701,6 @@ fn mul_op(op: MulOp, x: u32, y: u32, rtop: &mut u32) -> Option<(u32, Option<bool
     })
 }
 
-fn is_sfu(op: AddOp) -> bool {
-    matches!(
-        op,
-        AddOp::Recip | AddOp::Rsqrt | AddOp::Exp | AddOp::Log | AddOp::Sin | AddOp::Rsqrt2
-    )
-}
-
 /// Whether a write to `dest` gives several lanes what one of them does.
 const fn replicates(dest: Dest) -> bool {
     matches!(dest, Dest::Magic(Magic::R5 | Magic::R5rep))
@@ -692,6 +711,7 @@ impl Thread {
         Self {
             rf: alloc::vec![[0; N]; usize::from(registers)],
             rf_set: alloc::vec![false; usize::from(registers)],
+            rf_written: alloc::vec![None; usize::from(registers)],
             acc: [[0; N]; ACCUMULATORS],
             acc_set: [false; ACCUMULATORS],
             a: [false; N],
@@ -707,6 +727,8 @@ impl Thread {
             last_switch: false,
             last_thrsw_at: None,
             ended: None,
+            closing: false,
+            narrowed: false,
             late: Vec::new(),
             written: [None; ACCUMULATORS],
             tmu: Pending::default(),
@@ -721,24 +743,22 @@ impl Thread {
         }
     }
 
+    /// What the register `reg` holds: none the thread's successor is given, as it ends.
+    fn register(&self, reg: Reg, ip: usize) -> Result<Lanes, Fault> {
+        let r = usize::from(reg.index());
+        let held = self.rf.get(r).zip(self.rf_set.get(r));
+        let (held, set) = held
+            .filter(|_| !(self.closing && reg.index() < ENTRY_REGISTERS))
+            .ok_or(Fault::Partition(ip))?;
+        set.then_some(*held).ok_or(Fault::Undefined(ip))
+    }
+
     fn read(&self, input: Input, alu: &Alu, ip: usize) -> Result<Lanes, Fault> {
         let mut values = match input.mux {
-            Mux::A => {
-                let r = usize::from(alu.raddr_a.index());
-                if !self.rf_set.get(r).copied().ok_or(Fault::Partition(ip))? {
-                    return Err(Fault::Undefined(ip));
-                }
-                *self.rf.get(r).ok_or(Fault::Partition(ip))?
-            }
+            Mux::A => self.register(alu.raddr_a, ip)?,
             Mux::B => match alu.raddr_b {
                 ReadB::Imm(imm) => [imm.value(); N],
-                ReadB::Reg(reg) => {
-                    let r = usize::from(reg.index());
-                    if !self.rf_set.get(r).copied().ok_or(Fault::Partition(ip))? {
-                        return Err(Fault::Undefined(ip));
-                    }
-                    *self.rf.get(r).ok_or(Fault::Partition(ip))?
-                }
+                ReadB::Reg(reg) => self.register(reg, ip)?,
                 ReadB::Rotate(_) => return Err(Fault::Unmodelled(ip)),
             },
             mux => {
@@ -756,21 +776,38 @@ impl Thread {
     }
 
     /// What `dest` holds as this step writes it, and whether every lane of it has
-    /// been written: `None` for a magic address that is no accumulator.
+    /// been written: `None` for a magic address that is no accumulator. Nothing says
+    /// which of two writes a step makes of one place lands last.
     fn writing(&mut self, dest: Dest, ip: usize) -> Result<Option<(&mut Lanes, &mut bool)>, Fault> {
-        let k = match dest {
+        let (held, set, written) = match dest {
+            Dest::Reg(_) if self.closing => return Err(Fault::Partition(ip)),
             Dest::Reg(reg) => {
                 let r = usize::from(reg.index());
                 let held = self.rf.get_mut(r).zip(self.rf_set.get_mut(r));
-                return held.map(Some).ok_or(Fault::Partition(ip));
+                let held = held.zip(self.rf_written.get_mut(r));
+                let ((held, set), written) = held.ok_or(Fault::Partition(ip))?;
+                (held, set, written)
             }
-            Dest::Magic(magic) => match magic.accumulator() {
-                Some(k) => usize::from(k),
+            Dest::Magic(magic) => match magic.accumulator().map(usize::from) {
+                Some(k) => (&mut self.acc[k], &mut self.acc_set[k], &mut self.written[k]),
                 None => return Ok(None),
             },
         };
-        self.written[k] = Some(self.steps);
-        Ok(Some((&mut self.acc[k], &mut self.acc_set[k])))
+        if written.replace(self.steps) == Some(self.steps) {
+            return Err(Fault::Unmodelled(ip));
+        }
+        Ok(Some((held, set)))
+    }
+
+    /// A late write lands before the instruction this step runs: an SFU's, which that may
+    /// not write over, and a varying's constant as the one before ended.
+    fn land(&mut self, late: Late, ip: usize) -> Result<(), Fault> {
+        if let Dest::Magic(Magic::R5) = late.dest {
+            (self.acc[5], self.acc_set[5]) = (late.values, true);
+            self.written[5] = Some(self.steps - 1);
+            return Ok(());
+        }
+        self.write(late.dest, late.values, [true; N], ip)
     }
 
     fn write(
@@ -924,6 +961,9 @@ impl<'m, M: Reach> Machine<'m, M> {
 
 impl<M: Reach> Machine<'_, M> {
     fn next_uniform(&mut self, thread: &mut Thread, ip: usize) -> Result<u32, Fault> {
+        if thread.ended.is_some() {
+            return Err(Fault::Uniforms(ip));
+        }
         let at = thread.uniform;
         thread.uniform += 1;
         match &self.feed {
@@ -1144,6 +1184,9 @@ impl<M: Reach> Machine<'_, M> {
         if thread.steps > self.steps {
             return Err(Fault::Runaway);
         }
+        let ends = thread.final_segment
+            && matches!(&instruction, Instruction::Alu(alu) if alu.signals.contains(Signals::THRSW));
+        thread.closing = ends || thread.ended.is_some();
         // Writes the SFU makes now.
         let due: Vec<Late> = thread
             .late
@@ -1153,7 +1196,7 @@ impl<M: Reach> Machine<'_, M> {
             .collect();
         thread.late.retain(|l| l.due > thread.steps);
         for late in due {
-            thread.write(late.dest, late.values, [true; N], ip)?;
+            thread.land(late, ip)?;
         }
         let mut next = ip + 1;
         match instruction {
@@ -1177,6 +1220,13 @@ impl<M: Reach> Machine<'_, M> {
     fn branch(&mut self, thread: &mut Thread, branch: Branch, ip: usize) -> Result<(), Fault> {
         if thread.branch.is_some() {
             return Err(Fault::Unmodelled(ip));
+        }
+        let decided = branch.cond != BranchCond::Always;
+        if decided && thread.reached_tile() {
+            return Err(Fault::Tile(ip));
+        }
+        if core::mem::take(&mut thread.narrowed) && decided && branch.ignore != MsfIgnore::None {
+            return Err(Fault::Coverage(ip));
         }
         let lanes = |want: bool| -> Result<(bool, bool), Fault> {
             if !thread.flags_set {
@@ -1219,6 +1269,10 @@ impl<M: Reach> Machine<'_, M> {
                 + i64::from(skip.cast_signed() / 4);
             let target = usize::try_from(target).map_err(|_| Fault::Bounds(ip))?;
             let uniform = usize::try_from(uniform).map_err(|_| Fault::Uniforms(ip))?;
+            if matches!(&self.feed, Feed::Program { program, .. } if uniform > program.uniforms.len())
+            {
+                return Err(Fault::Uniforms(ip));
+            }
             thread.branch = Some((target, uniform, 3));
         }
         Ok(())
@@ -1233,6 +1287,50 @@ impl<M: Reach> Machine<'_, M> {
             CondField::Flags(flags) => flags,
             CondField::SignalDest(_) => crate::qpu::Flags::NONE,
         };
+        // An SFU's result goes whole into a register in every lane, a `multop`'s rtop is
+        // every lane's and a wait or a row's read the thread's: what any does of some lanes
+        // alone no reference shows.
+        let sfu = alu.add.op.is_sfu();
+        let replicated = alu.add.dest.is_some_and(replicates);
+        let reads_row = alu.add.op == AddOp::LdVpmVIn;
+        let waits = matches!(alu.add.op, AddOp::TmuWt | AddOp::VpmWt);
+        if ((sfu || reads_row || waits) && flags.add_cond != Cond::Always)
+            || (sfu && replicated)
+            || (alu.mul.op == MulOp::MultOp && flags.mul_cond != Cond::Always)
+        {
+            return Err(Fault::Unmodelled(ip));
+        }
+        let written = |of: fn(Magic) -> bool| {
+            let magic = |dest: Option<Dest>| matches!(dest, Some(Dest::Magic(m)) if of(m));
+            magic(alu.add.dest) || magic(alu.mul.dest)
+        };
+        // The tile buffer's depth test takes samples from the lanes' coverage, which each of
+        // these goes by.
+        let narrows = alu.add.op == AddOp::SetMsf;
+        let covered = narrows || alu.add.op == AddOp::Msf;
+        let asked = alu.signals.contains(Signals::WRTMUC) || written(Magic::reaches_tmu);
+        let tile = written(|magic| matches!(magic, Magic::Tlb | Magic::Tlbu))
+            || alu.signals.contains(Signals::LDTLB)
+            || alu.signals.contains(Signals::LDTLBU);
+        if (covered || asked) && (tile || thread.reached_tile()) {
+            return Err(Fault::Tile(ip));
+        }
+        thread.narrowed = narrows;
+        if thread.closing {
+            // Nothing is begun or waited for that would outlast the thread.
+            if asked || written(|magic| magic == Magic::Syncb) {
+                return Err(Fault::Lookup(ip));
+            }
+            if reads_row || matches!(alu.add.op, AddOp::StVpmV | AddOp::VpmWt) {
+                return Err(Fault::Vpm(ip));
+            }
+            if narrows {
+                return Err(Fault::Coverage(ip));
+            }
+            if alu.add.op == AddOp::TmuWt && thread.ended == Some(0) {
+                return Err(Fault::Unmodelled(ip));
+            }
+        }
         let add_enable = thread.enable(flags.add_cond, ip)?;
         let mul_enable = thread.enable(flags.mul_cond, ip)?;
         let mut add_result = None;
@@ -1283,9 +1381,7 @@ impl<M: Reach> Machine<'_, M> {
             if alu.mul.op == MulOp::UMul24 && !thread.rtop_set {
                 return Err(Fault::Undefined(ip));
             }
-            if alu.mul.op == MulOp::MultOp && flags.mul_cond == Cond::Always {
-                thread.rtop_set = true;
-            }
+            thread.rtop_set |= alu.mul.op == MulOp::MultOp;
             let mut values = [0u32; N];
             let mut carry = [None; N];
             for lane in 0..N {
@@ -1392,7 +1488,7 @@ impl<M: Reach> Machine<'_, M> {
         // Writes, the magic ones acting.
         if let Some((mut values, _, operands, _)) = add_result {
             if let Some(dest) = alu.add.dest {
-                if is_sfu(alu.add.op) {
+                if sfu {
                     if matches!(alu.add.op, AddOp::Recip | AddOp::Rsqrt | AddOp::Rsqrt2) {
                         for (value, &operand) in values.iter_mut().zip(&operands) {
                             *value = skewed(*value, operand, self.sfu_skew);
@@ -1522,27 +1618,11 @@ impl<M: Reach> Machine<'_, M> {
             values,
             lanes: enable,
         };
-        let coordinate = |register| match register {
-            Magic::Tmut => Some(Coordinate::T),
-            Magic::Tmur => Some(Coordinate::R),
-            Magic::Tmui => Some(Coordinate::I),
-            Magic::Tmub => Some(Coordinate::B),
-            Magic::Tmudref => Some(Coordinate::Dref),
-            Magic::Tmuoff => Some(Coordinate::Offsets),
-            _ => None,
-        };
-        let issue = |register| match register {
-            Magic::Tmus => Some(Issue::Regular),
-            Magic::Tmuslod => Some(Issue::Level),
-            Magic::Tmuscm => Some(Issue::Cube),
-            Magic::Tmusf => Some(Issue::Fetch),
-            _ => None,
-        };
         if let Dest::Magic(register) = dest {
-            if let Some(register) = coordinate(register) {
+            if let Some(register) = Coordinate::of(register) {
                 return thread.tmu.write(register, written).ok_or(Fault::Lookup(ip));
             }
-            if let Some(issue) = issue(register) {
+            if let Some(issue) = Issue::of(register) {
                 return self.lookup(thread, (issue, written), ip);
             }
         }
@@ -1775,6 +1855,13 @@ fn run_to_switch<M: Reach>(machine: &mut Machine<'_, M>, thread: &mut Thread) ->
             if left == 0 {
                 if !thread.tmu.is_empty() {
                     return Err(Fault::Lookup(thread.pc));
+                }
+                if !thread.out.is_empty() {
+                    return Err(Fault::Queue(thread.pc));
+                }
+                let file = |late: &Late| matches!(late.dest, Dest::Reg(_));
+                if thread.late.iter().any(file) {
+                    return Err(Fault::Partition(thread.pc));
                 }
                 thread.done = true;
                 return Ok(());

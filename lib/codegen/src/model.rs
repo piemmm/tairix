@@ -161,7 +161,7 @@ pub fn run(
     calls: &mut dyn Calls,
     fuel: u64,
 ) -> Result<Option<u64>, Fault> {
-    verify::verify(func).map_err(|e| Fault::Compile(CompileError::Verify(e)))?;
+    verify::verify(func).map_err(|refusal| Fault::Compile(refusal.into()))?;
     let answers = func.ret().is_some();
     match target.isa() {
         // The encoding must succeed for the model's run to stand for the

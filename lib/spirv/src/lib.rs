@@ -83,6 +83,7 @@ mod validate;
 // Generated, so laid out by its generator.
 #[rustfmt::skip]
 mod tables;
+pub mod write;
 
 pub use build::{BuildError, Builder, Function};
 pub use decode::MAGIC;

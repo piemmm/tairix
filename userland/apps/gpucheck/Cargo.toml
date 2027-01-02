@@ -78,6 +78,8 @@ tairix-test-shadercheck = { path = "../../../tests/integration/shadercheck_progr
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0", features = ["test-support"] }
 # The locales every help tree carries.
 tairix-help = { path = "../../../lib/help", version = "=0.0.0" }
+# What is recorded, read back through the log's own test sink.
+tairix-log = { path = "../../../lib/log", version = "=0.0.0", features = ["test-support"] }
 # The heap the unit tests refuse.
 tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
 

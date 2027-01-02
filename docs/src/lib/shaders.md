@@ -111,7 +111,10 @@ module (`committed`: the passes of `SET`, the moves of `texels::SET` and the
 draws of `draws::SET`) from its source and fails closed where a committed file
 has drifted, is missing, or names no module. `--write` commits what the
 sources build. A new pass's file is committed empty first, since the set
-compiles its committed bytes in.
+compiles its committed bytes in. A program with passes of its own, as
+`WinterSun`'s client has (`docs/src/userland/wintersun-app.md`), answers them as
+the same `Committed` and keeps them beside their sources, held to them by the
+same command.
 
 ## Tests
 

@@ -38,8 +38,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::{
-    net_device_arg, netdev_arg, rtc_base_args, Board, DmaTranslation, InterruptControllers,
-    SessionKind, Spec,
+    net_device_arg, netdev_arg, rtc_base_args, Board, DmaTranslation, InterruptControllers, Spec,
 };
 
 /// Default guest RAM size in mebibytes for a riscv64 QEMU integration
@@ -166,13 +165,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
     if let Some(args) = rtc_base_args(spec) {
         argv.extend(args);
     }
-    // Headless by default (the test runner captures serial only); an
-    // interactive windowed run omits `-display` here so the runner can append
-    // the windowing backend it selected at spawn time.
-    if spec.session == SessionKind::HeadlessTest {
-        argv.push("-display".into());
-        argv.push("none".into());
-    }
+    argv.extend(crate::display_backend_args(spec));
     argv.push("-serial".into());
     argv.push("stdio".into());
     argv.push("-m".into());
@@ -181,10 +174,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
     argv.push(spec.cpus.to_string().into());
     argv.push("-bios".into());
     argv.push("default".into());
-    if let Some(display) = spec.devices.display.device(None) {
-        argv.push("-device".into());
-        argv.push(display.into());
-    }
+    argv.extend(crate::display_device_args(spec, crate::VirtioBus::Mmio));
     // Present every virtio-mmio transport as a *modern* (virtio 1.x,
     // version 2) device. QEMU's virtio-mmio defaults to the legacy
     // (version 1) interface for backwards compatibility; TAIRiX' MMIO
@@ -257,6 +247,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SessionKind;
     use std::path::PathBuf;
 
     fn fixture_spec(cpus: u32) -> Spec {

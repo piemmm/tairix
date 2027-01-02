@@ -109,6 +109,15 @@ pub enum Error {
     Interface,
 }
 
+impl Error {
+    /// Whether it was refused for want of memory alone: what was asked may be granted once
+    /// some is given back.
+    #[must_use]
+    pub const fn wants_memory(self) -> bool {
+        matches!(self, Self::OutOfMemory | Self::OverLimit | Self::HeapFull)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {

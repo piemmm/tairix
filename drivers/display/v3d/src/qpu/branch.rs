@@ -27,6 +27,20 @@ pub enum BranchCond {
 }
 
 impl BranchCond {
+    /// What it is where each lane's flag says the other.
+    #[must_use]
+    pub const fn turned(self) -> Self {
+        match self {
+            Self::Always => Self::Always,
+            Self::A0 => Self::Na0,
+            Self::Na0 => Self::A0,
+            Self::AllA => Self::AllNa,
+            Self::AllNa => Self::AllA,
+            Self::AnyA => Self::AnyNa,
+            Self::AnyNa => Self::AnyA,
+        }
+    }
+
     const fn code(self) -> u32 {
         match self {
             Self::Always => 0,

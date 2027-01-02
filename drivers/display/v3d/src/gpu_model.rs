@@ -61,7 +61,7 @@ use crate::program::ProgramWord;
 use crate::regs::{self, Reg, Window};
 use crate::service::CompileService;
 use crate::transfer::{ARENA_BYTES, DISCARD_OFFSET};
-use beside::Beside;
+use beside::{Beside, Line, Met};
 use bin::{Binned, Waiting};
 use tile::Tile;
 
@@ -77,8 +77,8 @@ pub enum Breach {
     /// A register touched while the GPU is held or through windows given
     /// back.
     Unmapped,
-    /// A job started with the caches not invalidated since memory was last
-    /// written, by the CPU or by work whose answer was taken.
+    /// A job started with the caches not invalidated since work whose answer was
+    /// taken last wrote, or since the CPU last wrote a line it read.
     StaleCaches,
     /// A context switched away from with the caches not cleaned since its
     /// last job.
@@ -533,12 +533,21 @@ struct TileMemory {
 }
 
 /// What the GPU's caches have been told: which of the L2T and the slice caches
-/// were invalidated since memory was last written, and how far a clean of what
-/// its last job wrote has got.
-#[derive(Copy, Clone, Default)]
+/// were invalidated since an answer was last taken, the lines the CPU has written
+/// since each was, and how far a clean of what its last job wrote has got.
+#[derive(Default)]
 struct Caches {
     invalidated: u8,
+    unseen: [Vec<(Line, Line)>; 2],
     clean: Clean,
+}
+
+impl Caches {
+    /// `which` of them, the L2T or the slice caches, is invalidated.
+    fn invalidate(&mut self, which: u8) {
+        self.invalidated |= which;
+        self.unseen[usize::from(which == SLICES)].clear();
+    }
 }
 
 /// The lines the TMU's write combiner holds: the last 256 bytes written were
@@ -1147,10 +1156,12 @@ impl State {
         }
     }
 
-    /// The CPU wrote to memory, past whatever answer waits for the driver.
-    fn written(&mut self) {
+    /// The CPU wrote `lines` of memory, past whatever answer waits for the driver.
+    fn written(&mut self, lines: (Line, Line)) {
         self.counts.writes += 1;
-        self.caches.invalidated = 0;
+        for unseen in &mut self.caches.unseen {
+            unseen.push(lines);
+        }
         if self.reg(regs::CTL_INT_STS) & regs::INT_SERVED == 0 && self.waiting.is_none() {
             self.unanswered = 0;
         } else {
@@ -1189,14 +1200,14 @@ impl State {
             // what has yet to reach it.
             regs::L2TCACTL_FLUSH => {
                 self.tmu_dirty.retain(|line| self.combining.contains(line));
-                self.caches.invalidated |= L2T;
+                self.caches.invalidate(L2T);
             }
             L2TCACTL_CLEAR => {
                 if !self.tmu_dirty.is_empty() {
                     self.breach(Breach::Discarded);
                     self.tmu_dirty.clear();
                 }
-                self.caches.invalidated |= L2T;
+                self.caches.invalidate(L2T);
             }
             regs::L2TCACTL_CLEAN if self.caches.clean == Clean::Combined => {
                 self.caches.clean = Clean::Done;
@@ -1212,7 +1223,7 @@ impl State {
         if queue == Queue::Binner && self.beside.holds(Queue::Renderer) {
             self.counts.beside += 1;
         }
-        self.beside.give(queue);
+        self.beside.give(queue, self.caches.unseen.concat());
         self.give(kicked);
     }
 
@@ -1251,8 +1262,11 @@ impl State {
             Kicked::Compute(config) => self.compute(config),
         }
         let waits = queue == Queue::Binner && self.waiting.is_some();
-        if self.beside.run(queue, !waits) {
-            self.breach(Breach::Beside);
+        let Met { beside, stale } = self.beside.run(queue, !waits);
+        for (met, breach) in [(beside, Breach::Beside), (stale, Breach::StaleCaches)] {
+            if met {
+                self.breach(breach);
+            }
         }
     }
 
@@ -1445,11 +1459,12 @@ impl ModelCarve {
                 state.breach(Breach::Uncleaned);
             }
             let lines = lines(self.domain, base, offset, len);
-            if state.beside.cpu((*lines.start(), *lines.end()), written) {
+            let lines = (*lines.start(), *lines.end());
+            if state.beside.cpu(lines, written) {
                 state.breach(Breach::Beside);
             }
             if written {
-                state.written();
+                state.written(lines);
             }
         }
     }
@@ -1626,7 +1641,7 @@ impl Windows for ModelWindows {
             regs::CTL_L2TCACTL => state.tidy_l2t(value),
             regs::CTL_SLCACTL => {
                 if value == regs::SLCACTL_ALL {
-                    state.caches.invalidated |= SLICES;
+                    state.caches.invalidate(SLICES);
                 }
             }
             regs::PCTR_CLR => {

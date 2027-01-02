@@ -490,7 +490,8 @@ pub struct InputRouter {
     /// keyboard. A press on a title-bar command control claims it (so Space,
     /// Enter, and the arrow keys drive the controls); a press on the client
     /// returns it, so a decorated window's content keeps its keys until the
-    /// user reaches for the furniture.
+    /// user reaches for the furniture. It goes with the keyboard: the next
+    /// window to hold that has its keys in its content.
     furniture_key_focus: bool,
     /// The window the pinch in progress began over: every step of it is that
     /// window's, and a second surface's pinch joins it rather than taking it.
@@ -622,10 +623,14 @@ impl InputRouter {
         self.lock_ended.take()
     }
 
-    /// Give the keyboard to `focus`; a lock of the window it leaves ends.
+    /// Give the keyboard to `focus`; a lock of the window it leaves ends, and
+    /// its furniture's hold on the keys.
     fn set_focus(&mut self, focus: Option<WindowId>) {
         if self.lock.is_some() && self.lock != focus {
             self.lock_ended = self.lock.take();
+        }
+        if self.focused != focus {
+            self.furniture_key_focus = false;
         }
         self.focused = focus;
     }
@@ -1066,7 +1071,6 @@ impl InputRouter {
         };
         if compositor.window(window).is_none() {
             self.set_focus(None);
-            self.furniture_key_focus = false;
             return desktop_key;
         }
         // When the focused decorated window's frame furniture holds the

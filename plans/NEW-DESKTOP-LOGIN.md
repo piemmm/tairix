@@ -647,9 +647,9 @@ the fade's own span, and a refused present simply stops the dim (the seat is
 handed on cleared regardless). `SeatDeparture` and `SeatReturn` fix where the two sit in
 a switch: `fade_out` runs only after the authority *accepted* the step-aside
 and before `suspend`, while the seat and frame ring are still up; `fade_in`
-runs after `reconfigure` and before `repaint_all`, so a **resumed** session
-appears out of black exactly as a fresh one does rather than snapping back on
-a cleared screen.
+runs after `reconfigure`, the first frame the serve loop then draws being its
+first, so a **resumed** session appears out of black exactly as a fresh one does
+rather than snapping back on a cleared screen.
 
 **The gap between them is the kernel's, and it is black.** Neither half owns
 the seat while the greeter is exiting and the desktop is loading, so the

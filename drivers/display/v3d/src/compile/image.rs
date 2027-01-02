@@ -15,10 +15,10 @@
 use tairix_inline::ArrayVec;
 use tairix_shaderir::ir::{Image, ImageDim, ImageOp, ImageShape, Reg};
 use tairix_spirv::enumerant::ImageFormat;
-use tairix_spirv::{Component, TEXEL_OFFSETS};
+use tairix_spirv::{BindingKind, Component, TEXEL_OFFSETS};
 
 use super::mach::{Loc, MInst, Op, Sig, Src};
-use super::math::ONE;
+use super::math::{INFINITY, MAGNITUDE, ONE, SIGN};
 use super::memory::{INVALID, MAX_LADDER};
 use super::select::Sel;
 use super::{imm, push, Refusal, Unsupported};
@@ -28,10 +28,6 @@ use crate::texture::{
     sampler_word, LOOKUP_OP, OFFSET_BITS, P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY,
     P2_OFFSETS, P2_OP,
 };
-
-/// The four channels a lookup returns.
-const ALL_CHANNELS: u8 = 0b1111;
-
 /// Which descriptor of its binding an operation's handle names.
 #[derive(Copy, Clone)]
 enum Element {
@@ -110,15 +106,31 @@ const fn size_field(axis: u32) -> ViewField {
     }
 }
 
-/// The words an operation answers with: none for a write, one for a
-/// comparing sample, two for a level's query, four for every other lookup.
-const fn answer_words(op: ImageOp) -> u32 {
-    match op {
-        ImageOp::Write { .. } => 0,
-        ImageOp::Sample { dref: true, .. } => 1,
-        ImageOp::QueryLod => 2,
-        _ => 4,
+/// The channels `image`'s lookup answers, a bit each: of those its operation
+/// does, what anything reads, or where nothing is known to, all.
+const fn asked(image: &Image) -> u8 {
+    let all = (1 << image.answers()) - 1;
+    match image.wanted & all {
+        0 => all,
+        wanted => wanted,
     }
+}
+
+/// Each channel `mask` holds a bit of.
+fn each(mask: u8) -> impl Iterator<Item = u32> {
+    (0..4).filter(move |k| mask >> k & 1 != 0)
+}
+
+/// Where each channel of a lookup's answer goes, in the order the TMU returns
+/// them; none for one nothing reads.
+type Answers = [Option<u32>; 4];
+
+/// The mask of the words bringing `answers`: each channel's own, or as halves
+/// one of each two.
+fn returned(answers: &Answers, halves: bool) -> u8 {
+    let each = if halves { 2 } else { 1 };
+    let answered = (0..).zip(answers).filter(|(_, answer)| answer.is_some());
+    answered.fold(0, |words, (k, _)| words | 1 << (k / each))
 }
 
 /// Whether `image`'s operation finds its level of detail from its quad's
@@ -149,6 +161,17 @@ pub(crate) fn writes(format: ImageFormat) -> bool {
     Packing::of(format).is_ok()
 }
 
+/// The words a texel written through a binding of `kind` takes: none of one that
+/// holds no image, or one the compiler writes none of.
+pub(crate) fn stored_words(kind: BindingKind) -> u8 {
+    match kind {
+        BindingKind::StorageImage(shape) | BindingKind::StorageTexelBuffer(shape) => {
+            Packing::of(shape.format).map_or(0, Packing::words)
+        }
+        _ => 0,
+    }
+}
+
 /// How a storage format holds a texel, as the software device encodes it.
 #[derive(Copy, Clone)]
 pub(super) enum Packing {
@@ -162,6 +185,19 @@ pub(super) enum Packing {
     TenTenTenTwo { normalized: bool },
     /// Two eleven-bit floats and a ten-bit one.
     ElevenElevenTen,
+}
+
+impl Packing {
+    /// The words a texel takes.
+    const fn words(self) -> u8 {
+        let words = match self {
+            Self::Words(n) => n,
+            Self::Halves(n) => n.div_ceil(2),
+            Self::Channels { n, bits, .. } => (n * bits).div_ceil(32),
+            Self::TenTenTenTwo { .. } | Self::ElevenElevenTen => 1,
+        };
+        words.to_le_bytes()[0]
+    }
 }
 
 /// What a narrow channel holds.
@@ -233,9 +269,8 @@ impl Sel<'_> {
             )),
             None => None,
         };
-        let words = answer_words(image.op);
         let mut into = ArrayVec::<u32, 4>::new();
-        for k in 0..words {
+        for k in each(asked(image)) {
             let Loc::Temp(t) = Self::dst(image.dst, k)? else {
                 return Err(Refusal::Malformed);
             };
@@ -299,7 +334,7 @@ impl Sel<'_> {
         } else {
             1
         };
-        for (k, &t) in (0u32..).zip(into) {
+        for (k, &t) in each(asked(image)).zip(into) {
             let value = if k == 3 {
                 self.konst(one)?
             } else {
@@ -440,9 +475,9 @@ impl Sel<'_> {
         let scale = word(self, ViewField::ReferenceScale)?;
         let scaled = self.fmul(reference, scale)?;
         let floor = word(self, ViewField::ReferenceFloor)?;
-        let held = self.fminmax(scaled, floor, true)?;
+        let held = self.least(scaled, floor, true)?;
         let ceiling = word(self, ViewField::ReferenceCeiling)?;
-        self.fminmax(held, ceiling, false)
+        self.least(held, ceiling, false)
     }
 
     /// `lookup` issued: its run written whole, the queue made room for its
@@ -664,11 +699,11 @@ impl Sel<'_> {
             }
         }
         let record = self.record(image.binding, element, RecordKind::Texels)?;
-        let channels = if write { 0 } else { ALL_CHANNELS };
+        let words = asked(image);
         let config = [
-            Uniform::Texture { record, channels },
+            Uniform::Texture { record, words },
             // A covered lane alone writes.
-            Uniform::Constant(sampler_word(0, false, self.quads && !write)),
+            Uniform::Constant(sampler_word(0, false, false, self.quads && !write)),
         ];
         self.issue(&Lookup {
             config: &config,
@@ -676,14 +711,14 @@ impl Sel<'_> {
             coordinates: &coordinates,
             issue: (Magic::Tmusf, place.x),
             guard: write.then_some(valid),
-            returns: channels.count_ones(),
+            returns: words.count_ones(),
         })?;
         if let Some(alpha) = alpha {
             let Src::Loc(Loc::Temp(valid)) = valid else {
                 return Err(Refusal::Malformed);
             };
             let zero = Src::Imm(imm(0)?);
-            for (k, &t) in (0u32..).zip(into) {
+            for (k, &t) in each(words).zip(into) {
                 let instead = if k == 3 { alpha } else { zero };
                 self.pending.queue(t, Some((valid, instead)))?;
             }
@@ -800,11 +835,19 @@ impl Sel<'_> {
         }
         let record = self.record(image.binding, element, sampled_record(dref))?;
         let sampler = self.sampler_record(image, sampler)?;
-        let channels = if dref { 1 } else { ALL_CHANNELS };
+        let halves = image.halves && !dref;
+        let mut answers: Answers = [None; 4];
+        for (k, &t) in each(asked(image)).zip(into) {
+            *answers.get_mut(k as usize).ok_or(Refusal::Malformed)? = Some(t);
+        }
+        let returned = returned(&answers, halves);
         let mut config = ArrayVec::<Uniform, 3>::new();
         let words = [
-            Some(Uniform::Texture { record, channels }),
-            Some(self.sampled_through(sampler)),
+            Some(Uniform::Texture {
+                record,
+                words: returned,
+            }),
+            Some(self.sampled_through(sampler, halves)),
             p2.map(Uniform::Constant),
         ];
         for uniform in words.into_iter().flatten() {
@@ -839,19 +882,35 @@ impl Sel<'_> {
                 s,
             ),
             guard: None,
-            returns: channels.count_ones(),
+            returns: returned.count_ones(),
         })?;
-        for &t in into {
-            self.pending.queue(t, None)?;
+        self.answered(&answers, halves)
+    }
+
+    /// The words of a lookup issued queued, each then what `answers` has of it.
+    fn answered(&mut self, answers: &Answers, halves: bool) -> Result<(), Refusal> {
+        if !halves {
+            for &t in answers.iter().flatten() {
+                self.pending.queue(t, None)?;
+            }
+            return Ok(());
+        }
+        for &two in answers.as_chunks::<2>().0 {
+            if two != [None; 2] {
+                let word = self.temp()?;
+                self.pending.queue_singles(word, two)?;
+            }
         }
         Ok(())
     }
 
     /// The second configuration word of a lookup through sampler record
-    /// `record`, made for the lanes that compute.
-    const fn sampled_through(&self, record: u32) -> Uniform {
+    /// `record`, its channels returned as `halves` or whole, made for the lanes
+    /// that compute.
+    const fn sampled_through(&self, record: u32, halves: bool) -> Uniform {
         Uniform::Sampler {
             record,
+            halves,
             quads: self.quads,
         }
     }
@@ -880,11 +939,11 @@ impl Sel<'_> {
         }
         let record = self.record(image.binding, element, RecordKind::Sampled)?;
         let sampler = self.sampler_record(image, sampler)?;
-        let channels = 0b11;
+        let words = asked(image);
         self.issue(&Lookup {
             config: &[
-                Uniform::Texture { record, channels },
-                self.sampled_through(sampler),
+                Uniform::Texture { record, words },
+                self.sampled_through(sampler, false),
                 Uniform::Constant(P2_OP.put(LOOKUP_OP) | P2_LEVEL_QUERY.put(1)),
             ],
             data: &[],
@@ -898,7 +957,7 @@ impl Sel<'_> {
                 s,
             ),
             guard: None,
-            returns: channels.count_ones(),
+            returns: words.count_ones(),
         })?;
         for &t in into {
             self.pending.queue(t, None)?;
@@ -983,8 +1042,8 @@ impl Sel<'_> {
             _ => return Err(Refusal::Malformed),
         };
         let zero = self.konst(0)?;
-        let sign = self.konst(0x8000_0000)?;
-        let magnitude = self.konst(0x7fff_ffff)?;
+        let sign = self.konst(SIGN)?;
+        let magnitude = self.konst(MAGNITUDE)?;
         let mut negated = |value: Src| self.add(AddOp::Xor, value, sign);
         let [nx, ny, nz, ndx, ndy, ndz] = [
             negated(x)?,
@@ -1103,16 +1162,13 @@ impl Sel<'_> {
         if let Some(four) = image.operands.offsets {
             // Each texel from a gather of its own offset: the first of its
             // footprint.
-            for (k, &t) in (0u32..).zip(into) {
+            for (k, &t) in each(asked(image)).zip(into) {
                 let bits = self
                     .constant_offsets(four, 2 * k, 2)
                     .ok_or(Refusal::Malformed)?;
                 let config = [
-                    Uniform::Texture {
-                        record,
-                        channels: 1,
-                    },
-                    self.sampled_through(sampler),
+                    Uniform::Texture { record, words: 1 },
+                    self.sampled_through(sampler, false),
                     Uniform::Constant(gathering | bits),
                 ];
                 self.issue(&Lookup {
@@ -1139,12 +1195,17 @@ impl Sel<'_> {
                     .map_err(|_| Refusal::Malformed)?;
             }
         }
+        // The TMU returns (i0, j0), (i1, j0), (i0, j1), (i1, j1); the
+        // software device answers (i0, j1), (i1, j1), (i1, j0), (i0, j0).
+        let of = |raster: u32| {
+            let mut texels = each(asked(image)).zip(into);
+            texels.find_map(|(k, &t)| (k == raster).then_some(t))
+        };
+        let answers: Answers = [3, 2, 0, 1].map(of);
+        let words = returned(&answers, image.halves);
         let config = [
-            Uniform::Texture {
-                record,
-                channels: ALL_CHANNELS,
-            },
-            self.sampled_through(sampler),
+            Uniform::Texture { record, words },
+            self.sampled_through(sampler, image.halves),
             Uniform::Constant(p2),
         ];
         self.issue(&Lookup {
@@ -1153,15 +1214,9 @@ impl Sel<'_> {
             coordinates: &coordinates,
             issue: (issue, s),
             guard: None,
-            returns: 4,
+            returns: words.count_ones(),
         })?;
-        // The TMU returns (i0, j0), (i1, j0), (i0, j1), (i1, j1); the
-        // software device answers (i0, j1), (i1, j1), (i1, j0), (i0, j0).
-        for raster in [3usize, 2, 0, 1] {
-            let t = *into.get(raster).ok_or(Refusal::Malformed)?;
-            self.pending.queue(t, None)?;
-        }
-        Ok(())
+        self.answered(&answers, image.halves)
     }
 
     /// A computed offset's word for `tmuoff`: each of its two components
@@ -1597,15 +1652,15 @@ impl Sel<'_> {
         let encoded = self.pick(encoded, largest)?;
         // A negative, its sign's exponent field past every positive's, is
         // zero; so is zero itself.
-        let sign_bit = self.konst(0x8000_0000)?;
+        let sign_bit = self.konst(SIGN)?;
         self.flags(Op::Add(AddOp::Sub), value, Some(sign_bit), Push::C)?;
         let encoded = self.pick(encoded, Src::Imm(imm(0)?))?;
         // Infinity, and a NaN quiet below it.
-        let inf = self.konst(0x7f80_0000)?;
+        let inf = self.konst(INFINITY)?;
         self.flags(Op::Add(AddOp::Xor), value, Some(inf), Push::Z)?;
         let inf_small = self.konst(infinity)?;
         let encoded = self.pick(inf_small, encoded)?;
-        let magnitude = self.konst(0x7fff_ffff)?;
+        let magnitude = self.konst(MAGNITUDE)?;
         let abs = self.add(AddOp::And, value, magnitude)?;
         self.flags(Op::Add(AddOp::Sub), inf, Some(abs), Push::C)?;
         let nan = self.konst(infinity | 1)?;

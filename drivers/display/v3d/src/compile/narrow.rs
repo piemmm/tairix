@@ -9,9 +9,8 @@ use tairix_shaderir::ir::{Num, Op1, Op2, Op3, Reg, Relation, Shift, Wide};
 use tairix_util::mathf::{from_half, to_half};
 
 use super::mach::{Loc, MInst, Op, Src};
-use super::select::{Sel, Value};
+use super::select::{literal, Sel, Value};
 use super::{imm, Refusal};
-use crate::program::Uniform;
 use crate::qpu::{AddOp, MulOp, SmallImm, Unpack};
 
 /// The bits of its word a 16-bit scalar is held in.
@@ -59,14 +58,7 @@ pub(super) fn single_in(word: u32) -> f32 {
 impl Sel<'_> {
     /// The word `x` is, where it is a constant's.
     pub(super) fn literal(&self, x: Src) -> Option<u32> {
-        match x {
-            Src::Imm(value) => Some(value.value()),
-            Src::Loc(Loc::Temp(t)) => match self.temps.get(t as usize)?.remat {
-                Some(Uniform::Constant(word)) => Some(word),
-                _ => None,
-            },
-            Src::Loc(_) => None,
-        }
+        literal(x, &self.temps)
     }
 
     /// The single a word's low half is, or its high.
@@ -243,6 +235,29 @@ impl Sel<'_> {
             .left
             .try_insert(low, word)
             .map_err(|_| Refusal::OutOfMemory)?;
+        Ok(())
+    }
+
+    /// `word`'s two half floats as singles into the temporaries `into`, the low first: none
+    /// for one nothing reads.
+    pub(super) fn part_singles(
+        &mut self,
+        word: u32,
+        into: [Option<u32>; 2],
+    ) -> Result<(), Refusal> {
+        for (t, half) in into.into_iter().zip([Unpack::L, Unpack::H]) {
+            let Some(t) = t else {
+                continue;
+            };
+            let mut single = MInst::alu(
+                Op::Mul(MulOp::FMov),
+                Some(Loc::Temp(t)),
+                Some(Src::Loc(Loc::Temp(word))),
+                None,
+            );
+            single.unpack = [half, Unpack::None];
+            self.emit(single)?;
+        }
         Ok(())
     }
 

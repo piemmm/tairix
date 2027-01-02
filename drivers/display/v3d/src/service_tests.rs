@@ -119,6 +119,7 @@ fn bindings_of(admitted: &Admitted) -> Vec<Binding> {
 fn layout(bindings: &[Binding]) -> Layout<'_> {
     Layout {
         bindings,
+        stores: &[],
         max_workgroup_bytes: 1 << 16,
         max_scratch_bytes: 1 << 20,
         push_bytes: 256,
@@ -482,6 +483,16 @@ fn a_program_past_a_frame_is_refused_by_the_worker() {
     assert_eq!(answer(&program), vec![REPLY_REFUSED, REFUSED_BUDGET]);
 }
 
+/// A reach of `bytes` within a binding's element.
+const fn within(bytes: u32) -> Uniform {
+    Uniform::Within {
+        binding: 1,
+        element: 0x00aa_bbcc,
+        byte: u32::MAX,
+        bytes,
+    }
+}
+
 #[test]
 fn every_uniform_entry_is_answered_as_it_is() {
     let entries = [
@@ -509,14 +520,26 @@ fn every_uniform_entry_is_answered_as_it_is() {
         Uniform::Discard,
         Uniform::Texture {
             record: u32::MAX,
-            channels: 0b1111,
+            words: 0b1111,
         },
         Uniform::Sampler {
             record: 7,
+            halves: false,
             quads: false,
         },
         Uniform::Sampler {
             record: 8,
+            halves: false,
+            quads: true,
+        },
+        Uniform::Sampler {
+            record: 9,
+            halves: true,
+            quads: false,
+        },
+        Uniform::Sampler {
+            record: u32::MAX,
+            halves: true,
             quads: true,
         },
         Uniform::VertexBase,
@@ -543,12 +566,6 @@ fn every_uniform_entry_is_answered_as_it_is() {
         element: u32::MAX,
         field,
     });
-    let within = |bytes| Uniform::Within {
-        binding: 1,
-        element: 0x00aa_bbcc,
-        byte: u32::MAX,
-        bytes,
-    };
     let withins = [2, 4, 8, 12, 16].map(within);
     let mut last = 0;
     for uniform in entries.into_iter().chain(views).chain(withins) {
@@ -568,7 +585,22 @@ fn every_uniform_entry_is_answered_as_it_is() {
         take_uniform(&mut r).is_err(),
         "no entry is numbered past the last"
     );
-    // No access moves so many bytes.
+}
+
+/// A sampler's second flag is its last, and no access moves six bytes.
+#[test]
+fn a_uniform_entry_saying_what_none_does_is_refused() {
+    let mut w = Writer::refusable();
+    let sampler = Uniform::Sampler {
+        record: 1,
+        halves: true,
+        quads: true,
+    };
+    put_uniform(&mut w, sampler);
+    let mut bytes = w.finish().expect("room");
+    let flags = bytes.last_mut().expect("flags");
+    *flags += 1;
+    assert!(take_uniform(&mut Reader::new(&bytes)).is_err());
     let mut w = Writer::refusable();
     put_uniform(&mut w, within(6));
     let bytes = w.finish().expect("room");

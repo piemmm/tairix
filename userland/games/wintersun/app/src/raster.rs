@@ -518,7 +518,8 @@ pub fn draw(
 
 /// The corners of a quad's two triangles, as `(across, down)` vertex offsets
 /// from its north-west corner: cut from north-west to south-east.
-const HALVES: [[(u32, u32); 3]; 2] = [[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]];
+pub(crate) const HALVES: [[(u32, u32); 3]; 2] =
+    [[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]];
 
 /// Draw every triangle of `drawing` reaching `band`'s rows.
 fn draw_mesh(
@@ -685,7 +686,7 @@ fn corner(mesh: &TerrainMesh, carried: &Carried, i: u32, j: u32, offset: (u32, u
 
 /// The normal of the skirt hung from each edge — north, south, west and
 /// east — facing out from the mesh, east and south out of [`NORMAL_ONE`].
-const WALLS: [[i8; 2]; 4] = {
+pub(crate) const WALLS: [[i8; 2]; 4] = {
     assert!(
         NORMAL_ONE <= i8::MAX as i32,
         "a normal's component fits its byte"
@@ -1010,7 +1011,7 @@ fn compose(own: [u32; 3], pieces: [[u32; 3]; 3]) -> [u32; 3] {
 
 /// A 4×4 ordered dither, sixteenths: what each pixel's mip choice is raised
 /// by, so neighbouring pixels between two levels split between them.
-const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+pub(crate) const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 impl Shader<'_> {
     /// The albedo and texel of the fragment at `(x, y)`, `depth` deep, lying
@@ -1074,7 +1075,7 @@ enum Reading {
 /// The steepest a surface may be, as its normal's horizontal part squared out
 /// of [`NORMAL_ONE`] squared, and still read only the ground plane: thirty
 /// degrees, where a vertical plane would take one dithered pixel in eighty.
-const GENTLE: i32 = NORMAL_ONE * NORMAL_ONE / 4;
+pub(crate) const GENTLE: i32 = NORMAL_ONE * NORMAL_ONE / 4;
 
 impl Reading {
     /// The plane a surface facing `normal` — east and south, out of

@@ -9,7 +9,8 @@ use tairix_spirv::Interpolation;
 
 use super::cross_tests::{rotated, uncovered};
 use super::tests::{
-    end, last_switch, layout, magic, mov, nop, op, program, rf, sig, test, Operand, LAST,
+    end, last_switch, layout, magic, mov, nop, op, program, rf, sig, test, together, under,
+    Operand, LAST,
 };
 use super::{admit, Refusal};
 use crate::program::{
@@ -18,21 +19,10 @@ use crate::program::{
     VertexSetting, ViewportTerm, PLACE_ROWS,
 };
 use crate::qpu::{
-    AddOp, Branch, BranchCond, Cond, CondField, Dest, Flags, Instruction, Magic, MsfIgnore, Mux,
-    Push, ReadB, Signals, Target, UniformTarget, Update,
+    AddOp, Branch, BranchCond, Cond, Dest, Instruction, Magic, MsfIgnore, Mux, Push, ReadB,
+    Signals, Target, UniformTarget, Update,
 };
 use crate::texture::{LOOKUP_OP, P2_AUTOLOD_OFF, P2_LEVEL_QUERY, P2_OP};
-
-/// `inst` made under `cond` on the add ALU.
-fn under(mut inst: Instruction, cond: Cond) -> Instruction {
-    if let Instruction::Alu(alu) = &mut inst {
-        alu.cond = CondField::Flags(Flags {
-            add_cond: cond,
-            ..Flags::NONE
-        });
-    }
-    inst
-}
 
 pub(super) const NOWHERE: Option<Dest> = Some(Dest::Magic(Magic::Nop));
 
@@ -100,6 +90,22 @@ pub(super) fn vertices(
         &Setting::Vertex(setting),
         &layout(&[]),
     )
+}
+
+/// A wait or a row's read under a flag some lanes may not set is not known to be one.
+#[test]
+fn a_wait_and_a_row_s_read_go_by_no_flag() {
+    let tmu_wait = op(AddOp::TmuWt, NOWHERE, None, None);
+    for inst in [vpm_wait(), tmu_wait, row_read(Operand::Imm(0))] {
+        let verdict = |inst| {
+            let mut code = vec![row_read(Operand::Imm(0)), test(5), inst];
+            code.extend(placed().into_iter().skip(1));
+            vertices(&code, Vec::new(), placing())
+        };
+        assert_eq!(verdict(inst), Ok(()), "{inst:?}");
+        let refused = Err(Refusal::Operation(2));
+        assert_eq!(verdict(under(inst, Cond::IfA)), refused, "{inst:?}");
+    }
 }
 
 /// The number read, each row of a vertex's place given it, and the end.
@@ -801,9 +807,59 @@ fn a_lane_that_read_the_tile_keeps_what_it_read() {
     }
     let first = op(AddOp::FlaFirst, Some(Dest::Reg(rf(7))), None, None);
     let covered = uncovered(Push::Z, Update::None);
-    let run = [covered, first];
-    assert_eq!(verdict(&run, &[], None), Ok(()));
-    assert_eq!(verdict(&[], &run, None), tile(3));
+    assert_eq!(verdict(&[covered, first], &[], None), Ok(()));
+    let after = Err(Refusal::Tile(LAST + 3));
+    assert_eq!(verdict(&[covered], &[first], None), after);
+}
+
+/// A depth written to the tile takes the samples it hides from the lanes' coverage, so
+/// nothing reads, narrows, votes over or hands the TMU work by that once the tile is
+/// reached. Regression: a lane was given back samples its depth had been refused.
+#[test]
+fn nothing_goes_by_the_lanes_coverage_once_the_tile_is_reached() {
+    let (setting, form) = writing();
+    let form = FragmentForm {
+        tests: Tests::Late { own: true },
+        ..form
+    };
+    let depth = opening(TileAccess::Depth { own: true });
+    let word = |dest| mov(magic(dest), 0, Cond::Always);
+    let [read, _] = covered();
+    let verdict = |between: &[Instruction], uniforms: usize| {
+        let mut code = vec![read, test(0), word(Magic::Tlbu)];
+        code.extend_from_slice(between);
+        code.push(word(Magic::Tlbu));
+        let mut stream = vec![depth];
+        stream.extend(core::iter::repeat_n(Uniform::Constant(0), uniforms));
+        stream.push(opening(COLOUR));
+        past_last(&code, stream, (setting, form.clone()))
+    };
+    assert_eq!(verdict(&[nop()], 0), Ok(()));
+    let tile = Err(Refusal::Tile(LAST + 3));
+    for (name, inst) in [
+        ("read", read),
+        ("narrowed", narrow(Operand::Rf(5))),
+        (
+            "a word stored by it",
+            mov(magic(Magic::Tmud), 0, Cond::Always),
+        ),
+        ("an address", mov(magic(Magic::Tmua), 0, Cond::Always)),
+    ] {
+        assert_eq!(verdict(&[inst], 0), tile, "{name}");
+    }
+    // Nor beside what reaches it first, whose order against it nothing tells.
+    for (name, beside) in [("read", read), ("narrowed", narrow(Operand::Rf(5)))] {
+        let mut code = vec![read, test(0)];
+        code.push(together(beside, mov(magic(Magic::Tlbu), 5, Cond::Always)));
+        code.push(word(Magic::Tlbu));
+        let stream = vec![depth, opening(COLOUR)];
+        let verdict = past_last(&code, stream, (setting, form.clone()));
+        assert_eq!(verdict, Err(Refusal::Tile(LAST + 2)), "{name}");
+    }
+    let configured = sig(Signals::WRTMUC, None);
+    assert_eq!(verdict(&[configured], 1), tile);
+    let voted = [deciding(MsfIgnore::Lane, 0), nop(), nop(), nop()];
+    assert_eq!(verdict(&voted, 1), tile);
 }
 
 /// A draw's constant is given a fragment stage alone, a channel it has.
@@ -968,36 +1024,45 @@ const ONE_BINDING: &[Binding] = &[Binding {
     count: 1,
 }];
 
+/// Whether a program that runs `run`, given `uniforms`, and then has the threads switch and
+/// takes `words` the TMU returns is admitted, `quads` saying whether its lanes read their
+/// quads' others.
+fn verdict(
+    run: &[Instruction],
+    uniforms: &[Uniform],
+    words: usize,
+    quads: bool,
+) -> Result<(), Refusal> {
+    let (setting, form) = writing();
+    let mut code = run.to_vec();
+    code.extend([sig(Signals::THRSW, None), nop(), nop()]);
+    code.extend((0..words).map(|_| sig(Signals::LDTMU, Some(Dest::Reg(rf(6))))));
+    code.extend(shaded(&[]));
+    let mut uniforms = uniforms.to_vec();
+    uniforms.push(opening(COLOUR));
+    let record = |kind| Record {
+        binding: 0,
+        element: 0,
+        kind,
+    };
+    let program = Program {
+        form: Form::Fragment(FragmentForm {
+            quads,
+            ..form.clone()
+        }),
+        single_segment: false,
+        bindings: ONE_BINDING.to_vec(),
+        records: vec![record(RecordKind::Sampled), record(RecordKind::Sampler)],
+        ..program(&code, uniforms)
+    };
+    admit(&program, &Setting::Fragment(setting), &layout(ONE_BINDING))
+}
+
 /// A quad's lanes read one another only where every one of them holds what
 /// its own context gave it: a program doing so asks for whole quads' loads and
 /// votes, and one that does not for covered lanes' alone.
 #[test]
 fn a_program_reading_its_quads_loads_and_votes_as_whole_quads() {
-    let (setting, form) = writing();
-    let verdict = |run: &[Instruction], uniforms: &[Uniform], words: usize, quads: bool| {
-        let mut code = run.to_vec();
-        code.extend([sig(Signals::THRSW, None), nop(), nop()]);
-        code.extend((0..words).map(|_| sig(Signals::LDTMU, Some(Dest::Reg(rf(6))))));
-        code.extend(shaded(&[]));
-        let mut uniforms = uniforms.to_vec();
-        uniforms.push(opening(COLOUR));
-        let record = |kind| Record {
-            binding: 0,
-            element: 0,
-            kind,
-        };
-        let program = Program {
-            form: Form::Fragment(FragmentForm {
-                quads,
-                ..form.clone()
-            }),
-            single_segment: false,
-            bindings: ONE_BINDING.to_vec(),
-            records: vec![record(RecordKind::Sampled), record(RecordKind::Sampler)],
-            ..program(&code, uniforms)
-        };
-        admit(&program, &Setting::Fragment(setting), &layout(ONE_BINDING))
-    };
     for derivative in [AddOp::FDx, AddOp::FDy] {
         let run = [op(
             derivative,
@@ -1025,20 +1090,27 @@ fn a_program_reading_its_quads_loads_and_votes_as_whole_quads() {
         assert_eq!(verdict(&run, &skip, 0, quads), Ok(()));
         assert_eq!(verdict(&run, &skip, 0, !quads), Err(Refusal::Operation(1)));
     }
-    // A sample at the level its quad gives, or at one given, and a query.
+}
+
+/// A sample at the level its quad gives is for whole quads alone; and so is a query of that,
+/// which answers two words, each a single.
+#[test]
+fn a_lookup_at_the_level_its_quad_gives_is_made_for_whole_quads() {
     let configure = sig(Signals::WRTMUC, None);
     let give = |register| mov(magic(register), 2, Cond::Always);
-    let words = |channels, quads, third: Option<u32>| {
+    let asking = |words, (halves, quads), third: Option<u32>| {
         let mut words = vec![
-            Uniform::Texture {
-                record: 0,
-                channels,
+            Uniform::Texture { record: 0, words },
+            Uniform::Sampler {
+                record: 1,
+                halves,
+                quads,
             },
-            Uniform::Sampler { record: 1, quads },
         ];
         words.extend(third.map(Uniform::Constant));
         words
     };
+    let words = |words, quads, third| asking(words, (false, quads), third);
     let sample = [configure, configure, give(Magic::Tmut), give(Magic::Tmus)];
     assert_eq!(verdict(&sample, &words(1, true, None), 1, true), Ok(()));
     assert_eq!(
@@ -1068,12 +1140,39 @@ fn a_program_reading_its_quads_loads_and_votes_as_whole_quads() {
         Err(Refusal::Operation(4)),
         "a query answers two words"
     );
+    let halves = asking(0b1, (true, true), Some(query));
+    assert_eq!(
+        verdict(&configured, &halves, 1, true),
+        Err(Refusal::Operation(4)),
+        "each a single"
+    );
     let off = query | P2_AUTOLOD_OFF.put(1);
     assert_eq!(
         verdict(&configured, &words(0b11, true, Some(off)), 2, true),
         Err(Refusal::Operation(4)),
         "of a level turned off"
     );
+}
+
+/// A lookup that never says whether it is made for whole quads is refused, in a stage run for
+/// them as in one that is not, and so is a texel written so: the hardware then answers the
+/// covered lanes alone, and a slope would be taken of what another context left the rest.
+#[test]
+fn a_lookup_says_whether_it_is_made_for_whole_quads() {
+    let configure = sig(Signals::WRTMUC, None);
+    let give = |register| mov(magic(register), 2, Cond::Always);
+    let fetch = [configure, give(Magic::Tmut), give(Magic::Tmusf)];
+    let write = [configure, give(Magic::Tmud), give(Magic::Tmusf)];
+    for quads in [false, true] {
+        for (run, words, back) in [(&fetch, 0b1, 1), (&write, 0, 0)] {
+            let asked = [Uniform::Texture { record: 0, words }];
+            assert_eq!(
+                verdict(run, &asked, back, quads),
+                Err(Refusal::Sequence(2)),
+                "{words} words, {quads}"
+            );
+        }
+    }
 }
 
 /// A program is of the form its pipeline's stage takes.

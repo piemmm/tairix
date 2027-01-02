@@ -370,12 +370,13 @@ fn a_device_whose_limits_cannot_hold_a_family_is_not_held_to_it() {
         (|limits| limits.max_workgroup_count[0] = 1023, 1),
     ];
     for (shorten, unheld) in short {
-        let mut limits = own;
-        shorten(&mut limits);
-        let device = tairix_gpu::testing::software_limited(
+        let device = tairix_gpu::testing::software_stating(
             REFERENCE_MEMORY,
             Arc::new(tairix_parallel::Serial),
-            limits,
+            |info| {
+                info.limits = own;
+                shorten(&mut info.limits);
+            },
         )
         .expect("a software device");
         let answered = run(&device).expect("a family the device cannot hold is no refusal");

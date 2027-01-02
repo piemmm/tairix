@@ -20,6 +20,7 @@
 //! | 5007 | Debug | `SYSCALL_HANDLER_UNAVAILABLE` | The owning subsystem is not present on this build or not up yet (`Errno::NotImplemented`). No security decision was taken: recorded at `Debug` so a layered lookup that tries an optional source before its fallback — a settings override on the not-yet-mounted encrypted root, say — cannot flood the boot log. |
 //! | 5008 | Debug | `SYSCALL_HANDLER_PEER_CLOSED` | The other end of the caller's channel is gone (`Errno::BrokenPipe`). |
 //! | 5009 | Debug | `SYSCALL_HANDLER_ALREADY_EXISTS` | The owning subsystem answered that the name asked for is taken (`Errno::AlreadyExists`). An ordinary answer, not a security decision: recorded at `Debug` so a caller walking candidate names — the volume manager naming an attached volume, say — cannot flood the log. |
+//! | 5010 | Debug | `SYSCALL_HANDLER_INTERRUPTED` | The caller was being ended and the call cut short (`Errno::Interrupted`): killed as it waited, or asking a session that is ending for a process, which its own record states. No security decision was taken: recorded at `Debug` so a process that quits with a thread still waiting reads as no error. |
 //!
 //! Adding a new event takes the next free identifier in this file and a
 //! row in `docs/src/architecture/syscalls.md`.
@@ -113,6 +114,14 @@ pub enum AuditEvent {
     ///
     /// [`Errno::AlreadyExists`]: tairix_abi::Errno::AlreadyExists
     SyscallHandlerAlreadyExists,
+    /// The caller was being ended and the call cut short
+    /// ([`Errno::Interrupted`]): a process that quits with a thread of its own
+    /// still waiting for an answer, or one asking its ending session for
+    /// another process. No security decision was taken, so it is recorded at
+    /// [`Level::Debug`].
+    ///
+    /// [`Errno::Interrupted`]: tairix_abi::Errno::Interrupted
+    SyscallHandlerInterrupted,
 }
 
 impl AuditEvent {
@@ -126,6 +135,7 @@ impl AuditEvent {
             Errno::NotImplemented => Self::SyscallHandlerUnavailable,
             Errno::BrokenPipe => Self::SyscallHandlerPeerClosed,
             Errno::AlreadyExists => Self::SyscallHandlerAlreadyExists,
+            Errno::Interrupted => Self::SyscallHandlerInterrupted,
             _ => Self::SyscallHandlerRejected,
         }
     }
@@ -144,6 +154,7 @@ impl AuditEvent {
             Self::SyscallHandlerUnavailable => 5007,
             Self::SyscallHandlerPeerClosed => 5008,
             Self::SyscallHandlerAlreadyExists => 5009,
+            Self::SyscallHandlerInterrupted => 5010,
         })
     }
 
@@ -152,7 +163,8 @@ impl AuditEvent {
     /// Refused or failed dispatches are recorded at [`Level::Error`] so
     /// they surface above a routine info filter. The benign outcomes — a
     /// successful dispatch, a would-block retry, a not-found answer, an
-    /// absent subsystem, and a closed peer — are recorded at
+    /// absent subsystem, a closed peer, a taken name, and a caller being
+    /// ended — are recorded at
     /// [`Level::Debug`] so they cannot flood the default `Info` console;
     /// lowering the filter recovers them for forensics.
     #[must_use]
@@ -163,7 +175,8 @@ impl AuditEvent {
             | Self::SyscallHandlerNotFound
             | Self::SyscallHandlerUnavailable
             | Self::SyscallHandlerPeerClosed
-            | Self::SyscallHandlerAlreadyExists => Level::Debug,
+            | Self::SyscallHandlerAlreadyExists
+            | Self::SyscallHandlerInterrupted => Level::Debug,
             Self::SyscallPermissionDenied
             | Self::SyscallUnknown
             | Self::SyscallBadArguments
@@ -185,6 +198,7 @@ impl AuditEvent {
             Self::SyscallHandlerUnavailable => "syscall subsystem unavailable",
             Self::SyscallHandlerPeerClosed => "syscall peer closed",
             Self::SyscallHandlerAlreadyExists => "syscall target name taken",
+            Self::SyscallHandlerInterrupted => "syscall ended with its caller",
         }
     }
 }
@@ -227,6 +241,7 @@ mod tests {
             AuditEvent::SyscallHandlerUnavailable,
             AuditEvent::SyscallHandlerPeerClosed,
             AuditEvent::SyscallHandlerAlreadyExists,
+            AuditEvent::SyscallHandlerInterrupted,
         ] {
             let EventId(raw) = ev.id();
             assert!(
@@ -244,6 +259,16 @@ mod tests {
         assert_eq!(AuditEvent::SyscallHandlerUnavailable.id(), EventId(5007));
         assert_eq!(AuditEvent::SyscallHandlerPeerClosed.id(), EventId(5008));
         assert_eq!(AuditEvent::SyscallHandlerAlreadyExists.id(), EventId(5009));
+        assert_eq!(AuditEvent::SyscallHandlerInterrupted.id(), EventId(5010));
+    }
+
+    #[test]
+    fn a_caller_ended_as_it_waited_is_recorded_below_error() {
+        assert_eq!(
+            AuditEvent::of_failure(tairix_abi::Errno::Interrupted),
+            AuditEvent::SyscallHandlerInterrupted
+        );
+        assert!(AuditEvent::SyscallHandlerInterrupted.level() < Level::Info);
     }
 
     #[test]

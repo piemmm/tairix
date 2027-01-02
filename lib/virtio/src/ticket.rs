@@ -214,7 +214,7 @@ impl TicketQueue {
     /// other answer that comes meanwhile, for at most `budget_ns`.
     ///
     /// Once it has waited, the device's interrupt is acknowledged whatever
-    /// the outcome.
+    /// the outcome, and every answer posted before it was is taken.
     ///
     /// # Errors
     ///
@@ -240,13 +240,22 @@ impl TicketQueue {
         }
         let deadline_ns = host.now_ns().saturating_add(budget_ns);
         let requests = &mut self.requests;
-        let waited = await_completions(&mut self.queue, host, budget_ns, deadline_ns, |token| {
-            let answered = requests.answer(token)?;
-            out -= tickets.iter().filter(|&&ticket| ticket == answered).count();
-            Ok(out == 0)
-        });
+        let waited = await_completions(
+            &mut self.queue,
+            (transport, host),
+            (budget_ns, deadline_ns),
+            |token| {
+                let answered = requests.answer(token)?;
+                out -= tickets.iter().filter(|&&ticket| ticket == answered).count();
+                Ok(out == 0)
+            },
+        );
+        // An answer posted before this raises the line no more, so it is taken
+        // now: no wake would tell of it.
         transport.ack_interrupt();
-        waited.map(|_| ())
+        let late = self.drain();
+        waited?;
+        late.map(|_| ())
     }
 
     /// Never return the rings to their pool: the device may still be using

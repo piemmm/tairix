@@ -450,6 +450,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use tairix_fuzzseed::Prng;
     use tairix_partition::{parse_partition_table, PartitionBlock, PartitionType};
 
     /// A root is read back as the guest unlocks it — its key from the
@@ -493,7 +494,11 @@ mod tests {
         use tairix_abi::driver::filesystem::FilesystemRead;
 
         let planted: &[&[u8]] = &[b"Users", b"root", b"Desktop", b"screen.png"];
-        let picture = std::vec![0x5A; 3 << 20];
+        // Nothing a volume could keep in less room than it takes.
+        let mut noise = Prng::new(0x5CEE);
+        let picture: std::vec::Vec<u8> = (0..3 << 18)
+            .flat_map(|_| noise.next_u32().to_le_bytes())
+            .collect();
         let files = [RootFile {
             components: planted,
             bytes: &picture,
@@ -502,7 +507,7 @@ mod tests {
         let plain = RootProtection::Plaintext;
         assert_eq!(
             build_image_with_contents(&[], &[], &files, ROOT_SECTORS, plain).err(),
-            Some(DriverError::LengthOutOfRange)
+            Some(DriverError::NoSpace)
         );
         let image = build_image_with_contents(&[], &[], &files, 16 * ROOT_SECTORS, plain)
             .expect("room for it");

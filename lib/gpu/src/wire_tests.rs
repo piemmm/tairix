@@ -4,12 +4,16 @@
 use alloc::vec::Vec;
 use core::fmt::Debug;
 
+use tairix_collections::{Key, SlotKey};
 use tairix_spirv::enumerant::{Dim, ImageFormat};
 use tairix_spirv::{Access, Component, Disagreement, ImageShape, SpecError, Stages};
 
+use super::ops::NAMED_BYTES;
 use super::{
     put_error, put_submit_error, take_error, take_submit_error, Body, Reader, Wire, Writer,
+    LAYOUT_BINDING_BYTES,
 };
+use crate::binding::Named;
 use crate::{
     DescriptorType, Error, Granularity, LayoutBinding, Loss, QueueCapabilities, QueueFamily,
     SampleType, SamplerType, SubmitError,
@@ -203,4 +207,62 @@ fn a_queue_family_crosses_with_its_granularity_and_an_unknown_one_is_refused() {
         QueueFamily::take(&mut Reader::new(&bytes)),
         Err(Error::Malformed)
     );
+}
+
+/// A binding of a layout crosses in no more bytes than its description is bounded by, which
+/// one of an image and a sampler takes.
+#[test]
+fn no_binding_crosses_in_more_than_its_bound() {
+    let combined =
+        DescriptorType::CombinedImageSampler(SHAPE, SampleType::Uint, SamplerType::Integer);
+    let taken = [
+        DescriptorType::Sampler(SamplerType::Filtering),
+        DescriptorType::SampledImage(SHAPE, SampleType::Uint),
+        DescriptorType::StorageImage(SHAPE),
+        combined,
+        DescriptorType::UniformTexelBuffer(SHAPE),
+        DescriptorType::StorageTexelBuffer(SHAPE),
+        DescriptorType::UniformBuffer,
+        DescriptorType::StorageBuffer,
+    ]
+    .map(|kind| {
+        let binding = LayoutBinding {
+            binding: u32::MAX,
+            kind,
+            count: u32::MAX,
+            access: Access::READ,
+            stages: Stages::FRAGMENT,
+        };
+        let mut bytes = Vec::new();
+        binding.put(&mut Writer::new(&mut bytes)).expect("written");
+        bytes.len()
+    });
+    assert_eq!(taken.into_iter().max(), Some(LAYOUT_BINDING_BYTES));
+}
+
+/// A resource of a bind set's crosses in no more bytes than its description is bounded by,
+/// which a buffer's range takes.
+#[test]
+fn no_resource_crosses_in_more_than_its_bound() {
+    fn key<K: Key>() -> K {
+        SlotKey::from_bits(1).map(K::from_slot).expect("a key")
+    }
+    let range = Named::Buffer {
+        buffer: key(),
+        offset: u64::MAX,
+        size: u64::MAX,
+    };
+    let taken = [
+        Named::Sampler(key()),
+        Named::Image(key()),
+        Named::ImageSampler(key(), key()),
+        Named::TexelBuffer(key()),
+        range,
+    ]
+    .map(|named| {
+        let mut bytes = Vec::new();
+        named.put(&mut Writer::new(&mut bytes)).expect("written");
+        bytes.len()
+    });
+    assert_eq!(taken.into_iter().max(), Some(NAMED_BYTES));
 }

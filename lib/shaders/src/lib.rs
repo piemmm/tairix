@@ -79,10 +79,12 @@ pub struct Sample {
     pub groups: [u32; 3],
 }
 
-/// Every module committed under `spv/`: its file's stem, its committed
+/// A module committed under a set's `spv/`: its file's stem, its committed
 /// bytes, and the module its source builds.
-pub fn committed(
-) -> impl Iterator<Item = (&'static str, &'static [u8], Result<Admitted, BuildError>)> {
+pub type Committed = (&'static str, &'static [u8], Result<Admitted, BuildError>);
+
+/// Every module committed under `spv/`.
+pub fn committed() -> impl Iterator<Item = Committed> {
     let passes = SET
         .iter()
         .map(|pinned| (pinned.name, pinned.spirv, (pinned.build)()));

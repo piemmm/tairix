@@ -126,12 +126,14 @@ impl FramePacer {
     /// Hold `damaged` work laid after this wake's frame was decided — a frame
     /// laid once the last reached the display, the minute turning — so the
     /// park wakes for it as for a frame [`admit`](Self::admit) held: at the
-    /// next period, or at the latch of a display not `ready`.
-    pub fn hold(&mut self, damaged: bool, ready: bool) {
-        if damaged && !self.held {
-            self.held = true;
-            self.for_flip = !ready;
-        }
+    /// next period, or at the latch of a display not `ready`. Where no display
+    /// takes frames (`None`) the work waits for one that does, and holds nothing.
+    pub fn hold(&mut self, damaged: bool, ready: Option<bool>) {
+        let Some(ready) = ready.filter(|_| damaged && !self.held) else {
+            return;
+        };
+        self.held = true;
+        self.for_flip = !ready;
     }
 
     /// Note how the display took the frame last admitted: `queued` for one

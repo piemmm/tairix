@@ -378,6 +378,16 @@ under a running session.
   announcement tries again. A session that comes up, or resumes, while no
   output is connected, or onto an output that moves before frames reach it,
   comes up dormant and follows the next announcement.
+- **A silent device is borne.** A present the display's device did not answer
+  (`DeviceOffline`) keeps its damage and is asked again each frame, so a
+  machine that was stopped, or whose host was short of time, loses nobody's
+  work. The session records the silence once and its end, and ends itself only
+  once the device has been asked for ten seconds and answered nothing
+  (`FrameReach`): while the screen is dark or nothing has changed it is asked
+  nothing, and one that has answered what it was late with is only behind
+  (`Busy`). The login screen asks again a frame later, then less and less often
+  down to once a second, for as long as it takes; it and the desktop ask a dark
+  display that was late with its wake again at that pace too (`Retry`).
 - **The greeter follows** the same way at its scale. With no output it
   presents nothing. On every announcement naming an output it establishes
   frames afresh — the output may be a new sink, or a restarted service holding

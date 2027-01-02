@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 
 use super::*;
 use crate::ir::{BinOp, Block, Builder, Inst, Terminator, Type};
+use crate::lower::reverse_postorder;
 use crate::uses::{Folding, Uses};
-use crate::verify::reverse_postorder;
 
 const CLASS: RegClass = RegClass::new(&[1, 2], &[10, 11]);
 const ONE: RegClass = RegClass::new(&[1], &[]);

@@ -46,9 +46,10 @@
 //! The height difference the legs can absorb is the span between a straight
 //! leg and a fully folded one, which the rig states rather than this module.
 //! Past it the whole figure tilts about its ground contact — a lean into the
-//! hill rather than a rig torn apart — and what even that cannot reach is
-//! *reported* as a miss rather than quietly fudged, because a figure standing
-//! somewhere no figure could stand is the simulation's defect to see.
+//! hill rather than a rig torn apart, and no further than a body may lean and
+//! look upright — and what even that cannot reach is *reported* as a miss
+//! rather than quietly fudged, because a figure standing somewhere no figure
+//! could stand is the simulation's defect to see.
 
 use tairix_util::mathf;
 
@@ -96,6 +97,10 @@ pub struct Legs {
     reach: f64,
     straight: f64,
 }
+
+/// The furthest a figure leans into a slope, in radians: past it a body looks to be
+/// falling, and at a right angle to be lying on the hill.
+const MOST_LEAN: f64 = core::f64::consts::FRAC_PI_6;
 
 /// What a planting solve produced.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -314,7 +319,10 @@ impl Legs {
         let excess = mathf::fabs(difference) - self.reach;
         let lean = if excess > 0.0 {
             let sign = if difference > 0.0 { 1.0 } else { -1.0 };
-            sign * mathf::asin(mathf::clamp(excess / self.stance(), -1.0, 1.0))
+            sign * mathf::fmin(
+                mathf::asin(mathf::fmin(excess / self.stance(), 1.0)),
+                MOST_LEAN,
+            )
         } else {
             0.0
         };

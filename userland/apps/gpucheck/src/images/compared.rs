@@ -16,8 +16,8 @@ use tairix_spirv::enumerant::{
 use tairix_spirv::{Access, Admitted, Arg, BuildError, Builder, Component, Op, Version};
 
 use super::{
-    bound_in_order, flat, global_id, grid_place, image_type, resource, texel_centre, words_buffer,
-    NEAREST, SIDE, TEXELS,
+    bound_in_order, flat, global_id, grid_place, image_type, texel_centre, words_buffer, NEAREST,
+    SIDE, TEXELS,
 };
 use crate::{buffer, in_binding_order, submit};
 
@@ -54,11 +54,8 @@ fn module() -> Result<Admitted, BuildError> {
         ImageFormat::UNKNOWN,
     )?;
     let (combined_t, comparing_t) = (b.sampled_image(image_t)?, b.sampler()?);
-    let image = resource(&mut b, image_t, 0)?;
-    let samplers = [
-        resource(&mut b, comparing_t, 1)?,
-        resource(&mut b, comparing_t, 2)?,
-    ];
+    let image = b.resource(image_t, 0)?;
+    let samplers = [b.resource(comparing_t, 1)?, b.resource(comparing_t, 2)?];
     let (references, reference) = words_buffer(&mut b, uint, 3)?;
     let (out, word) = words_buffer(&mut b, uint, 4)?;
     let (void, main) = (b.void()?, b.id()?);

@@ -246,13 +246,7 @@ impl Kit {
             Decoration::BUILT_IN,
             &[BuiltIn::GLOBAL_INVOCATION_ID.0],
         )?;
-        let block = b.structure(&[uint; WORDS])?;
-        b.decorate(block, Decoration::BLOCK, &[])?;
-        for (member, offset) in (0..).zip((0..).step_by(4)).take(WORDS) {
-            b.member_decorate(block, member, Decoration::OFFSET, &[offset])?;
-        }
-        let block_ptr = b.pointer(StorageClass::PUSH_CONSTANT, block)?;
-        let push = b.variable(block_ptr, StorageClass::PUSH_CONSTANT)?;
+        let push = b.pushed(&[uint; WORDS])?;
         let field = b.pointer(StorageClass::PUSH_CONSTANT, uint)?;
         let image = |b: &mut Builder, side: Side, storage: Option<Texel>| {
             let (dim, arrayed) = side.dim();
@@ -278,8 +272,8 @@ impl Kit {
             global,
             push,
             field,
-            source: (source_t, resource(b, source_t, SOURCE)?),
-            target: (target_t, resource(b, target_t, TARGET)?),
+            source: (source_t, b.resource(source_t, SOURCE)?),
+            target: (target_t, b.resource(target_t, TARGET)?),
         })
     }
 
@@ -376,15 +370,6 @@ impl Kit {
             &[Arg::Id(word), Arg::Id(texel), Arg::Word(0)],
         )
     }
-}
-
-/// A uniform-constant variable of `ty` at set 0, `binding`.
-pub(crate) fn resource(b: &mut Builder, ty: Id, binding: u32) -> Result<Id, BuildError> {
-    let pointer = b.pointer(StorageClass::UNIFORM_CONSTANT, ty)?;
-    let variable = b.variable(pointer, StorageClass::UNIFORM_CONSTANT)?;
-    b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;
-    b.decorate(variable, Decoration::BINDING, &[binding])?;
-    Ok(variable)
 }
 
 /// The module making `moves`, as its source writes it.

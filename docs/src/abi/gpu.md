@@ -66,18 +66,31 @@ Anything longer than a body — the device's description, a module's words,
 bytes written to or read from host-visible memory, commands, a submission's
 waits and signals — crosses in one region the client creates and grants to
 the channel, between `GPU_REGION_MIN` (128 KiB) and `GPU_REGION_MAX`
-(16 MiB), named at `Open` and refused unmapped outside them. A body names its
-bytes there by a `RegionSpan`.
+(16 MiB and 128 KiB), named at `Open` and refused unmapped outside them. A body
+names its bytes there by a `RegionSpan`, so a client may have requests of several
+threads' in service at once, each in a span of its own. `lib/gpu`'s gives a short one a
+span to itself, so it waits for no other's answer, and longer ones the rest of the region
+in turn, each until it is answered.
 The client may change the region at any time, so the server copies a span out
 before it decodes it, and checks every span against the region's length. Bytes
 written to or read from host-visible memory are no description, so `Write` and
 `Read` lend the span to the copy itself: one copy in the server, not one into
-a buffer of its own and another out of it.
+a buffer of its own and another out of it. Either side copies the region a piece at a
+time, every other copy having its turn between two.
 
-- **Commands** cross in region-sized `Upload`s staged for their context, the
-  last of a command buffer marked; `Submit` checks and queues everything
-  uploaded since the last submission, and `Discard` lets it go. A pass longer
-  than the region crosses as its first draws and then the rest. Staged
+One request copies, or carries of a command buffer, at most `GPU_COPY_MAX` (1 MiB), and a
+longer is refused `TooLarge`: what is longer is several, so a worker is on none for long,
+however slowly the device's memory reads. Nor is a layout, a bind set or a submission
+described by more bytes than it can take, which are refused unread.
+
+- **Commands** cross in `Upload`s staged for their context, the
+  last of a command buffer marked; `Submit` checks and queues them, and
+  `Discard` lets them go. Each names the submission it is of by a number of the
+  client's, and a context stages one at a time: the first of another lets go what
+  an earlier one left, so nothing of a submission refused on its way runs with the
+  next, whether or not its `Discard` was heard. A client's threads submit to one
+  context in turn.
+  A pass longer than one `Upload` crosses as its first draws and then the rest. Staged
   commands are charged to the context, so a submission is bounded by the
   seam's bounds and the context's limit, never by the region.
 - **A module** crosses whole and is admitted again on arrival, so the region
@@ -91,10 +104,10 @@ a buffer of its own and another out of it.
 
 A client is the kernel-attested process calling. `Open` maps its region and
 watches its exit; `Close`, or the exit, ends its session. Its calls are refused
-`NotFound` from then on, and an `Open` or a second `Close` `Busy`; the requests
-it already has in service are served, and once the last is answered every
-context it holds is destroyed, its waits answered `Destroyed` and every export
-token it made dropped. `Close` is answered once all of it, what those requests
+`NotFound` from then on, those no worker has begun with them, and an `Open` or a
+second `Close` `Busy`; the requests a worker is on are served, and once the last
+is answered every context it holds is destroyed, its waits answered `Destroyed`
+and every export token it made dropped. `Close` is answered once all of it, what those requests
 made among it, is gone. A context is named by the id the server
 answered and is found among the caller's own before anything else is read, so
 another client's id reads as one that never was (`Stale`). Each client holds:
@@ -104,7 +117,8 @@ another client's id reads as one that never was (`Stale`). Each client holds:
 - contexts limited to at most half the device's memory each, the limit a
   context that asks for none is given, so no context holds the device's
   memory from every other;
-- at most the kernel's per-sender depth of calls in service, waits among them.
+- at most `GPU_CLIENT_CALLS` (8) calls in service, waits among them: the depth
+  per sender its channel is bound with.
 
 ## Waits
 
@@ -183,9 +197,16 @@ GPU's.
 
 ## The serve loop
 
-Requests run on up to `MAX_SERVE_WORKERS` (8) workers, so a slow request — a
-context made, memory made, a pipeline lowered — holds back no other client. A
-question of the statistics is a worker's too, since the clocks may be another
+Requests run on up to `MAX_SERVE_WORKERS` (8) workers, and clients have their turns at
+them. A worker begins the oldest request it may of the client whose last turn was longest
+ago, so however many one client has waiting, and however long those begun for another take,
+its next waits for no more than a turn of each. No client is on more than three quarters of
+the workers at once, whatever it asks for; nor is what a client can make take long — memory
+or an image zeroed, which a device may do behind the work that client has running, a module
+checked, a pipeline compiled, and on a device whose host makes a context's things one at a
+time all else it makes, which may wait behind those — and each client on no more than half
+of those, so that neither its other requests nor another client's wait for it.
+A question of the statistics is a worker's too, since the clocks may be another
 driver's to tell. Waits, completions and the watchdog stay on the loop, and so does noting a
 client's exit or `Close`, whose contexts a worker destroys. The loop takes
 one call a turn, so no stream of calls holds back an exit, a completion or

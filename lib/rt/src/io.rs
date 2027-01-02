@@ -453,6 +453,19 @@ pub fn write_stderr_line(line: impl core::fmt::Display) {
     let _ = err.flush();
 }
 
+/// Write `line` and a trailing newline to standard output (fd 1), as
+/// [`write_stderr_line`] does to standard error.
+///
+/// # Errors
+///
+/// The stream's refusal, which a program run for what it prints fails for.
+pub fn write_stdout_line(line: impl core::fmt::Display) -> core::result::Result<(), Errno> {
+    let mut out: BufWriter<Stdout> = BufWriter::new(Stdout);
+    writeln!(out, "{line}")
+        .and_then(|()| out.flush())
+        .map_err(Error::as_errno)
+}
+
 /// How an edited line ended.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LineEnd {
@@ -1222,6 +1235,18 @@ mod tests {
         let mut r = BufReader::<_, 8>::new(ChunkReader::new(b"\xff\n", 8));
         let mut line = String::new();
         assert_eq!(r.read_line(&mut line), Err(Error::InvalidUtf8));
+    }
+
+    /// A line to standard output goes whole in one call, its ending with it, and a stream
+    /// that takes none of it is told of.
+    #[test]
+    fn a_line_printed_goes_whole_or_says_why() {
+        seam::arm_script(&[6, refusal(Errno::NoSpace)], 0);
+        assert_eq!(write_stdout_line(format_args!("{}{}", "hel", "lo")), Ok(()));
+        let (number, args) = seam::last_call().expect("one trap");
+        assert_eq!(number, crate::NUM_STREAM_WRITE);
+        assert_eq!((args[0], args[2]), (STDOUT.into(), 6));
+        assert_eq!(write_stdout_line("more"), Err(Errno::NoSpace));
     }
 
     #[test]

@@ -153,12 +153,21 @@ impl MockMemory {
 /// How one [`MockHost`] wait plays out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MockWait {
-    /// The attached device, if any, completes what the waited queue holds,
-    /// and the wait fires at once.
+    /// The attached device completes what the waited queue holds, and the wait
+    /// fires at once: with nothing done where the device still holds its line
+    /// raised. Where it has nothing to answer, or none is attached, nothing
+    /// raises the line, as [`Self::Silent`].
     Answer,
-    /// The wait fires `after_ns` in, with nothing done: an early wake, or one
-    /// for another queue on a shared line. One past the budget is silence.
+    /// The attached device, if any, raises its line `after_ns` in with nothing
+    /// done: an early wake, or one for another of its queues. One past the
+    /// budget is silence.
     Spurious {
+        /// How far into the wait the wake lands.
+        after_ns: u64,
+    },
+    /// Another device sharing the line raises it `after_ns` in. One past the
+    /// budget is silence.
+    Neighbour {
         /// How far into the wait the wake lands.
         after_ns: u64,
     },
@@ -263,6 +272,14 @@ impl MockHost {
     /// Play `waits`, in order, for the next waits.
     pub fn script_waits(&self, waits: impl IntoIterator<Item = MockWait>) {
         self.script.borrow_mut().extend(waits);
+    }
+
+    /// Whether the attached device holds its line raised.
+    fn line_raised(&self) -> bool {
+        let device = self.device.borrow();
+        device
+            .as_ref()
+            .is_some_and(|device| device.borrow().is_raised())
     }
 
     /// Have the attached device, if any, complete what `queue_index` holds.
@@ -382,13 +399,25 @@ impl VirtioHost for MockHost {
             .unwrap_or(self.standing);
         let (elapsed_ns, signal) = match wait {
             MockWait::Answer => {
-                self.play_device(queue_index);
-                (0, CompletionSignal::Fired)
+                if !self.line_raised() {
+                    self.play_device(queue_index);
+                }
+                if self.line_raised() {
+                    (0, CompletionSignal::Fired)
+                } else {
+                    (timeout_ns, CompletionSignal::TimedOut)
+                }
             }
             MockWait::Spurious { after_ns } if after_ns < timeout_ns => {
+                if let Some(device) = self.device.borrow().as_ref() {
+                    device.borrow_mut().raise();
+                }
                 (after_ns, CompletionSignal::Fired)
             }
-            MockWait::Spurious { .. } | MockWait::Silent => {
+            MockWait::Neighbour { after_ns } if after_ns < timeout_ns => {
+                (after_ns, CompletionSignal::Fired)
+            }
+            MockWait::Spurious { .. } | MockWait::Neighbour { .. } | MockWait::Silent => {
                 (timeout_ns, CompletionSignal::TimedOut)
             }
             MockWait::Refused => (0, CompletionSignal::TimedOut),
@@ -434,10 +463,35 @@ mod tests {
     #[test]
     fn mock_host_records_notifies() {
         let host = MockHost::new();
-        assert_eq!(host.notify_wait(0, u64::MAX), CompletionSignal::Fired);
-        assert_eq!(host.notify_wait(1, u64::MAX), CompletionSignal::Fired);
-        assert_eq!(host.notify_wait(0, u64::MAX), CompletionSignal::Fired);
+        for queue in [0, 1, 0] {
+            host.notify_wait(queue, 1);
+        }
         assert_eq!(host.notify_log(), alloc::vec![0u16, 1, 0]);
+    }
+
+    #[test]
+    fn a_host_with_no_device_attached_hears_nothing() {
+        let host = MockHost::new();
+        assert_eq!(host.notify_wait(0, 7), CompletionSignal::TimedOut);
+        assert_eq!(host.now_ns(), 7);
+    }
+
+    #[test]
+    fn a_wait_says_whose_interrupt_ended_it() {
+        use crate::transport::{MockTransport, Transport};
+
+        let host = MockHost::new();
+        let device = MockTransport::new(1, 4, 0, 0).into_shared();
+        host.attach(&device);
+        let mut transport = alloc::rc::Rc::clone(&device);
+        host.script_waits([
+            MockWait::Spurious { after_ns: 0 },
+            MockWait::Neighbour { after_ns: 0 },
+        ]);
+        for own in [true, false] {
+            assert_eq!(host.notify_wait(0, 1), CompletionSignal::Fired);
+            assert_eq!(transport.ack_interrupt(), own);
+        }
     }
 
     #[test]
@@ -451,6 +505,7 @@ mod tests {
     #[test]
     fn scripted_waits_play_in_order_then_the_standing_one() {
         let host = MockHost::new();
+        host.attach(&crate::transport::MockTransport::new(1, 4, 0, 0).into_shared());
         host.script_waits([
             MockWait::Silent,
             MockWait::Spurious { after_ns: 3 },
@@ -495,13 +550,24 @@ mod tests {
             direction: Direction::DeviceWrite,
         }])
         .unwrap();
-        assert_eq!(host.notify_wait(0, 10), CompletionSignal::Fired);
+        assert_eq!(host.notify_wait(0, 10), CompletionSignal::TimedOut);
+        assert_eq!(
+            host.now_ns(),
+            10,
+            "a queue with nothing to answer is silent"
+        );
         assert!(
             q.poll_used().is_err(),
             "another queue's wait drains nothing"
         );
         assert_eq!(host.notify_wait(1, 10), CompletionSignal::Fired);
         assert!(q.poll_used().is_ok());
+        assert_eq!(
+            host.notify_wait(1, 10),
+            CompletionSignal::Fired,
+            "the line is raised yet"
+        );
+        assert_eq!(host.now_ns(), 10, "an answer takes no time");
     }
 
     #[test]

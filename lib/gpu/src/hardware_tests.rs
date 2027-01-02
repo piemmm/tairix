@@ -1372,6 +1372,79 @@ fn a_deadline_sooner_than_the_one_it_follows_is_told_of() {
     }
 }
 
+/// What a context's limit has given, each time a timeline of its moves.
+struct Given {
+    budget: Arc<crate::memory::Budget>,
+    seen: Mutex<Vec<u64>>,
+}
+
+impl crate::model::Watch for Given {
+    fn moved(&self, _: crate::model::ContextKey, _: Option<crate::model::TimelineKey>) {
+        self.seen.lock().push(self.budget.taken());
+    }
+
+    fn sooner(&self) {}
+}
+
+/// Regression: a program told that its work had ended, asking at its limit for as
+/// much as that work had used, was refused it while the device still held the job.
+#[test]
+fn what_ended_work_reached_is_let_go_before_its_program_is_told() {
+    fn told(
+        device: &Device,
+        budget: &dyn Fn(&Context) -> Arc<crate::memory::Budget>,
+        end: &dyn Fn(),
+    ) {
+        let context = context(device);
+        let watch = Arc::new(Given {
+            budget: budget(&context),
+            seen: Mutex::new(Vec::new()),
+        });
+        let served = device.served.as_ref().expect("in this process");
+        served.watch(Arc::clone(&watch) as Arc<dyn crate::model::Watch>);
+        let queue = context.queue(0, 0).expect("a queue");
+        let begin = context.create_timeline(0).expect("a timeline");
+        // The first round makes the room the second finds.
+        for round in 1..=2 {
+            let target = buffer(&context, 1 << 16);
+            let mut commands = context.command_buffer();
+            commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+            let fence = queue
+                .submit(&Submission {
+                    command_buffers: &[&commands],
+                    waits: &[(&begin, round)],
+                    signals: &[],
+                    deadline: SECOND,
+                })
+                .expect("admitted");
+            drop((commands, target));
+            begin.signal(round).expect("signalled");
+            end();
+            assert_eq!(fence.is_signalled(), Ok(true));
+        }
+        let seen = watch.seen.lock();
+        assert_eq!(seen.last(), Some(&watch.budget.taken()));
+    }
+    let (probe, log) = device(&Arc::new(Clock::default()));
+    told(
+        &probe,
+        &|context| {
+            let model = shared(&probe).model.lock();
+            Arc::clone(&model.live(context.key).expect("live").budget)
+        },
+        &|| log.take().into_iter().for_each(|job| job.finish(Ok(()))),
+    );
+    let (software, _) = crate::device_tests::device();
+    told(
+        &software,
+        &|context| {
+            let model = crate::device::as_software(&software.host).model.lock();
+            Arc::clone(&model.live(context.key).expect("live").budget)
+        },
+        &|| {},
+    );
+}
+
 #[test]
 fn a_context_on_the_device_goes_with_the_last_of_its_memory_and_work() {
     let clock = Arc::new(Clock::default());

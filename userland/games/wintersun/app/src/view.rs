@@ -33,6 +33,16 @@ pub const MAX_RENDER_WIDTH: u32 = 2560;
 /// The tallest the software path renders before it upscales.
 pub const MAX_RENDER_HEIGHT: u32 = 1440;
 
+/// How much of a window an engine draws pixel for pixel in full detail.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Reach {
+    /// No more than [`MAX_RENDER_WIDTH`] by [`MAX_RENDER_HEIGHT`]: the software
+    /// engine's.
+    Capped,
+    /// All of it: a GPU's.
+    Whole,
+}
+
 /// The fewest pixels worth handing to another core.
 ///
 /// A work grain, not a capacity: below roughly this much the dispatch
@@ -55,23 +65,40 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    /// The render target for a `window_width` × `window_height` window at
-    /// `scale`.
+    /// The render target the software engine draws a `window_width` ×
+    /// `window_height` window through at `scale`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::reaching`].
+    pub fn new(
+        window_width: u32,
+        window_height: u32,
+        scale: RenderScale,
+    ) -> Result<Self, ClientError> {
+        Self::reaching((window_width, window_height), scale, Reach::Capped)
+    }
+
+    /// The render target an engine that reaches `reach` of a `window` draws it
+    /// through at `scale`.
     ///
     /// # Errors
     ///
     /// [`ClientError::Viewport`] for a window with no pixels, which is not
     /// a frame to be drawn smaller but a window there is nothing to draw
     /// in.
-    pub fn new(
-        window_width: u32,
-        window_height: u32,
+    pub fn reaching(
+        (window_width, window_height): (u32, u32),
         scale: RenderScale,
+        reach: Reach,
     ) -> Result<Self, ClientError> {
         if window_width == 0 || window_height == 0 {
             return Err(ClientError::Viewport);
         }
-        let scale = cap(window_width, window_height).of(scale);
+        let scale = match reach {
+            Reach::Capped => cap(window_width, window_height).of(scale),
+            Reach::Whole => scale,
+        };
         Ok(Self {
             window_width,
             window_height,
@@ -81,8 +108,8 @@ impl Viewport {
         })
     }
 
-    /// The fraction of the window the render target is drawn at, the
-    /// software path's cap and the ladder's own together.
+    /// The fraction of the window the render target is drawn at: the ladder's
+    /// own, and the software path's cap where it is capped.
     #[must_use]
     pub const fn scale(&self) -> RenderScale {
         self.scale

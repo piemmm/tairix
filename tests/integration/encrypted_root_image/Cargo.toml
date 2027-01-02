@@ -39,3 +39,7 @@ tairix-test-arxfs-image = { path = "../arxfs_image", version = "=0.0.0" }
 # The settings defaults' directory layout, laid out exactly as `tools/mkimage`
 # lays it out on a shipped image.
 tairix-users = { path = "../../../lib/users", version = "=0.0.0" }
+
+[dev-dependencies]
+# What a planted file holds where a test needs bytes no volume can compress.
+tairix-fuzzseed = { path = "../../fuzzseed", version = "=0.0.0" }

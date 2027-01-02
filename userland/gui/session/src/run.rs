@@ -163,7 +163,10 @@ mod program {
     use tairix_desktop_session::menu::{
         open_desktop_menu, ChainAnswer, ChainOutcome, ChainOwner, MenuChain,
     };
-    use tairix_desktop_session::output::{Follow, Refusal};
+    use tairix_desktop_session::output::{
+        Follow, FrameReach, Refusal, Silence, DISPLAY_ANSWERED, DISPLAY_ANSWERED_MESSAGE,
+        DISPLAY_SILENT, DISPLAY_SILENT_MESSAGE,
+    };
     use tairix_desktop_session::picker::{PickId, PickSources};
     use tairix_desktop_session::pinboard::{
         load_arrangement, ArrangementMemory, LoadedArrangement, PinboardCommand,
@@ -1517,6 +1520,36 @@ mod program {
         }
     }
 
+    /// Take the screensaver down and wake the display behind it at `now_ns`, for
+    /// input that reached it or for a wake its device was late with, saying once
+    /// why it would not.
+    fn wake_screen(
+        saver: &mut DesktopSaver,
+        (shell, compositor, wallpapers): (&mut DesktopShell, &mut Compositor, &Wallpapers),
+        (display, told): (&mut Option<Ring>, &mut bool),
+        now_ns: u64,
+    ) {
+        let display = display
+            .as_mut()
+            .map(|display| display as &mut dyn Presenter);
+        match saver.wake(compositor, display, now_ns) {
+            Ok(_) => {
+                *told = false;
+                wallpapers.forget_slides();
+                // The pointer comes back in the shape of whatever it is over now.
+                shell.refresh_cursor(compositor);
+            }
+            Err(refusal) if !*told => {
+                *told = true;
+                app::report(
+                    APP_NAME,
+                    format_args!("the display would not switch back on ({refusal:?})"),
+                );
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Carry the hosted saver on to `now_ns`, on every turn rather than only a
     /// frame the pacer has due: its frames are asked for at the times it asks,
     /// whatever the session's own animations are doing, and its deadlines are
@@ -1525,11 +1558,12 @@ mod program {
     ///
     /// What that and the frame just shown laid arrive after this wake's frame
     /// was decided, so `pacer` holds them for the next: on a display `ready`
-    /// for one, the period's end wakes the park for it.
+    /// for one, the period's end wakes the park for it, and with none that takes
+    /// frames nothing does.
     fn advance_saver(
         (saver, lock): (&mut DesktopSaver, &ScreenLock),
         (shell, compositor, pacer): (&mut DesktopShell, &mut Compositor, &mut FramePacer),
-        (ready, pending): (bool, bool),
+        (ready, pending): (Option<bool>, bool),
         now_ns: u64,
     ) {
         tick_clock(shell, compositor, now_ns);
@@ -1571,7 +1605,7 @@ mod program {
     fn show_frame<S, F, D>(
         (server, sink): (&mut WindowServer<RtShmMapper>, &mut RtEventSink),
         (shell, compositor, windows): (&mut DesktopShell, &mut Compositor, &mut SessionWindows),
-        (display, suspended, pacer): (&mut Option<Ring>, &mut Option<bool>, &mut FramePacer),
+        (display, reach, pacer): (&mut Option<Ring>, &mut FrameReach, &mut FramePacer),
         (fade, saver, focused): (&mut ScreenFade, &mut DesktopSaver, &mut Option<u64>),
         (lock, confirm, elevate): (&ScreenLock, &ConfirmPrompt, &AuthorisePrompt),
         (picker, resolution, menu): (
@@ -1591,7 +1625,7 @@ mod program {
             && pacer.admit(
                 now_ns,
                 compositor.has_damage() || server.has_pending_frames(),
-                display.as_ref().is_none_or(Presenter::ready),
+                reach.through(display.as_ref()).is_none_or(Presenter::ready),
                 compositor.refresh_rate(),
             );
         if !admitted {
@@ -1602,6 +1636,9 @@ mod program {
             (picker, shell.router().focused()),
             (confirm, elevate, resolution),
         );
+        // A window whose pixels were let go since it was last told lets its own go, and none
+        // it had sent is latched in their place.
+        deliver_released_notices(server, sink, shell, compositor, windows, picker, apps, menu);
         latch_frames(server, shell, compositor, windows, held);
         answer_presents(server);
         // A window first shown may have taken the keyboard.
@@ -1620,7 +1657,7 @@ mod program {
             menu,
             (picker, resolution),
             (apps, desktop),
-            suspended,
+            reach,
             text,
         )?;
         if presented {
@@ -1629,7 +1666,7 @@ mod program {
         pacer.presented(display.as_ref().is_some_and(|ring| !ring.ready()));
         windows.frame_handed(
             FrameOutcome::of(
-                display.as_ref().filter(|_| suspended.is_none()),
+                reach.through(display.as_ref()),
                 before,
                 compositor.has_damage(),
             ),
@@ -1729,10 +1766,13 @@ mod program {
     ///
     /// Frames that no longer describe the output — it moved, or a restarted
     /// service holds no configuration for them — are not a failure. They are
-    /// `suspended` instead, and presented nothing more, until the service's
-    /// next announcement of the output, which both send: the session converges
-    /// on that, and a service that refused frames without announcing anything
-    /// can make the session wait but never spin.
+    /// suspended in `reach` instead, and presented nothing more, until the
+    /// service's next announcement of the output, which both send: the session
+    /// converges on that, and a service that refused frames without announcing
+    /// anything can make the session wait but never spin. Nor is a display
+    /// whose device did not answer, which keeps the damage and is asked again
+    /// each frame, until it has been asked without an answer for longer than is
+    /// borne.
     ///
     /// A background or dormant session owns no frame ring, presents nothing,
     /// and answers `Ok(false)`: having no screen to draw on is not a failure.
@@ -1756,17 +1796,30 @@ mod program {
         menu: &mut MenuChain,
         prompts: (&mut SessionPicker<S, F>, &mut ResolutionPrompt),
         (apps, desktop): (&mut AppBarService, &mut Desktop<D>),
-        suspended: &mut Option<bool>,
+        reach: &mut FrameReach,
         text: TextDrawn<'_>,
     ) -> Result<bool, i32> {
         let Some(display) = display.as_mut() else {
             return Ok(false);
         };
-        if suspended.is_some() {
+        if reach.is_suspended() {
             return Ok(false);
         }
         let refused = match compositor.present(display) {
             Ok(()) => {
+                // Damage left is a frame the display was not ready to be given.
+                let taken = !compositor.has_damage();
+                let silent = taken.then(|| reach.answered(tairix_rt::clock_get()));
+                if let Some(silent_ns) = silent.flatten() {
+                    log_info(
+                        DISPLAY_ANSWERED,
+                        DISPLAY_ANSWERED_MESSAGE,
+                        &[LogField {
+                            key: "silent_ns",
+                            value: LogFieldValue::UnsignedInt(silent_ns),
+                        }],
+                    );
+                }
                 let dissolving = !shell.backdrop_settled();
                 fade.presented(tairix_rt::clock_get(), dissolving, &LOG_SINK);
                 let bars = (apps, desktop);
@@ -1775,29 +1828,39 @@ mod program {
             }
             Err(refused) => refused,
         };
-        match Refusal::of(refused) {
+        let (code, why) = match Refusal::of(refused) {
             Refusal::Follow { forgotten } => {
-                *suspended = Some(forgotten);
-                Ok(false)
+                reach.suspend(forgotten);
+                return Ok(false);
             }
-            Refusal::SeatLost => {
-                shell.teardown(compositor);
-                Err(app::fail(
-                    APP_NAME,
-                    EXIT_SEAT_LOST,
-                    "seat lease lost; tearing the session down",
-                ))
+            Refusal::Owed => {
+                reach.heard(tairix_rt::clock_get());
+                return Ok(false);
             }
-            Refusal::Owed => Ok(false),
-            Refusal::Failed => {
-                shell.teardown(compositor);
-                Err(app::fail(
-                    APP_NAME,
+            Refusal::Silent => match reach.silent(tairix_rt::clock_get()) {
+                Silence::Began => {
+                    log(
+                        &LOG_SINK,
+                        &LogEvent {
+                            level: LogLevel::Warn,
+                            id: DISPLAY_SILENT,
+                            message: DISPLAY_SILENT_MESSAGE,
+                            fields: &[],
+                        },
+                    );
+                    return Ok(false);
+                }
+                Silence::Borne => return Ok(false),
+                Silence::Outlasted => (
                     EXIT_PRESENT_FAILED,
-                    "display present refused",
-                ))
-            }
-        }
+                    "the display's device has stopped answering",
+                ),
+            },
+            Refusal::SeatLost => (EXIT_SEAT_LOST, "seat lease lost; tearing the session down"),
+            Refusal::Failed => (EXIT_PRESENT_FAILED, "display present refused"),
+        };
+        shell.teardown(compositor);
+        Err(app::fail(APP_NAME, code, why))
     }
 
     /// Record `id` on the session's sink at `Info`: a witness that a surface
@@ -2785,20 +2848,6 @@ mod program {
         fn fade_in(&mut self) {
             self.fade
                 .arrive(tairix_rt::clock_get(), self.parts.compositor);
-        }
-
-        fn repaint_all(&mut self, _mode: DisplayMode) -> Result<(), Errno> {
-            let Some(display) = self.display.as_mut() else {
-                return Err(Errno::NotConnected);
-            };
-            // The loop presents once the lock covers the screen again.
-            if self.parts.lock.uncovered(self.parts.compositor) {
-                return Ok(());
-            }
-            self.parts
-                .compositor
-                .present(display)
-                .map_err(|_| Errno::DeviceFault)
         }
     }
 
@@ -3861,10 +3910,7 @@ mod program {
         if hold_display(set, &mut display, Some(ring)).is_err() {
             return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display latch wait refused");
         }
-        // Set while the service refuses the frames, until its next
-        // announcement of the output: whether it holds no configuration for
-        // them at all.
-        let mut suspended: Option<bool> = None;
+        let mut reach = FrameReach::default();
 
         // The desktop was laid out for what the output ran when it was told, which
         // a monitor plugged in since moves it off.
@@ -3930,7 +3976,7 @@ mod program {
             &mut menu,
             (&mut picker, &mut resolution),
             (&mut apps.service, &mut desktop),
-            &mut suspended,
+            &mut reach,
             TextDrawn {
                 fonts: &font_worker,
                 generation: text_drawn,
@@ -4858,7 +4904,7 @@ mod program {
                 .session_mut()
                 .taskbar_mut()
                 .set_notifications_seen(on_show);
-            follow_desktop_shown(
+            tell_seen(
                 on_show,
                 &mut server,
                 &mut sink,
@@ -5108,6 +5154,14 @@ mod program {
                         &event,
                     );
                 }
+                if saver.wake_is_due(now_ns) {
+                    wake_screen(
+                        &mut saver,
+                        (&mut shell, &mut compositor, &wallpapers),
+                        (&mut display, &mut told_unwakeable),
+                        now_ns,
+                    );
+                }
                 // Idleness produces no event, so this is where it is acted on.
                 while let Some(action) = idle.due(now_ns) {
                     match action {
@@ -5193,7 +5247,7 @@ mod program {
                 if let Err(code) = show_frame(
                     (&mut server, &mut sink),
                     (&mut shell, &mut compositor, &mut windows),
-                    (&mut display, &mut suspended, &mut pacer),
+                    (&mut display, &mut reach, &mut pacer),
                     (&mut fade, &mut saver, &mut focused),
                     (&lock, &confirm, &elevate),
                     (&mut picker, &mut resolution, &mut menu),
@@ -5212,7 +5266,7 @@ mod program {
                     (&mut saver, &lock),
                     (&mut shell, &mut compositor, &mut pacer),
                     (
-                        display.as_ref().is_none_or(Presenter::ready),
+                        reach.through(display.as_ref()).map(Presenter::ready),
                         server.has_pending_frames(),
                     ),
                     now_ns,
@@ -5994,31 +6048,11 @@ mod program {
                     {
                         report_saver_end(&end);
                     }
-                    deliver_released_notices(
-                        &mut server,
-                        &mut sink,
-                        &mut shell,
-                        &mut compositor,
-                        &mut windows,
-                        &mut picker,
-                        &mut apps.service,
-                        &mut menu,
-                    );
                     // A band that refused to keep a decode may now allow it:
                     // where the cache would keep one, it is asked for again,
                     // here on the band's own wake rather than by every
                     // repaint in between.
                     artworks.retry_declined(|bytes| shell.holds_artwork(bytes));
-                    deliver_pending_redraws(
-                        &mut server,
-                        &mut sink,
-                        &mut shell,
-                        &mut compositor,
-                        &mut windows,
-                        &mut picker,
-                        &mut apps.service,
-                        &mut menu,
-                    );
                 }
             } else if token == WIFI_TOKEN || token == WIRELESS_TOKEN {
                 if token == WIFI_TOKEN {
@@ -6119,7 +6153,7 @@ mod program {
             } else if token == DISPLAY_OUTPUT_TOKEN {
                 // A background session holds no frames, and reads the output
                 // afresh when it comes back.
-                let forgotten = suspended.take().unwrap_or(false);
+                let forgotten = reach.follow();
                 if !switch.is_background() {
                     let followed = follow_output(
                         forgotten,
@@ -6319,7 +6353,7 @@ mod program {
                         // A refusal of the frames given up belongs to the
                         // screen this session left; the resume reads the
                         // output afresh.
-                        suspended = None;
+                        reach = FrameReach::default();
                         let resumed = switch.resume(&mut SessionReturn {
                             display: &mut display,
                             fade: &mut fade,
@@ -6422,31 +6456,13 @@ mod program {
                 let _ = keyboard.take_tap();
                 // A preview's first moment of motion leaves it up: the hand
                 // that asked for it is still on the mouse.
-                let dismissed = saver.woken_by(waking, now_ns).then(|| {
-                    saver.dismiss(
-                        &mut compositor,
-                        display
-                            .as_mut()
-                            .map(|display| display as &mut dyn Presenter),
-                    )
-                });
-                match dismissed {
-                    Some(Ok(_)) => {
-                        told_unwakeable = false;
-                        wallpapers.forget_slides();
-                        // The pointer comes back in the shape of whatever it
-                        // is over now.
-                        shell.refresh_cursor(&mut compositor);
-                    }
-                    // Still dark: the next input asks again.
-                    Some(Err(refusal)) if !told_unwakeable => {
-                        told_unwakeable = true;
-                        app::report(
-                            APP_NAME,
-                            format_args!("the display would not switch back on ({refusal:?})"),
-                        );
-                    }
-                    Some(Err(_)) | None => {}
+                if saver.woken_by(waking, now_ns) {
+                    wake_screen(
+                        &mut saver,
+                        (&mut shell, &mut compositor, &wallpapers),
+                        (&mut display, &mut told_unwakeable),
+                        now_ns,
+                    );
                 }
             } else if token == ELEVATE_TOKEN {
                 elevate_worker.wake().drain();
@@ -6674,34 +6690,6 @@ mod program {
                 // is adopted on the same turn.
                 let held = (&mut elevate, &mut recorder);
                 adopt_elevations(&mut elevator, held, &shell, &mut compositor);
-                // A window minimised while the machine was already short of
-                // memory had its content released by the gesture itself, so
-                // its client is told here rather than waiting for a band
-                // change that may never come.
-                deliver_released_notices(
-                    &mut server,
-                    &mut sink,
-                    &mut shell,
-                    &mut compositor,
-                    &mut windows,
-                    &mut picker,
-                    &mut apps.service,
-                    &mut menu,
-                );
-                // A window restored from the taskbar (or otherwise shown
-                // again) whose content was released while it was hidden
-                // has nothing to draw until its app presents, so ask now
-                // rather than leaving it blank until the next wake.
-                deliver_pending_redraws(
-                    &mut server,
-                    &mut sink,
-                    &mut shell,
-                    &mut compositor,
-                    &mut windows,
-                    &mut picker,
-                    &mut apps.service,
-                    &mut menu,
-                );
             }
             // Fold this wake's delivery evidence into the capsule and the
             // monitor's seat view exactly once: the sink latched whether
@@ -6911,7 +6899,7 @@ mod program {
             if let Err(code) = show_frame(
                 (&mut server, &mut sink),
                 (&mut shell, &mut compositor, &mut windows),
-                (&mut display, &mut suspended, &mut pacer),
+                (&mut display, &mut reach, &mut pacer),
                 (&mut fade, &mut saver, &mut focused),
                 (&lock, &confirm, &elevate),
                 (&mut picker, &mut resolution, &mut menu),
@@ -6930,7 +6918,7 @@ mod program {
                 (&mut saver, &lock),
                 (&mut shell, &mut compositor, &mut pacer),
                 (
-                    display.as_ref().is_none_or(Presenter::ready),
+                    reach.through(display.as_ref()).map(Presenter::ready),
                     server.has_pending_frames(),
                 ),
                 now_ns,
@@ -18261,12 +18249,14 @@ mod program {
         }
     }
 
-    /// Tell the served windows, on each edge of `on_show`, that nobody can see
-    /// the desktop — a screensaver or the lock over it, its display off or
-    /// gone, another account's session on the screen — or that it shows
-    /// again, so a window draws nothing nobody would see.
+    /// Tell each served window what this turn made of its being seen, whatever did: its
+    /// pixels let go, as of one minimised while memory is short; that it went off show or
+    /// came back, so that it draws nothing nobody would see — minimised, hidden with its
+    /// owner, or all of them at once as the desktop, by `on_show`, is seen by nobody, a
+    /// screensaver or the lock over it, its display off or gone, another account's session
+    /// on the screen; and, back with nothing to show, that it is to draw.
     #[allow(clippy::too_many_arguments)] // The delivery path's whole mutable state, threaded explicitly.
-    fn follow_desktop_shown<S: DirectorySource, F: PickSources<S>>(
+    fn tell_seen<S: DirectorySource, F: PickSources<S>>(
         on_show: bool,
         server: &mut WindowServer<RtShmMapper>,
         sink: &mut RtEventSink,
@@ -18277,16 +18267,15 @@ mod program {
         apps: &mut dyn AppBarBridge,
         menu: &mut MenuChain,
     ) {
-        let told = windows.follow_desktop_shown(on_show, |wm| {
-            compositor
-                .window(wm)
-                .is_some_and(tairix_wm::Window::is_visible)
-        });
-        for event in told {
+        deliver_released_notices(server, sink, shell, compositor, windows, picker, apps, menu);
+        // A frame a release dropped unshown is finished all the same.
+        deliver_owed_events(server, sink, shell, compositor, windows, picker, apps, menu);
+        for event in windows.follow_shown(on_show, compositor) {
             deliver(
                 server, sink, shell, compositor, windows, picker, apps, menu, &event,
             );
         }
+        deliver_pending_redraws(server, sink, shell, compositor, windows, picker, apps, menu);
     }
 
     /// Deliver the app-ward events the host produced while answering a
@@ -18375,8 +18364,6 @@ mod program {
                 &WindowEvent::ContentReleased { window_id },
             );
         }
-        // A frame a release dropped unshown is finished all the same.
-        deliver_owed_events(server, sink, shell, compositor, windows, picker, apps, menu);
     }
 
     /// Publish the desktop every application shares, so each converges on

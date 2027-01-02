@@ -142,6 +142,19 @@ before it take the blend, which is what makes the bend smooth rather than two
 rigid tubes meeting at an angle. A gated test holds every seam rigid across
 eight headings and six poses.
 
+Two parts that meet at a joint are cut there along one **mitre**, half-way
+between the frame above it and its own: the one's last ring is the other's first
+at any bend, where two ends each cut square to themselves would part on the
+outside of it. A cut aslant is longer along the bend than across it, and is
+drawn so up to a fifth more, past which a joint bent double would end in a
+spike.
+
+Each of the two shows its own half of the ring they share, beginning where that
+surface turns away from the eye, so the corners its strips are drawn by fall
+between the other's. `Strip::corners` gives a strip's end the corner of the other
+that lies across it, and the two run along the ring by the same points, leaving no
+sliver between them whether the scan converter draws them or a GPU does.
+
 ### Drawn as shaded strips
 
 The visible half of each ring — solved in closed form from the camera
@@ -154,6 +167,17 @@ small, exactly-known set of colours. That is what lets the art harness check
 the palette by equality and count separable regions rather than search for
 them.
 
+Two strips that share a pixel each cover their own part of it, and laid one over
+the other would let some of what is behind the figure through. So a surface's
+strips are filled as the one shape they make (`Canvas::fill_pieces_subpixel`):
+each pixel takes each strip's tone by the share of it that strip covers. Two
+surfaces that meet at a joint are painted apart, whatever lies between them in
+depth, so the first of them is laid on a bed
+(`Canvas::fill_interior_subpixel`): every pixel that lies wholly within the two
+and the ring they share, looked for only where both reach. A pixel the figure's
+own edge crosses is never in it, so its outline stays as soft at a joint as
+anywhere.
+
 ### Every free end is closed
 
 An open tube shows its own near rim as a crescent where the surface should
@@ -163,10 +187,10 @@ rings of an exposed end taper to a point.
 
 ### What it costs
 
-Twenty-one body surfaces trace 688 outline points against the billboard's
-468, and the richest figure in the grid, with every feature it can carry,
-1,048 — filled through the existing scan converter with no depth buffer and no
-allocator. Strips are stored in the converter's own sub-pixel units, which is
+The reference human traces about 1,250 outline points, its strips' and its
+seams', and the richest figure in the grid, with every feature it can carry,
+1,545 — filled
+through the existing scan converter with no depth buffer and no allocator. Strips are stored in the converter's own sub-pixel units, which is
 both half the memory of a pair of reals and exactly what the painter hands it;
 a figure's whole buffer set is then stack-resident, which is what the
 cross-target verticals need. The digest's deepest path — a designer's preview
@@ -442,7 +466,8 @@ written to.
 How much height difference the legs can absorb is the rig's own statement —
 the span between a straight leg and a fully folded one, which for the shipped
 humanoid is about thirty units against an eighteen-unit stance, a slope of
-fifty-nine degrees. Past that the figure leans into the hill instead, and
+fifty-nine degrees. Past that the figure leans into the hill instead, by
+thirty degrees at most, since a body further over looks to be falling, and
 what even the lean cannot reach is *reported* as a miss rather than fudged,
 because a figure standing somewhere no figure could stand is the simulation's
 defect to see.

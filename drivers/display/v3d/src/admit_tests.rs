@@ -25,6 +25,7 @@ fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
 pub(crate) fn layout(bindings: &[Binding]) -> Layout<'_> {
     Layout {
         bindings,
+        stores: &[1; 8],
         max_workgroup_bytes: 1024,
         max_scratch_bytes: 1024,
         push_bytes: 256,
@@ -139,6 +140,33 @@ pub(crate) fn op(
         raddr_b,
         signals: Signals::NONE,
         cond: CondField::Flags(Flags::NONE),
+    })
+}
+
+/// `inst` made under `cond` on the add ALU.
+pub(crate) fn under(mut inst: Instruction, cond: Cond) -> Instruction {
+    if let Instruction::Alu(alu) = &mut inst {
+        alu.cond = CondField::Flags(Flags {
+            add_cond: cond,
+            ..Flags::NONE
+        });
+    }
+    inst
+}
+
+/// `first`'s add operation and `second`'s multiply operation issued together,
+/// `second` naming the read addresses but where `first` reads an immediate.
+pub(crate) fn together(first: Instruction, second: Instruction) -> Instruction {
+    let (Instruction::Alu(first), Instruction::Alu(second)) = (first, second) else {
+        panic!("two ALU instructions");
+    };
+    Instruction::Alu(Alu {
+        add: first.add,
+        raddr_b: match first.raddr_b {
+            imm @ ReadB::Imm(_) => imm,
+            _ => second.raddr_b,
+        },
+        ..second
     })
 }
 
@@ -318,7 +346,7 @@ fn a_half_written_over_nothing_the_program_wrote_leaves_a_register_unwritten() {
 }
 
 /// A half goes into the low half of what has another to keep, and answers no
-/// flag; a magnitude is taken by no operand.
+/// flag; a single is read whole, or as its magnitude, or of either half.
 #[test]
 fn a_half_is_packed_and_read_only_as_the_compiler_has_it() {
     let mut flagged = fadd(Dest::Reg(rf(5)), Pack::L, 0, Unpack::L);
@@ -338,7 +366,6 @@ fn a_half_is_packed_and_read_only_as_the_compiler_has_it() {
         ),
         ("nothing", fadd(magic(Magic::Nop), Pack::L, 0, Unpack::L)),
         ("a flag", flagged),
-        ("a magnitude", fadd(five, Pack::None, 0, Unpack::Abs)),
     ] {
         let mut code = vec![mov(five, 0, Cond::Always), inst];
         code.extend(end());
@@ -348,7 +375,7 @@ fn a_half_is_packed_and_read_only_as_the_compiler_has_it() {
             "{name}"
         );
     }
-    for unpack in [Unpack::None, Unpack::L, Unpack::H] {
+    for unpack in [Unpack::None, Unpack::Abs, Unpack::L, Unpack::H] {
         let mut code = vec![fadd(five, Pack::None, 0, unpack)];
         code.extend(end());
         assert_eq!(verdict(&code, Vec::new()), Ok(()), "{unpack:?}");
@@ -546,6 +573,38 @@ fn a_store_s_data_is_its_type_s_words_and_never_waits_across_a_switch() {
     assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Queue(3)));
 }
 
+/// The word configuring an access of a type and an operation of the codes given.
+fn general(ty: u32, operation: u32) -> Uniform {
+    let cleared = !(ACCESS_TYPE.mask() | ACCESS_OP.mask());
+    Uniform::Constant(cleared | ACCESS_TYPE.put(ty) | ACCESS_OP.put(operation))
+}
+
+/// A store's data and its address are a thread's share of the input queue at most, as a
+/// lookup's words are: more, and threads each waiting on the rest's room wait for good.
+#[test]
+fn a_store_fits_its_thread_s_share_of_the_tmu_s_input_queue() {
+    for (threads, words, ty, ok) in [
+        (Threads::Four, 3, AccessType::Three, true),
+        (Threads::Four, 4, AccessType::Four, false),
+        (Threads::Two, 4, AccessType::Four, true),
+    ] {
+        let mut code = vec![mov(magic(Magic::Tmud), 0, Cond::Always); words];
+        code.push(mov(magic(Magic::Tmuau), 0, Cond::Always));
+        code.push(add(AddOp::TmuWt, Some(magic(Magic::Nop)), None));
+        code.extend(end());
+        let store = Program {
+            threads,
+            ..program(&code, vec![general(ty.code(), 15)])
+        };
+        let expected = if ok {
+            Ok(())
+        } else {
+            Err(Refusal::Queue(words))
+        };
+        assert_eq!(admit(&store, &layout(NO_BINDINGS)), expected, "{words}");
+    }
+}
+
 /// An access of two bytes gives a word or takes one, and is no atomic; one of
 /// a type the compiler asks for no access of is refused.
 #[test]
@@ -557,9 +616,7 @@ fn an_access_of_two_bytes_is_a_load_or_a_store() {
         code.extend(vec![sig(Signals::LDTMU, Some(Dest::Reg(rf(5)))); back]);
         code.extend(last_switch());
         code.extend(end());
-        let cleared = !(ACCESS_TYPE.mask() | ACCESS_OP.mask());
-        let config = cleared | ACCESS_TYPE.put(ty) | ACCESS_OP.put(operation);
-        let mut p = program(&code, vec![Uniform::Constant(config)]);
+        let mut p = program(&code, vec![general(ty, operation)]);
         p.single_segment = false;
         admit(&p, &layout(NO_BINDINGS))
     };
@@ -584,25 +641,17 @@ fn nothing_is_left_in_the_tmu_or_landing_in_registers_as_the_thread_ends() {
         nop(),
     ];
     assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Sequence(2)));
-    // An SFU whose result lands in the end's window.
-    for gap in [0, 1] {
-        let mut code = vec![add(AddOp::Recip, Some(Dest::Reg(rf(5))), Some(0))];
-        code.extend(core::iter::repeat_n(nop(), gap));
-        code.extend(end());
-        assert_eq!(
-            verdict(&code, Vec::new()),
-            Err(Refusal::Sequence(1 + gap)),
-            "{gap} instructions between"
-        );
+    // An SFU's result lands in the instruction after it, which an end may follow and not be.
+    let sfu = add(AddOp::Recip, Some(Dest::Reg(rf(5))), Some(0));
+    let [ends, first, second] = end();
+    for (code, verdicts) in [
+        (vec![sfu, ends, first, second], Err(Refusal::Sequence(1))),
+        (vec![sfu, nop(), ends, first, second], Ok(())),
+        (vec![ends, sfu, second], Err(Refusal::Sequence(1))),
+        (vec![ends, first, sfu], Err(Refusal::Sequence(2))),
+    ] {
+        assert_eq!(verdict(&code, Vec::new()), verdicts, "{code:?}");
     }
-    // Two instructions between, its result lands before the end.
-    let mut code = vec![
-        add(AddOp::Recip, Some(Dest::Reg(rf(5))), Some(0)),
-        nop(),
-        nop(),
-    ];
-    code.extend(end());
-    assert_eq!(verdict(&code, Vec::new()), Ok(()));
 }
 
 #[test]
@@ -770,6 +819,18 @@ fn the_uniform_stream_read_past_its_end_or_at_two_places_is_refused() {
         verdict(&code, vec![Uniform::Constant(4), Uniform::Constant(9)]),
         Err(Refusal::Uniforms(5))
     );
+    // Moved past its end, or before its start, it is fetched from there ahead, read or not.
+    for (words, ok) in [(0i32, true), (1, false), (-1, true), (-2, false)] {
+        let mut code = vec![branch(BranchCond::Always, 0), nop(), nop(), nop()];
+        code.extend(end());
+        let moved = Uniform::Constant((4 * words).cast_unsigned());
+        let expected = if ok {
+            Ok(())
+        } else {
+            Err(Refusal::Uniforms(0))
+        };
+        assert_eq!(verdict(&code, vec![moved]), expected, "{words}");
+    }
 }
 
 #[test]
@@ -937,13 +998,33 @@ fn lookup_verdict(
 }
 
 /// A fetch's first two configuration words.
-fn fetch_config(channels: u8) -> Vec<Uniform> {
+fn fetch_config(words: u8) -> Vec<Uniform> {
     vec![
-        Uniform::Texture {
-            record: 0,
-            channels,
-        },
+        Uniform::Texture { record: 0, words },
         Uniform::Constant(0b101),
+    ]
+}
+
+/// A sample's.
+fn sample_config(words: u8, halves: bool) -> Vec<Uniform> {
+    vec![
+        Uniform::Texture { record: 0, words },
+        Uniform::Sampler {
+            record: 1,
+            halves,
+            quads: false,
+        },
+    ]
+}
+
+/// A sample of a plane at the level it is given, which waits for two configuration words.
+fn sample() -> [Instruction; 5] {
+    [
+        sig(Signals::WRTMUC, None),
+        sig(Signals::WRTMUC, None),
+        mov(magic(Magic::Tmut), 0, Cond::Always),
+        mov(magic(Magic::Tmub), 0, Cond::Always),
+        mov(magic(Magic::Tmuslod), 0, Cond::Always),
     ]
 }
 
@@ -953,26 +1034,11 @@ fn fetch_config(channels: u8) -> Vec<Uniform> {
 #[test]
 fn a_lookup_gives_a_reference_exactly_when_its_state_compares() {
     let verdict = |kind: RecordKind, referenced: bool| {
-        let mut run = vec![
-            sig(Signals::WRTMUC, None),
-            sig(Signals::WRTMUC, None),
-            mov(magic(Magic::Tmut), 0, Cond::Always),
-        ];
+        let mut run = sample().to_vec();
         if referenced {
-            run.push(mov(magic(Magic::Tmudref), 0, Cond::Always));
+            run.insert(4, mov(magic(Magic::Tmudref), 0, Cond::Always));
         }
-        run.push(mov(magic(Magic::Tmuslod), 0, Cond::Always));
-        let config = vec![
-            Uniform::Texture {
-                record: 0,
-                channels: 0b1,
-            },
-            Uniform::Sampler {
-                record: 1,
-                quads: false,
-            },
-        ];
-        let mut p = lookup(&run, config, 1, Threads::Four);
+        let mut p = lookup(&run, sample_config(0b1, false), 1, Threads::Four);
         p.records[0].kind = kind;
         admit(&p, &layout(ONE_BINDING))
     };
@@ -980,11 +1046,11 @@ fn a_lookup_gives_a_reference_exactly_when_its_state_compares() {
     assert_eq!(verdict(RecordKind::Sampled, false), Ok(()));
     assert_eq!(
         verdict(RecordKind::Sampled, true),
-        Err(Refusal::Operation(4))
+        Err(Refusal::Operation(5))
     );
     assert_eq!(
         verdict(RecordKind::Compared, false),
-        Err(Refusal::Operation(3))
+        Err(Refusal::Operation(4))
     );
 }
 
@@ -1000,13 +1066,19 @@ fn a_lookup_s_configuration_words_are_its_states_and_fields() {
         mov(magic(Magic::Tmut), 0, Cond::Always),
         mov(magic(Magic::Tmusf), 0, Cond::Always),
     ];
+    let sampled = sample_config(0b1, false);
     assert_eq!(lookup_verdict(&fetch, fetch_config(0b1), 1), Ok(()));
-    let mut sampler = fetch_config(0b1);
-    sampler[1] = Uniform::Sampler {
-        record: 1,
-        quads: false,
-    };
-    assert_eq!(lookup_verdict(&fetch, sampler, 1), Ok(()));
+    assert_eq!(lookup_verdict(&sample(), sampled.clone(), 1), Ok(()));
+    assert_eq!(
+        lookup_verdict(&fetch, sampled, 1),
+        Err(Refusal::Operation(3)),
+        "a fetch naming a sampler"
+    );
+    assert_eq!(
+        lookup_verdict(&sample(), fetch_config(0b1), 1),
+        Err(Refusal::Operation(4)),
+        "a sample naming none"
+    );
     let mut swapped = fetch_config(0b1);
     swapped.swap(0, 1);
     assert_eq!(
@@ -1020,8 +1092,15 @@ fn a_lookup_s_configuration_words_are_its_states_and_fields() {
         Err(Refusal::Uniforms(1)),
         "a sampler address no state record holds"
     );
+    let mut counted = fetch_config(0b1);
+    counted[1] = Uniform::Constant(0b111);
+    assert_eq!(
+        lookup_verdict(&fetch, counted, 1),
+        Err(Refusal::Uniforms(1)),
+        "no sampler's coordinates counting texels"
+    );
     let third = |word: u32| {
-        let mut config = fetch_config(0b1);
+        let mut config = sample_config(0b1, false);
         config.push(Uniform::Constant(word));
         let run = [
             wrtmuc(),
@@ -1108,11 +1187,93 @@ fn a_lookup_is_configured_issued_whole_and_never_left_waiting() {
     ended.code = left.iter().map(|i| i.encode().expect("encodes")).collect();
     ended.single_segment = true;
     assert_eq!(admit(&ended, &layout(ONE_BINDING)), Err(Refusal::Queue(2)));
+    let given = || mov(magic(Magic::Tmut), 0, Cond::Always);
+    let twice = [wrtmuc(), wrtmuc(), given(), given()];
+    assert_eq!(
+        lookup_verdict(&twice, fetch_config(0b1), 0),
+        Err(Refusal::Operation(3)),
+        "a coordinate given twice"
+    );
     let beside = [wrtmuc(), mov(magic(Magic::Tmua), 0, Cond::Always)];
     assert_eq!(
         lookup_verdict(&beside, fetch_config(0b1), 1),
         Err(Refusal::Sequence(1))
     );
+}
+
+/// A texel is written as the words its format takes, as the pipeline's layout has the image
+/// written through: of fewer the TMU would take what it was given last, whoever gave it.
+#[test]
+fn a_texel_is_written_as_the_words_its_format_takes() {
+    let wrtmuc = || sig(Signals::WRTMUC, None);
+    let verdict = |given: usize, stores: &[u8], kind: RecordKind| {
+        let mut run = vec![wrtmuc(), wrtmuc()];
+        run.extend((0..given).map(|_| mov(magic(Magic::Tmud), 0, Cond::Always)));
+        run.push(mov(magic(Magic::Tmusf), 0, Cond::Always));
+        let mut p = lookup(&run, fetch_config(0), 0, Threads::Two);
+        p.records[0].kind = kind;
+        let layout = Layout {
+            stores,
+            ..layout(ONE_BINDING)
+        };
+        admit(&p, &layout)
+    };
+    for words in [1u8, 2, 4] {
+        for given in 1..=4 {
+            let as_many = given == usize::from(words);
+            let expected = if as_many {
+                Ok(())
+            } else {
+                Err(Refusal::Operation(2 + given))
+            };
+            let asked = verdict(given, &[words], RecordKind::Texels);
+            assert_eq!(asked, expected, "{given} of {words}");
+        }
+    }
+    let refused = Err(Refusal::Operation(3));
+    assert_eq!(verdict(1, &[0], RecordKind::Texels), refused, "only read");
+    assert_eq!(
+        verdict(1, &[], RecordKind::Texels),
+        refused,
+        "said nothing of"
+    );
+    assert_eq!(
+        verdict(1, &[1], RecordKind::Sampled),
+        refused,
+        "as a sample's texture"
+    );
+}
+
+/// Two words hold every channel there is as a half, so a lookup returning halves
+/// asks for no third, whether a sampler's word says so or a word of flags.
+#[test]
+fn a_lookup_returning_halves_asks_for_two_words_at_most() {
+    let wrtmuc = || sig(Signals::WRTMUC, None);
+    let fetch = [
+        wrtmuc(),
+        wrtmuc(),
+        mov(magic(Magic::Tmut), 0, Cond::Always),
+        mov(magic(Magic::Tmusf), 0, Cond::Always),
+    ];
+    let sampler = Uniform::Sampler {
+        record: 1,
+        halves: true,
+        quads: false,
+    };
+    let flags = Uniform::Constant(0b100);
+    for (run, second) in [(&sample()[..], sampler), (&fetch[..], flags)] {
+        let refused = Err(Refusal::Operation(run.len() - 1));
+        for (words, back, verdict) in [
+            (0b01, 1, Ok(())),
+            (0b10, 1, Ok(())),
+            (0b11, 2, Ok(())),
+            (0b100, 1, refused),
+            (0b111, 3, refused),
+        ] {
+            let config = vec![Uniform::Texture { record: 0, words }, second];
+            assert_eq!(lookup_verdict(run, config, back), verdict, "{words:b}");
+        }
+    }
 }
 
 /// A lookup's writes, its issue included, fit a thread's share of the
@@ -1124,14 +1285,14 @@ fn a_lookup_fits_its_thread_s_share_of_the_tmu_s_queues() {
         wrtmuc(),
         wrtmuc(),
         mov(magic(Magic::Tmut), 0, Cond::Always),
-        mov(magic(Magic::Tmur), 0, Cond::Always),
         mov(magic(Magic::Tmui), 0, Cond::Always),
         mov(magic(Magic::Tmub), 0, Cond::Always),
-        mov(magic(Magic::Tmusf), 0, Cond::Always),
+        mov(magic(Magic::Tmuoff), 0, Cond::Always),
+        mov(magic(Magic::Tmuslod), 0, Cond::Always),
     ];
     let on = |threads| {
         admit(
-            &lookup(&five, fetch_config(0b1), 1, threads),
+            &lookup(&five, sample_config(0b1, false), 1, threads),
             &layout(ONE_BINDING),
         )
     };
@@ -1161,7 +1322,7 @@ fn a_configuration_word_names_a_record_of_its_kind() {
     assert_eq!(
         check(vec![Uniform::Texture {
             record: 1,
-            channels: 1
+            words: 1
         }]),
         Err(Refusal::Entry(0)),
         "a texture word naming a sampler's record"
@@ -1169,6 +1330,7 @@ fn a_configuration_word_names_a_record_of_its_kind() {
     assert_eq!(
         check(vec![Uniform::Sampler {
             record: 0,
+            halves: false,
             quads: false,
         }]),
         Err(Refusal::Entry(0))
@@ -1176,10 +1338,10 @@ fn a_configuration_word_names_a_record_of_its_kind() {
     assert_eq!(
         check(vec![Uniform::Texture {
             record: 0,
-            channels: 0x10
+            words: 0x10
         }]),
         Err(Refusal::Entry(0)),
-        "a fifth channel"
+        "a fifth word"
     );
     let mut past = lookup(&[], Vec::new(), 0, Threads::Four);
     past.records[0].element = 1;

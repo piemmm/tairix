@@ -37,6 +37,16 @@ pub struct Scene<'a> {
     pub passes: Vec<ScenePass<'a>>,
 }
 
+/// Which of a [`Scene`]'s targets outlast its passes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Kept {
+    /// Every one, read back once it is drawn.
+    All,
+    /// Those a pass or a copy reads what an earlier pass left of: each of the
+    /// rest is of an image no pass keeps, which leaves no picture.
+    Read,
+}
+
 /// A pass of a [`Scene`].
 pub struct ScenePass<'a> {
     /// What each colour target holds as it begins.
@@ -209,7 +219,7 @@ impl Target {
         context: &Context,
         format: Format,
         [width, height]: [u32; 2],
-        samples: u32,
+        (samples, kept): (u32, bool),
     ) -> Result<Self, Error> {
         let aspects = format.aspects();
         let usage = if aspects == Aspects::COLOR {
@@ -217,10 +227,10 @@ impl Target {
         } else {
             ImageUsage::DEPTH_STENCIL_ATTACHMENT
         };
-        let usage = if samples == 1 {
-            usage.with(ImageUsage::TRANSFER_SRC)
-        } else {
-            usage
+        let usage = match (kept, samples) {
+            (false, _) => usage.with(ImageUsage::TRANSIENT),
+            (true, 1) => usage.with(ImageUsage::TRANSFER_SRC),
+            (true, _) => usage,
         };
         let desc = ImageDesc {
             dimension: ImageDimension::D2,
@@ -282,7 +292,7 @@ impl Target {
     }
 
     /// A copy of its plane `aspect` out recorded in `commands`: where its
-    /// texels land, or none for a plane no buffer holds.
+    /// texels land, or none for a plane no buffer holds or no pass kept.
     fn read_back(
         &self,
         context: &Context,
@@ -290,7 +300,8 @@ impl Target {
         aspect: Aspects,
     ) -> Result<Option<Landed>, Error> {
         let desc = self.image.desc();
-        if desc.samples != 1 || !desc.format.aspects().contains(aspect) {
+        if !desc.usage.contains(ImageUsage::TRANSFER_SRC) || !desc.format.aspects().contains(aspect)
+        {
             return Ok(None);
         }
         let Some(texel) = desc.format.copy_bytes(aspect) else {
@@ -523,6 +534,38 @@ impl Drawn<'_> {
 }
 
 impl<'a> Scene<'a> {
+    /// Whether nothing reads what a pass leaves in one of its targets, which
+    /// [`Kept::Read`] then has no pass keep.
+    #[must_use]
+    pub fn leaves_unread(&self) -> bool {
+        (0..self.colour.len()).any(|at| !self.reads_colour(at))
+            || self
+                .depth_stencil
+                .is_some_and(|format| !self.reads_depth_stencil(format))
+    }
+
+    /// Whether a pass keeps what colour target `at` held, or it is copied out of.
+    fn reads_colour(&self, at: usize) -> bool {
+        self.passes.iter().any(|pass| {
+            pass.loads.get(at) == Some(&Load::Keep)
+                || pass.copied.iter().any(|copied| copied.target == at)
+        })
+    }
+
+    /// Whether a pass keeps an aspect of what its depth-stencil target, of
+    /// `format`, held.
+    fn reads_depth_stencil(&self, format: Format) -> bool {
+        let held = format.aspects();
+        self.passes.iter().any(|pass| {
+            [
+                (Aspects::DEPTH, pass.depth_load),
+                (Aspects::STENCIL, pass.stencil_load),
+            ]
+            .into_iter()
+            .any(|(aspect, load)| held.contains(aspect) && load == Load::Keep)
+        })
+    }
+
     /// It drawn in `context`, submitted to its first queue under `deadline`.
     ///
     /// # Errors
@@ -530,14 +573,34 @@ impl<'a> Scene<'a> {
     /// The device's refusal of any step, `Malformed` for a binding nothing is
     /// given for or given what it cannot take.
     pub fn draw(self, context: &Context, deadline: Duration64) -> Result<Drawn<'a>, Error> {
-        let one = |format| Target::new(context, format, self.extent, 1);
-        let of = |format| Target::new(context, format, self.extent, self.samples);
+        self.draw_keeping(context, deadline, Kept::All)
+    }
+
+    /// The same, the targets `kept` says alone kept past a pass.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::draw`].
+    pub fn draw_keeping(
+        self,
+        context: &Context,
+        deadline: Duration64,
+        kept: Kept,
+    ) -> Result<Drawn<'a>, Error> {
+        let one = |format| Target::new(context, format, self.extent, (1, true));
+        let of = |format, read| {
+            let kept = kept == Kept::All || read;
+            Target::new(context, format, self.extent, (self.samples, kept))
+        };
         let mut colour = Vec::new();
-        for &(format, resolved) in self.colour {
+        for (at, &(format, resolved)) in self.colour.iter().enumerate() {
             let twin = resolved.then(|| one(format)).transpose()?;
-            colour.push((of(format)?, twin));
+            colour.push((of(format, self.reads_colour(at))?, twin));
         }
-        let depth_stencil = self.depth_stencil.map(of).transpose()?;
+        let depth_stencil = self
+            .depth_stencil
+            .map(|format| of(format, self.reads_depth_stencil(format)))
+            .transpose()?;
         let mut commands = context.command_buffer();
         let mut draws: Vec<MadeDraw<'a>> = Vec::new();
         for pass in self.passes {
@@ -619,8 +682,17 @@ impl SoftwareGpu {
     ///
     /// As [`Scene::draw`]'s.
     pub fn draw(&self, scene: Scene<'_>) -> Result<Pictures, Error> {
+        self.draw_keeping(scene, Kept::All)
+    }
+
+    /// The same, the targets `kept` says alone kept past a pass.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::draw`].
+    pub fn draw_keeping(&self, scene: Scene<'_>, kept: Kept) -> Result<Pictures, Error> {
         let (context, longest) = self.context();
-        let drawn = scene.draw(context, longest)?;
+        let drawn = scene.draw_keeping(context, longest, kept)?;
         drawn.fence().wait(longest)?;
         drawn.pictures()
     }

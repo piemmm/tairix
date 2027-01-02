@@ -24,7 +24,7 @@ use tairix_spirv::{
     Access, Admitted, Arg, BuildError, Builder, Component, Module, Op, Stages, Version,
 };
 
-use crate::images::{flat, image_type, placed, resource, whole_view};
+use crate::images::{flat, image_type, placed, whole_view};
 use crate::render::{built_in, located, target, ONE_SAMPLE, UNCULLED};
 use crate::scene::{extent3d, origin, COLOUR};
 use crate::{
@@ -188,7 +188,7 @@ impl fmt::Display for Timed {
             Task::Fill | Task::Copy => self.size.memory,
             Task::Out | Task::In | Task::Across | Task::Clear => pixels * 4,
         };
-        let tenths = bytes.saturating_mul(10) / ns;
+        let tenths = bytes.saturating_mul(10).saturating_add(ns / 2) / ns;
         write!(f, ", {}.{} GB/s", tenths / 10, tenths % 10)
     }
 }
@@ -582,7 +582,7 @@ fn painting() -> Result<Admitted, BuildError> {
     let colour = located(&mut b, (StorageClass::OUTPUT, v4), 0)?;
     let sampled = (Dim::DIM_2D, false, false);
     let picture = image_type(&mut b, float, sampled, ImageFormat::UNKNOWN)?;
-    let bound = resource(&mut b, picture, 0)?;
+    let bound = b.resource(picture, 0)?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
         let at = f.op(Op::LOAD, v4, &[place])?;

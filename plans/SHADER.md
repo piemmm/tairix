@@ -344,11 +344,13 @@ names every `GLSL.std.450` instruction (`GlslStd450`) for it.
 
 The pinned set lives in `lib/shaders`: each module's source beside its
 committed SPIR-V under `lib/shaders/spv/`, and the bindings and push words
-its consumer binds. Its first members are the desktop's passes
-(`plans/GPU.md` GD6); the compositor's per-frame chrome and the furniture
-painter's draws join with GP4, the game's passes with GP7. `cargo xtask shaders` builds every module of the set and fails closed in
-`ci` where a committed one has drifted, is missing, or names no module;
-`--write` commits what the sources build. That is the pattern
+its consumer binds: the desktop's passes (`plans/GPU.md` GD6), the
+compositor's per-frame chrome and the furniture painter's draws (GP4). The
+game's passes (GP7) are a set of the game's own, beside their sources under
+`userland/games/wintersun/app/spv/`, since no OS library holds game code.
+`cargo xtask shaders` builds every module of both and fails closed in `ci`
+where a committed one has drifted, is missing, or names no module; `--write`
+commits what the sources build. That is the pattern
 `cargo xtask c-header --write` and `cargo xtask font-atlas` established, and
 it is what gives the desktop programmable shading with **no runtime compiler
 surface whatsoever**.

@@ -31,6 +31,7 @@ const GET_DISPLAY_INFO: u32 = 0x0100;
 const CREATE_2D: u32 = 0x0101;
 const UNREF: u32 = 0x0102;
 const SET_SCANOUT: u32 = 0x0103;
+const CREATE_BLOB: u32 = 0x010c;
 const CTX_CREATE: u32 = 0x0200;
 const SUBMIT_3D: u32 = 0x0207;
 const MAP_BLOB: u32 = 0x0208;
@@ -116,7 +117,7 @@ struct Model {
     flushes: Vec<(u32, DamageRect)>,
     cursor: Vec<Cursor>,
     commands: Vec<u32>,
-    /// The error the next command of this type is answered with.
+    /// What the next command of this type is answered with, nothing of it done.
     refuse: Option<(u32, u32)>,
     /// The device stops answering at the next command of this type.
     fall_silent_at: Option<u32>,
@@ -167,7 +168,7 @@ impl Model {
             0x0107 => self.detach(word(request, 24)),
             0x0108 => self.capset_info(word(request, 24), response),
             0x0109 => self.capset(word(request, 24), response),
-            0x010C => self.create_blob(request),
+            CREATE_BLOB => self.create_blob(request),
             CTX_CREATE => self.ctx_create(request),
             0x0201 => self.ctx_destroy(word(request, 16)),
             SUBMIT_3D => self.submit(request, stream.unwrap_or(&[])),
@@ -448,6 +449,11 @@ fn transport(
             let answered = model.apply(request, stream, response);
             let fence = fence_of(request);
             model.fences.push(fence);
+            // QEMU puts an unmap off until no processor can reach the memory, and
+            // answers a fenced one only as a later command's fence is reached.
+            if kind == UNMAP_BLOB && fence.is_some() {
+                return Ok(None);
+            }
             if kind == SUBMIT_3D && model.hold_submits {
                 return Ok(None);
             }
@@ -1161,6 +1167,25 @@ fn a_display_event_whose_read_failed_is_read_at_the_next_service() {
     );
 }
 
+#[test]
+fn a_change_whose_interrupt_a_wait_took_is_read_by_the_same_service() {
+    let rig = Rig::new();
+    let (mut gpu, transport) = rig.open();
+    rig.model().scanouts = vec![(1920, 1080, true)];
+    rig.console.0.borrow_mut().damage = Some(rect(0, 16, 1280, 32));
+    // Past the service's own acknowledgement, as the wait for the rows ends.
+    transport.borrow_mut().before_next_ack(Box::new(|device| {
+        device.before_next_ack(Box::new(|device| {
+            device.set_config(wire::CONFIG_EVENTS_READ, &wire::EVENT_DISPLAY.to_le_bytes());
+        }));
+    }));
+    assert_eq!(gpu.service_events(), Ok(Serviced::default()));
+    assert_eq!(
+        gpu.output().map(|mode| (mode.width_px, mode.height_px)),
+        Some((1920, 1080))
+    );
+}
+
 /// Every command waits on the interrupt a display event shares, so the
 /// hosting loop owes the driver a service after each request it serves.
 #[test]
@@ -1505,6 +1530,38 @@ fn a_frame_a_late_batch_already_retired_does_not_fail_the_presents_after_it() {
         Ok(Presented::Shown),
         "and the next"
     );
+}
+
+/// Regression: a device that answered everything, but each frame too late, was told
+/// of as one that had stopped answering, and the desktop ended over it.
+#[test]
+fn a_device_that_answers_each_frame_late_is_behind_and_not_gone() {
+    let rig = Rig::new();
+    let (mut gpu, transport) = rig.open();
+    let (frame, _) = present_frame(&mut gpu, &rig);
+    let mut present = || gpu.present(frame.id, &[rect(0, 0, 8, 8)]);
+    rig.model().mute = true;
+    for asked in 0..3 {
+        assert_eq!(present(), Err(DriverError::DeviceOffline), "{asked}");
+    }
+    for late in 0..3 {
+        rig.model().mute = false;
+        transport
+            .borrow_mut()
+            .drain_queue(wire::CONTROL_QUEUE)
+            .expect("answered late");
+        rig.model().mute = true;
+        assert_eq!(present(), Err(DriverError::Busy), "{late}");
+        assert_eq!(present(), Err(DriverError::DeviceOffline), "{late}");
+    }
+    rig.model().mute = false;
+    transport
+        .borrow_mut()
+        .drain_queue(wire::CONTROL_QUEUE)
+        .expect("answered late");
+    assert_eq!(present(), Ok(Presented::Shown));
+    rig.model().mute = true;
+    assert_eq!(present(), Err(DriverError::DeviceOffline), "from anew");
 }
 
 #[test]

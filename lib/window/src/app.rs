@@ -542,6 +542,22 @@ pub fn watch_wake(set: u64, wake: &tairix_rt::sync::WorkerWake, token: u64) -> R
     }
 }
 
+/// Take a worker's answer `wake` off wait-set `set`, for a loop that outlives
+/// the worker: an answer no one will take in would otherwise wake it until the
+/// worker's thread has let the wake go.
+pub fn unwatch_wake(set: u64, wake: &tairix_rt::sync::WorkerWake) {
+    if let Some(read) = wake.read_end() {
+        // Refused only where it is not a member, which is what is asked.
+        let _ = tairix_rt::waitset_ctl(
+            set,
+            WaitSetOp::Del,
+            WaitSourceKind::Stream,
+            u64::from(read),
+            0,
+        );
+    }
+}
+
 /// Start `worker`, the application `name`'s `what` worker, with its answer
 /// wake watched on `set` under `token`, answering whether a thread of its
 /// own now serves it.

@@ -19,9 +19,9 @@ use tairix_gpu::{
 
 use super::info::{feature_chain, narrow, HostDevice};
 use super::reply::{
-    chained_members, HostExtensions, HostFeatures, HostFormatFeatures, HostImageLimits, HostMemory,
-    HostMemoryHeap, HostMemoryType, HostQueueFamily, HostRequirements, Reader, RobustAlignments,
-    ASKED, MAX_PHYSICAL_DEVICES, MAX_QUEUE_FAMILIES,
+    chained_members, Few, HostExtensions, HostFeatures, HostFormatFeatures, HostImageLimits,
+    HostMemory, HostMemoryHeap, HostMemoryType, HostQueueFamily, HostRequirements, Reader,
+    RobustAlignments, ASKED, MAX_PHYSICAL_DEVICES, MAX_QUEUE_FAMILIES,
 };
 use super::{
     Command, Structure, VkResult, API_VERSION, CORE_FEATURES, EXTENSION_NAME_LEN, MAX_MEMORY_HEAPS,
@@ -140,11 +140,18 @@ pub(crate) fn properties_reply(
 /// The limits, member by member in the renderer's order, with the values a
 /// test reads back, the lines strict.
 pub(crate) fn limits(grammar: Grammar) -> Grammar {
-    lined_limits(grammar, true)
+    offered_limits(grammar, true, FEW)
 }
 
-/// [`limits`], the lines strict where `strict`.
-pub(crate) fn lined_limits(grammar: Grammar, strict: bool) -> Grammar {
+/// The memories and samplers a device of a host holds at the least.
+pub(crate) const FEW: Few = Few {
+    memories: 4096,
+    samplers: 4000,
+};
+
+/// [`limits`], the lines strict where `strict`, and the most memories and samplers
+/// `few`.
+pub(crate) fn offered_limits(grammar: Grammar, strict: bool, few: Few) -> Grammar {
     grammar
         .u32(16384)
         .u32(16384)
@@ -155,7 +162,8 @@ pub(crate) fn lined_limits(grammar: Grammar, strict: bool) -> Grammar {
         .u32(65536)
         .u32(1 << 30)
         .u32(256)
-        .words(2)
+        .u32(few.memories)
+        .u32(few.samplers)
         .u64(1)
         .u64(0)
         .u32(8)

@@ -192,18 +192,27 @@ is a multiple of its alignment (`Error::Misaligned`) and holding its size
 (`Error::OutOfRange`) — answered by the context's own device, through its
 backend and without the device's lock. The texels' layout within that
 placement is the backend's own, they enter and leave only through copies, and
-every one reads zero once placed, whatever the memory held. Its `ImageDesc` is
+every one reads zero once placed, whatever the memory held, but of an image no
+pass keeps (`ImageUsage::TRANSIENT`), which only a pass reads and always clears
+first. Its `ImageDesc` is
 checked against the device:
 
 | Refused | As |
 |---|---|
 | an empty extent, mip count, layer count or usage | `Error::Empty` |
-| a usage no image declares | `Error::Usage` |
+| a usage no image declares, or a use beside a pass's of one no pass keeps | `Error::Usage` |
 | a row with height or depth, a rectangle with depth, a box with layers | `Error::Shape` |
 | a size past the device's, or more mip levels than the size halves through | `Error::TooLarge` |
 | for storage use, more bytes in all than `max_storage_image_bytes`: an atomic names a texel with a 32-bit offset | `Error::TooLarge` |
 | a sample count other than 1 or 4; 4 for anything but a single-level two-dimensional attachment with no storage use whose format multisamples | `Error::Samples` |
 | a usage the device does not state of the format | `Error::Unsupported` |
+
+An image made `TRANSIENT` is a pass's alone and kept by none: a colour or
+depth-stencil attachment, which every pass clears, and which nothing else names,
+its use admitting no copy, clear or sampling. The samples a pass averages and
+the depths it tests by are such: what they held is gone with the pass, so a
+device drawing in tiles holds them there and never stores them, and nothing is
+zeroed for them.
 
 An `ImageView` sees some mip levels, layers and aspects of an image in one
 dimension — 1D, 1D array, 2D, 2D array, cube (six square layers), cube array
@@ -440,7 +449,7 @@ A `CommandBuffer` records:
 | `clear_image` | writes one value over ranges of an image, in each aspect a range names, a float channel rounded to what its format holds and an integer one keeping the value's low bits — `ClearValue::held` answers the value as a format holds it, and `ClearValue::texel` the texel a clear writes in a plane, as a copy of the plane to a buffer holds it, which a hardware backend's clear writes — every plane but a depth whose bits the device chooses | a float, signed or unsigned colour of the format's kind, or a depth within `0.0..=1.0` and a stencil value |
 | `dispatch` | runs a compute pipeline's workgroups, so many along each axis, with its bind sets and push constants, read as words once as they are recorded and shared by every submission | one bind set for each set of the pipeline's layout, each laid out as that set (`Error::Bindings`); the push constants exactly the layout's bytes (`Error::Shape`); counts within `max_workgroup_count` (`Error::TooLarge`); at most `MAX_DISPATCH_SETS` sets and `MAX_PUSH_BYTES` bytes (`Error::TooMany`, when recorded) |
 | `dispatch_indirect` | `dispatch` with its counts three little-endian words read from a buffer when it runs | the buffer made `INDIRECT` (`Error::Usage`), the offset whole words (`Error::Misaligned`), and twelve bytes within the buffer (`Error::OutOfRange`) |
-| `render_pass` | loads its attachments — keeping what each held or clearing it within the pass's area — runs the draws its closure records in order, and resolves its four-sample targets | some attachment (`Error::Empty`); each a two-dimensional view of one level and layer of an image made for the attachment use (`Error::Usage`, `Error::Shape`), in a format the device states the use and sample count of (`Error::Unsupported`), a depth-stencil view of all its format's aspects (`Error::Aspect`); all of one extent (`Error::Shape`) and sample count (`Error::Samples`), none meeting another (`Error::Overlap`); a resolve from four samples to one (`Error::Samples`) of the same extent and format (`Error::Shape`) the device resolves (`Error::Unsupported`); a clear of the format's kind, its depth within `0.0..=1.0` (`Error::Shape`); an area not empty (`Error::Empty`) and within the attachments (`Error::OutOfRange`); at most `max_color_attachments` targets (`Error::TooMany`), and `MAX_PASS_ATTACHMENTS` when recorded |
+| `render_pass` | loads its attachments — keeping what each held or clearing it within the pass's area — runs the draws its closure records in order, and resolves its four-sample targets | some attachment (`Error::Empty`); each a two-dimensional view of one level and layer of an image made for the attachment use (`Error::Usage`, `Error::Shape`), in a format the device states the use and sample count of (`Error::Unsupported`), a depth-stencil view of all its format's aspects (`Error::Aspect`); all of one extent (`Error::Shape`) and sample count (`Error::Samples`), none meeting another (`Error::Overlap`); a resolve from four samples to one (`Error::Samples`) of the same extent and format (`Error::Shape`) the device resolves (`Error::Unsupported`); a clear of the format's kind, its depth within `0.0..=1.0` (`Error::Shape`); nothing kept of an image made `TRANSIENT`, nor averaged into one (`Error::Usage`); an area not empty (`Error::Empty`) and within the attachments (`Error::OutOfRange`); at most `max_color_attachments` targets (`Error::TooMany`), and `MAX_PASS_ATTACHMENTS` when recorded |
 | `draw`, `draw_indexed` | within a pass: instances of a range of vertices, or of the vertices a range of indices names, each index added to a base vertex, drawn with a pipeline, its bind sets, push constants and vertex buffers, a viewport, a scissor, a stencil reference and a blend constant | the pipeline's targets and depth-stencil format the pass's (`Error::Interface`), at its sample count (`Error::Samples`); sets and push constants as a dispatch's; a vertex buffer made `VERTEX` for each of the pipeline's (`Error::Bindings`, `Error::Usage`), indices made `INDEX` at a multiple of their size, and each vertex buffer's offset into its memory a whole number of its attributes' widest alignment (`Error::Misaligned`); each buffer's offset within it, a viewport finite, wider than nought and not flat, within the device's dimensions and bounds and its depths within `0.0..=1.0`, a scissor whose far edges a `u32` holds, ranges in order, one of indices within those its buffer holds, and a blend constant finite (`Error::OutOfRange`); no more vertices of a draw of no indices than one past `max_draw_index` (`Error::TooLarge`); nothing a stage of it sees, nor its vertices, indices or records, reaching an attachment the pass writes, and nothing a stage of it writes reaching a depth-stencil attachment the pass only tests, which its loads keep and none of its draws writes (`Error::Overlap`); at most `MAX_DRAW_VERTEX_BUFFERS` vertex buffers when recorded (`Error::TooMany`) |
 | `draw_indirect`, `draw_indexed_indirect` | within a pass: `draw` or `draw_indexed` once for each of `count` records in a buffer, `stride` bytes apart, each four little-endian words — its vertices, its instances, its first vertex and its first instance (`DRAW_RECORD_BYTES`) — or for an indexed draw five — its indices, its instances, its first index, the signed word added to each index and its first instance (`INDEXED_DRAW_RECORD_BYTES`) | as `draw` and `draw_indexed`; the buffer made `INDIRECT` (`Error::Usage`); its offset whole words, and where there are several records the stride too (`Error::Misaligned`); several records a record or more apart (`Error::OutOfRange`); no more than the device's `max_draw_indirect_count` (`Error::TooLarge`); every record within the buffer, and for none the offset (`Error::OutOfRange`) |
 
@@ -569,6 +578,37 @@ Work the device finds malformed while running it loses its context too
 (`Loss::Fault`), and so does work whose tables the host refuses as it starts,
 past what its submission reserved (`Loss::OutOfMemory`).
 
+## A program's own engine
+
+`tairix_gpu::kit` is what a program that draws needs besides the device, written
+once: WinterSun's engine and Daymark's are both built on it.
+
+- **`Kit`** is a context with the two memories a program uses — what the device
+  reaches fastest and what the CPU writes — and the one queue that draws and
+  moves. `picture` makes an image, the memory it lies in and a view of all of it
+  (`Picture`); `buffer` and `near_buffer` a buffer over memory of its own; `read`
+  brings an image's texels back once all queued before is drawn.
+- **`Program`** is a pipeline made from its modules alone: the bind set and push
+  constants are what the stages declare, and a `Drawing` says only the fixed work
+  round them. `Program::over` is a draw over all of a target.
+- **`nearness`** is how a device holds the depths of a scene that reaches far off,
+  each one over its distance: by singles, or in twenty-four bits where it has none.
+- **`Frames`** counts the frames a program draws. Each is recorded in a `Turn` —
+  its bytes and its commands — that no frame the device still draws is in, and
+  `leave` waits until no more than so many are still to be drawn.
+- **`Staged`** gathers a frame's bytes and writes them at once to memory the
+  device reads, kept from frame to frame and outgrown by doubling.
+
+A program built on it takes device memory for a frame only where its bytes outgrew
+the last's; what it records is allocated as it is recorded, and refused where there
+is no memory for it. Its refusals are the device's. Which device a window's program draws on is
+`tairix_window::gpu`'s to find: the first of those drivers serve
+(`tairix_procinfo::gpus_served`) that what draws it can be made on.
+
+`tairix_gpu::timing` is the measure such a program's `--time` states: a `Round`
+of frames drawn for a second, and the `Spread` of what they took, the middle one
+and the longest. WinterSun and Daymark state theirs by it.
+
 ## Presenting to a window
 
 A renderer shows what it draws through a window, like any application: the
@@ -582,8 +622,8 @@ host-visible staging buffer with a frame's room for each of two, and the region
 attached to the device. Its objects are made in the renderer's context and
 charged to its limit.
 
-- `acquire` hands the image out (`Canvas`) when a frame may be drawn now,
-  saying whether it holds nothing drawn yet, and again as
+- `acquire` hands the image out (`Canvas`), a view of all of it beside it, when a
+  frame may be drawn now, saying whether it holds nothing drawn yet, and again as
   soon as that frame's copy is queued, the next being drawn after it on the same
   queue: so a device has the next to draw while the last is copied, filled and
   shown. `PresentMode::Fifo` keeps two under way so — one on its way to the
@@ -596,7 +636,9 @@ charged to its limit.
   once the newest presented is on screen, when the session reads no other. A
   present waiting for room at the window channel is not yet answered — the
   client sends it with its next drain — so its frame is not filled again behind
-  it.
+  it. `supplied` says whether it is worth asking: once it has handed nothing out it
+  is not until what may have freed an image has come, which the loop gives the
+  swapchain as it arrives — `event`, `answered` and the worker's wake.
 - `present` copies the rows the frame lacks — the damage, and what changed
   while other frames were shown — from the image into the frame itself or the
   staging buffer, on the renderer's queue after the work queued before it,
@@ -618,14 +660,30 @@ charged to its limit.
   `service` tells the session and the next `acquire` hands out the new image. One
   size is made at a time, so a drag is followed by those that can be made and
   ends at the last: a size outrun meanwhile is shown as it is made, said to be
-  `interim`, and never moves the window (`docs/src/desktop/wm.md`). A size the
-  device refuses leaves the window as it was. `release` lets the frames and the
+  `interim`, and never moves the window (`docs/src/desktop/wm.md`); `coming` says
+  which is being made, so what a renderer draws in beside the image can be made with
+  it. A size the device refuses leaves the window as it was, or, with no frames to go
+  on with, has those of the size it last had made. `release` lets the frames and the
   image go when the session released its side, awaiting nothing more of any, and
   `reattach` has them made again at the size last asked for. All of it is the
   worker's, each part a call to the device's driver or the kernel, so none keeps
   the loop waiting; the worker goes with the swapchain.
+- The session maps the frames it is handed after `service` has told it of them, so its
+  refusal comes later (`EventError::Refused`), and `refused` takes it in: the window then
+  has none, those before having gone, until it is resized to the size the session kept,
+  which the client tells it of next. Where that is the size just refused, `reattach` asks
+  again, when the application thinks that worth while.
 - `idle` says every present made has been finished: none is being filled,
-  waits to go, or awaits its fate.
+  waits to go, or awaits its fate. `shows_newest` says the last frame drawn is on
+  screen, `unseen` that it went to nobody, set aside or dropped, and `fresh` that nothing
+  was drawn yet in the frames the window has: a picture that does not change has to be
+  drawn again to be seen.
+- `took_ns` says how long the device took over the newest frame it was done
+  with, its drawing and its copy, from when it could begin: queued, or done with
+  the one before. A renderer that sheds detail to keep its pace is governed by
+  it, since the time a frame takes to record says nothing of it.
+- `wake` is the worker's, which `open` put on the loop's wait-set. A loop that
+  goes on once the window has not takes it off again (`app::unwatch_wake`).
 - A window with the screen to itself may be offered frames of the display's own
   (`WindowEvent::FramesOffered`), which `event` takes up where the device writes a
   client's memory: the worker asks the session for them and has the context map
@@ -692,9 +750,10 @@ before that memory is made, the pipeline holding the `Upkeep` it answers. `run`
 is handed a `Job` — its context, its queue and its commands, every range proved
 within the memories they name, reached in order or by index (`Commands::get`) by
 a backend running a job a piece at a time — and answers it with `Job::finish`,
-run to its end or lost. `Job::answer` answers it the same way before the device
-has stopped it, the memory its commands reach held until the job is dropped;
-only the first answer counts. A job dropped unanswered loses its context as a
+run to its end or lost, letting go of all its commands reach before anyone is
+told: who lets go of that too and asks for as much finds the room. `Job::answer`
+answers it the same way before the device has stopped it, the memory its commands
+reach held until the job is dropped; only the first answer counts. A job dropped unanswered loses its context as a
 fault, so none goes unaccounted. `run` is called without the model's lock and
 never waits; what the backend makes it may wait on its device for. A queue's
 next job is handed over only once `run` has returned for the one before it, or
@@ -775,9 +834,12 @@ holds it.
 
 `serve` runs a device on its node's device channel for the life of the
 driver's process, speaking [`gpu-v1`](../abi/gpu.md) to every process holding
-`CAP_GPU`. Requests run on up to `MAX_SERVE_WORKERS` workers, so one client's
-slow request holds back no other; waits, client exits — their contexts
-destroyed by a worker — and the watchdog stay on the loop, whose wait is
+`CAP_GPU`. Requests run on up to `MAX_SERVE_WORKERS` workers, each client's in turn with
+every other's, no client ever on every worker, and those one can make take long on its
+share of them, so they hold back neither its other requests nor another client's; waits,
+client exits — what none has begun
+refused, and their contexts destroyed by a worker — and the watchdog stay on the loop,
+whose wait is
 bounded by the soonest wait's timeout and the device's soonest job deadline;
 a job whose time begins, due before every other there was, rouses the loop to
 bound its wait again. Each context's soonest timeout is kept in a
@@ -798,13 +860,19 @@ answers every wait that settles, times out or finds its context lost, naming
 the loss rather than a want of memory, and one with no room to keep is
 refused as it is sent. A client is its kernel-attested process: a
 context is found among its own before anything else is read, its `Close` or
-exit refuses its calls from then on and, once the requests it has in service
-are answered, lets go of everything it held, and its contexts, export tokens
+exit refuses its calls from then on, those no worker has begun with them, and,
+once the rest are answered, lets go of everything it held, and its contexts, export tokens
 and memory are bounded as the channel's page states.
 
 `Device::connect` reaches a served device through a region the client grants:
 the same `Device`, each handle forwarding to the driver, so a program tells a
-served device from the software one only by what it states. An update's bytes
+served device from the software one only by what it states. A request holds the part of
+the region its bytes lie in until it is answered, and short ones have as many parts as a
+client has calls out at once, so a thread drawing never waits for a pipeline another
+thread has asked for. Longer ones take turns at the rest of the region, memory and
+commands a megabyte at a time at most, a shader module whole. The threads of a process
+submit to one context in turn, each submission whole. A copy past an allocation's end is
+refused before any of it crosses. An update's bytes
 stay the client's until its submission arrives, so the served device charges
 them then.
 
@@ -1027,8 +1095,8 @@ its own engine collects the words once it has, and `Layouts` makes one entry
 point's module and layouts for a test building its own pipelines and sets.
 `testing::software` makes the software device of a machine of the memory a test
 names, a second family stated beside its own where given, and
-`testing::software_limited` one stating the test's limits in place of its own,
-so a client is held to bounds smaller than the software device's.
+`testing::software_stating` one stating what the test leaves of its own statement,
+so a client is held to smaller bounds, or to a device that lacks a format.
 `testing::draw` does the same for drawing: a `Scene` is passes over targets of
 their own described whole, each `SceneDraw` its stages, what they and its
 vertices are read from and its pipeline's and its own state, drawn on the

@@ -5,13 +5,17 @@
 //! renderer's grammar.
 
 pub(crate) mod backend;
+mod departures;
 pub(crate) mod desk;
 pub(crate) mod display;
 pub(crate) mod encode;
 pub(crate) mod info;
+mod places;
+pub(crate) mod region;
 pub(crate) mod reply;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+mod unmaps;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -22,7 +26,6 @@ use tairix_abi::DriverError;
 use tairix_display::{BufferMemory, DeviceBuffer};
 use tairix_drvrt::Recorder;
 use tairix_gpu::{Device, Spawn};
-use tairix_rt::sync::Mutex;
 use tairix_virtio::{SharedMemory, Transport};
 
 use crate::{ConsoleSource, Record, VirtioGpu};
@@ -31,7 +34,7 @@ use crate::{ConsoleSource, Record, VirtioGpu};
 /// order through, which the display loop serves.
 pub struct Venus {
     desk: Arc<desk::Desk<backend::Then>>,
-    shared: Arc<Mutex<SharedMemory>>,
+    region: Arc<region::Region>,
 }
 
 impl Venus {
@@ -48,7 +51,7 @@ impl Venus {
         let clock = Arc::try_new(tairix_rt::ClockDelay).map_err(|_| DriverError::OutOfMemory)?;
         backend::device(
             Arc::clone(&self.desk),
-            Arc::clone(&self.shared),
+            Arc::clone(&self.region),
             threads,
             clock,
         )
@@ -81,16 +84,17 @@ where
         port: u64,
     ) -> Result<Venus, DriverError> {
         let out_of_memory = |_| DriverError::OutOfMemory;
-        let shared = Arc::try_new(Mutex::new(SharedMemory::new(region)?)).map_err(out_of_memory)?;
-        let rouse = Box::try_new(desk::PortRouse(port)).map_err(|_| DriverError::OutOfMemory)?;
-        let desk = Arc::try_new(desk::Desk::new(rouse)).map_err(|_| DriverError::OutOfMemory)?;
+        let region = region::Region::new(SharedMemory::new(region)?);
+        let region = Arc::try_new(region).map_err(out_of_memory)?;
+        let rouse = Box::try_new(desk::PortRouse(port)).map_err(out_of_memory)?;
+        let desk = Arc::try_new(desk::Desk::new(rouse)).map_err(out_of_memory)?;
         self.attach_desk(
             Arc::clone(&desk) as Arc<dyn display::Counter>,
-            Arc::clone(&shared),
+            Arc::clone(&region),
             mapper,
             Some(port),
         )?;
-        Ok(Venus { desk, shared })
+        Ok(Venus { desk, region })
     }
 }
 
@@ -319,6 +323,7 @@ pub(crate) mod image {
     pub(crate) const STORAGE: u32 = 1 << 3;
     pub(crate) const COLOR_ATTACHMENT: u32 = 1 << 4;
     pub(crate) const DEPTH_STENCIL_ATTACHMENT: u32 = 1 << 5;
+    pub(crate) const TRANSIENT_ATTACHMENT: u32 = 1 << 6;
     /// Creation flags.
     pub(crate) const MUTABLE_FORMAT: u32 = 1 << 3;
     pub(crate) const CUBE_COMPATIBLE: u32 = 1 << 4;

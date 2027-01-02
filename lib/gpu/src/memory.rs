@@ -347,6 +347,17 @@ impl Charge {
     }
 }
 
+/// Nothing, of no budget.
+impl Default for Charge {
+    fn default() -> Self {
+        Self {
+            budgets: ArrayVec::new(),
+            bytes: 0,
+            held: Held::Host,
+        }
+    }
+}
+
 impl Drop for Charge {
     fn drop(&mut self) {
         self.release(self.bytes);

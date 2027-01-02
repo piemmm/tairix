@@ -11,7 +11,7 @@ use super::{fit, Fitted, Part, Placement, Posture, Resolved, Rig, Stance, MAX_FI
 use crate::error::FigureError;
 use crate::frame::{Body, Lens, Rotation};
 use crate::joint::{Joint, JointId, Limit, Limits};
-use crate::mesh::{Ring, Stretch};
+use crate::mesh::{Ring, Stretch, EDGES};
 use crate::shadow::Light;
 use crate::socket::{Mount, Socket};
 use crate::tint::{Tint, Tints};
@@ -178,24 +178,7 @@ fn carried(
     part: &Part,
     frames: &super::Frames,
 ) -> tairix_inline::ArrayVec<crate::mesh::Hoop, { crate::mesh::MAX_RINGS }> {
-    let own = frames.get(part.joint()).expect("a resolved joint");
-    let far = part.end().map(|end| {
-        let frame = frames.get(end).expect("a resolved joint");
-        (frame.at, frame.basis)
-    });
-    let rest = part.end().map(|end| {
-        let joint = rig.joints()[end.index()];
-        (joint.at, crate::frame::Basis::of(joint.orientation))
-    });
-    crate::mesh::carry(
-        part.rings(),
-        part.stretch(),
-        part.at(),
-        (own.at, own.basis),
-        far,
-        rest,
-    )
-    .expect("it carries")
+    rig.hoops(part, frames).expect("it carries")
 }
 
 /// The order the surfaces were painted in, far-first.
@@ -867,118 +850,201 @@ fn a_limit_that_fixes_an_axis_admits_only_rest_on_it() {
     );
 }
 
-/// The defect the whole mesh pipeline exists to make unspellable: two
-/// surfaces that meet at a joint are *rigidly* joined there, whatever the
-/// pose and whatever the heading.
-///
-/// The billboard this replaced could not manage it. It placed a flat outline
-/// from an origin, an approximated screen turn and the bone's own
-/// unforeshortened length, and all three are wrong off the degenerate
-/// headings — measured against the shipped walk, a thigh's drawn end missed
-/// its knee by a third of the figure's height. Here the parent's last ring
-/// and the child's first are carried by the same joint, so a gap would mean
-/// the skinning itself had come apart.
+/// Where one surface ends another begins by the very same ring, in every build there is and
+/// whatever the pose: both are carried there by one joint and cut along one mitre, and the one
+/// below takes the other's size however the build scales each. A gap would mean the skinning
+/// itself had come apart, and a step that a build had widened one and not the other.
 #[test]
-fn surfaces_that_meet_at_a_joint_stay_met() {
-    use crate::frame::{project, Heading};
+fn surfaces_that_meet_share_a_ring_in_every_build_and_pose() {
     use crate::humanoid;
     use crate::pose::{Param, Pose};
     use crate::socket::Side;
+    use crate::species::Species;
 
-    let rig = crate::testing::human();
-    let rigging = humanoid::rigging(&rig).expect("the humanoid rigging");
-    let mut frames = super::Frames::new();
+    let mut tipped = 0;
+    for identity in Species::ALL.into_iter().flat_map(crate::testing::corners) {
+        let rig = humanoid::rig(&identity).expect("a corner of the build space builds");
+        let parts = rig.parts();
+        let meeting = || {
+            let parts = parts.iter();
+            parts.filter_map(|part| Some((&rig.parts()[usize::from(part.above?.get()) - 1], part)))
+        };
+        // The trunk's three pieces, both elbows, wrists and knees, and a tail's marked tip.
+        let (spanning, tips): (alloc::vec::Vec<_>, alloc::vec::Vec<_>) =
+            meeting().partition(|(above, _)| above.end().is_some());
+        assert_eq!(spanning.len(), 8);
+        assert!(tips.len() <= 1);
+        tipped += tips.len();
+        assert!(meeting().all(|(above, _)| above.below));
 
-    // Which surfaces meet: a part that spans to a joint, and the part that
-    // starts at that joint's own origin. Discovered from the rig rather
-    // than listed, so a part added or moved is covered without a second
-    // table to keep in step.
-    let meeting: alloc::vec::Vec<(usize, usize)> = rig
-        .parts()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, part)| {
-            let end = part.end()?;
-            let child = rig.parts().iter().position(|other| {
-                other.joint() == end
-                    && other.end() != Some(part.joint())
-                    && other
-                        .rings()
-                        .first()
-                        .is_some_and(|ring| other.at().plus(ring.at).length() < 1e-12)
-            })?;
-            Some((index, child))
-        })
-        .collect();
-    assert!(
-        meeting.len() >= 6,
-        "the humanoid must have limbs that meet at joints, found {}",
-        meeting.len()
-    );
-
-    let carried = |part: &super::Part, frames: &super::Frames| carried(&rig, part, frames);
-
-    // How the two surfaces sit relative to one another in the joint that
-    // carries them both. Rigid, so this is the same at every pose — which
-    // is the whole claim.
-    rigging
-        .posture(&Pose::REST)
-        .expect("a real posture")
-        .resolve(Resolved::REST, &mut frames);
-    let seam = |parent: usize, child: usize, frames: &super::Frames| {
-        let above = carried(&rig.parts()[parent], frames);
-        let below = carried(&rig.parts()[child], frames);
-        let (end, start) = (
-            above.last().expect("a part has rings").at,
-            below.first().expect("a part has rings").at,
-        );
-        let joint = rig.parts()[parent].end().expect("a spanning part");
-        let basis = frames.get(joint).expect("a resolved joint").basis;
-        (basis.unapply(end.plus(start.scaled(-1.0))), end, start)
-    };
-    let rest: alloc::vec::Vec<Body> = meeting
-        .iter()
-        .map(|(parent, child)| seam(*parent, *child, &frames).0)
-        .collect();
-
-    let mut worst = 0.0;
-    let mut apart = 0.0;
-    for turn in 0..8u16 {
-        let facing = Facing(turn * 0x2000);
-        for step in 0..6u32 {
-            let swing = f64::from(step) / 5.0;
+        let rigging = humanoid::rigging(&rig).expect("the humanoid rigging");
+        let mut frames = super::Frames::new();
+        for step in 0..4u32 {
+            let swing = f64::from(step) / 3.0;
             let mut pose = Pose::REST;
             for side in Side::BOTH {
                 pose.set(Param::HipSwing(side), swing * 0.8).expect("real");
                 pose.set(Param::KneeBend(side), swing).expect("real");
                 pose.set(Param::ShoulderSwing(side), -swing).expect("real");
                 pose.set(Param::ElbowBend(side), swing).expect("real");
+                pose.set(Param::WristAngle(side), swing).expect("real");
             }
-            rigging
-                .posture(&pose)
-                .expect("a real posture")
-                .resolve(Resolved::REST, &mut frames);
-
-            for (index, (parent, child)) in meeting.iter().enumerate() {
-                let (offset, end, start) = seam(*parent, *child, &frames);
-                let drift = offset.plus(rest[index].scaled(-1.0)).length();
-                worst = mathf::fmax(worst, drift);
-                let here = project(Heading::of(facing), end);
-                let there = project(Heading::of(facing), start);
-                apart = mathf::fmax(apart, mathf::hypot(here.dx - there.dx, here.dy - there.dy));
+            pose.set(Param::SpineBend, swing * 0.8).expect("real");
+            pose.set(Param::SpineTwist, -swing * 0.6).expect("real");
+            let posture = rigging.posture(&pose).expect("a real posture");
+            posture.resolve(Resolved::REST, &mut frames);
+            for (above, below) in meeting() {
+                let last = *carried(&rig, above, &frames).last().expect("rings");
+                let first = *carried(&rig, below, &frames).first().expect("rings");
+                for (one, other) in [
+                    (last.at, first.at),
+                    (last.wide, first.wide),
+                    (last.deep, first.deep),
+                ] {
+                    let apart = one.plus(other.scaled(-1.0)).length();
+                    assert!(apart < SLACK, "{identity:?} swung {swing}: {apart} apart");
+                }
             }
         }
     }
-    // A ten-thousandth of a figure-local unit on a hundred-tall figure:
-    // rounding, not motion.
-    assert!(worst < 1e-4, "a joined seam drifted {worst} between poses");
-    // And they are drawn in contact rather than merely linked: the widest
-    // ring either surface carries is under five units, so a separation the
-    // size of the figure's own limbs would be the gap the mesh replaced.
-    assert!(
-        apart < 5.0,
-        "two surfaces that meet at a joint drew {apart} apart"
-    );
+    assert!(tipped > 0, "no build has a tail with a tip");
+}
+
+/// Two surfaces that meet run along what both show of the ring they share by the very same
+/// points, in every build there is and however it is bent and seen: each of its own, and the
+/// other's between them.
+#[test]
+fn surfaces_that_meet_run_along_their_ring_by_the_same_points() {
+    use crate::humanoid;
+    use crate::pose::{Param, Pose};
+    use crate::socket::Side as Limb;
+    use crate::species::Species;
+
+    let mut bent = Pose::REST;
+    for (param, turned) in [
+        (Param::SpineBend, 0.7),
+        (Param::SpineTwist, -0.5),
+        (Param::ElbowBend(Limb::Left), 1.0),
+        (Param::ElbowBend(Limb::Right), 0.5),
+        (Param::KneeBend(Limb::Left), 0.9),
+        (Param::KneeBend(Limb::Right), 0.4),
+        (Param::WristAngle(Limb::Right), 0.8),
+    ] {
+        bent.set(param, turned).expect("a real bend");
+    }
+    let mut out = Placement::new();
+    let (mut seams, mut between) = (0, 0);
+    for identity in Species::ALL.into_iter().flat_map(crate::testing::corners) {
+        let rig = humanoid::rig(&identity).expect("a corner of the build space builds");
+        let rigging = humanoid::rigging(&rig).expect("the humanoid rigging");
+        for (pose, turn) in [Pose::REST, bent]
+            .iter()
+            .flat_map(|pose| (0..8u16).map(move |turn| (pose, turn)))
+        {
+            let posture = rigging.posture(pose).expect("a real posture");
+            let seen = stance(Facing(turn * 0x2000 + 0x0700), 1.0, (0.0, 0.0));
+            posture.place(&seen, &[], &mut out).expect("places");
+            let pairs = out
+                .sides()
+                .flat_map(|side| side.meets().map(move |(other, end)| (side, other, end)));
+            for (side, other, end) in pairs {
+                let round = |side: super::Side<'_>, end| {
+                    let mut round: alloc::vec::Vec<_> = side.across(end).collect();
+                    round.dedup();
+                    round
+                };
+                let (one, two) = (round(side, end), round(other, 1 - end));
+                // One of the two begins where the other has already come to.
+                let begins = |later: (i32, i32), round: &[(i32, i32)]| {
+                    round.iter().position(|at| *at == later)
+                };
+                let (early, late) = if let Some(at) = begins(two[0], &one) {
+                    (&one[at..], &two[..])
+                } else {
+                    let at = begins(one[0], &two).expect("they share a ring");
+                    (&two[at..], &one[..])
+                };
+                let shared = early.len().min(late.len());
+                assert_eq!(
+                    early[..shared],
+                    late[..shared],
+                    "{identity:?} turned {turn}"
+                );
+                assert!(
+                    early.len() == shared || late.len() == shared,
+                    "one runs on past the other"
+                );
+                seams += 1;
+                between += usize::from(shared > EDGES);
+            }
+        }
+    }
+    assert!(seams > 10_000, "{seams} seams are little to go by");
+    assert!(between > 1_000, "{between} rings have both sides' points");
+}
+
+/// A part meets only what ends where it begins: one reaching past the joint the next hangs
+/// from, or stopping short of it, overlaps that or leaves it, and is cut for neither.
+#[test]
+fn a_part_meets_only_what_ends_where_it_begins() {
+    const LOWER: [Ring; 2] = [
+        Ring::new(Body::ORIGIN, 2.0, 2.0),
+        Ring::new(Body::new(0.0, 0.0, -9.0), 2.0, 2.0),
+    ];
+    const TO: [Ring; 2] = [
+        Ring::new(Body::ORIGIN, 3.0, 3.0),
+        Ring::new(Body::new(0.0, 0.0, -10.0), 3.0, 3.0).bound(1.0),
+    ];
+    const PAST: [Ring; 2] = [
+        Ring::new(Body::ORIGIN, 3.0, 3.0),
+        Ring::new(Body::new(0.0, 0.0, -11.5), 3.0, 3.0).bound(1.0),
+    ];
+    const LOOSE: [Ring; 2] = [
+        Ring::new(Body::ORIGIN, 3.0, 3.0),
+        Ring::new(Body::new(0.0, 0.0, -10.0), 3.0, 3.0).bound(0.9),
+    ];
+    for (upper, meets) in [(&TO, true), (&PAST, false), (&LOOSE, false)] {
+        let rig = Rig::new(
+            &joints(),
+            &[
+                part(CHILD, Body::ORIGIN, &LOWER),
+                part(ROOT, Body::ORIGIN, upper).spanning(CHILD),
+            ],
+            &[],
+            TINTS,
+        )
+        .expect("a rig");
+        let [lower, upper] = rig.parts() else {
+            panic!("two parts");
+        };
+        let found = (lower.above.map(core::num::NonZeroU8::get), upper.below);
+        assert_eq!(
+            found,
+            if meets {
+                (Some(2), true)
+            } else {
+                (None, false)
+            }
+        );
+        assert!(upper.above.is_none() && !lower.below);
+    }
+    // Two that begin where one ends: the first meets it, and the other lies over that.
+    let rig = Rig::new(
+        &joints(),
+        &[
+            part(ROOT, Body::ORIGIN, &TO).spanning(CHILD),
+            part(CHILD, Body::ORIGIN, &LOWER),
+            part(CHILD, Body::ORIGIN, &LOWER),
+        ],
+        &[],
+        TINTS,
+    )
+    .expect("a rig");
+    let above = rig
+        .parts()
+        .iter()
+        .map(|part| part.above.map(core::num::NonZeroU8::get));
+    assert!(above.eq([None, Some(1), None]));
 }
 
 /// A tall surface and a cap over its crown, the way hair lies on a skull.

@@ -676,9 +676,9 @@ the two bitstreams, and neither codec knows the container or the other.
 
 **The shared transform.** Vorbis's MDCT spans 64 to 8192 points and CELT's
 the multiples of 2, 3 and 5 its frame sizes make, so a direct form is out of
-the question for either: one mixed-radix FFT (radices 2, 3, 4 and 5) and the
-MDCT and DCT over it serve both, and arrive with Vorbis. MPEG audio's
-filterbanks — the synthesis's 32-point matrixing and Layer III's 36- and
+the question for either: one mixed-radix FFT (`lib/fourier`'s, of radices 2, 3, 4
+and 5) and the MDCT and DCT over it serve both, and arrive with Vorbis. MPEG
+audio's filterbanks — the synthesis's 32-point matrixing and Layer III's 36- and
 12-point IMDCTs — are direct forms until then, a small fraction of a core but
 not the efficient form, and move onto the shared transform in the same
 change: its 9-point FFT for the IMDCT and its 16-point for the matrixing,

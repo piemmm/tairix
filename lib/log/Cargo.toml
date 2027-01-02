@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# What tests of records read them back through. It allocates, which nothing else here does.
+test-support = []
+
 [dependencies]
 # hash-chained audit log. SHA-256 comes from the audited wrapper in
 # `lib/crypto` (no hand-rolled cryptography);

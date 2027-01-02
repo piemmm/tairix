@@ -6,9 +6,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// How long QEMU has to answer one command, events between included, before
-/// the run fails loud.
-const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// How long QEMU has to answer one command, events between included, or its VNC
+/// server one request, before the run fails loud.
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 /// One control-monitor connection, past its capabilities negotiation.
 pub(crate) struct Qmp {

@@ -381,6 +381,16 @@ pub(crate) struct Work<B: Backend> {
     _charge: Charge,
 }
 
+impl<B: Backend> Default for Work<B> {
+    fn default() -> Self {
+        Self {
+            ops: Vec::new(),
+            run: Mutex::new(Charge::default()),
+            _charge: Charge::default(),
+        }
+    }
+}
+
 /// Timeline values a job waits for or signals.
 type Points = Vec<(TimelineKey, u64)>;
 
@@ -388,7 +398,8 @@ type Points = Vec<(TimelineKey, u64)>;
 /// signals.
 pub(crate) struct Job<B: Backend> {
     queue: usize,
-    ops: Arc<Work<B>>,
+    /// Its engine's once it is handed over.
+    work: Work<B>,
     waits: Points,
     /// Its own signals, then its queue's fence.
     signals: Points,
@@ -404,7 +415,6 @@ fn job_bytes<B: Backend>(ops: &Vec<Op<B>>, (waits, signals): (&Points, &Points))
     ops.iter()
         .map(Op::held_bytes)
         .chain([
-            shared_bytes::<Work<B>>(),
             fallible::held(ops),
             fallible::held(waits),
             fallible::held(signals),
@@ -463,7 +473,7 @@ pub(crate) struct Dispatch<B: Backend> {
     /// context it was submitted to.
     pub(crate) context: Arc<B::Context>,
     pub(crate) queue: usize,
-    pub(crate) ops: Arc<Work<B>>,
+    pub(crate) work: Work<B>,
     /// How long it may run, in nanoseconds.
     pub(crate) span: u64,
     /// What it borrows of the pool, given back when it is done.
@@ -1524,11 +1534,11 @@ impl<B: Backend> Model<B> {
         let mut charge = self.host_charge(key, bytes)?;
         let job = Job {
             queue: request.queue,
-            ops: crate::shared(Work {
+            work: Work {
                 ops: core::mem::take(resolved),
                 run: Mutex::new(charge.split(run)),
                 _charge: charge,
-            })?,
+            },
             waits,
             signals,
             span: request.span,
@@ -1669,7 +1679,7 @@ impl<B: Backend> Model<B> {
             let Some(&job_key) = queue.jobs.get(queue.dispatched) else {
                 continue;
             };
-            let Some(job) = jobs.get(job_key) else {
+            let Some(job) = jobs.get_mut(job_key) else {
                 continue;
             };
             if !live || !reached(timelines, &job.waits) {
@@ -1692,7 +1702,7 @@ impl<B: Backend> Model<B> {
                 job: id,
                 context: Arc::clone(&context.device),
                 queue: queue_index,
-                ops: Arc::clone(&job.ops),
+                work: core::mem::take(&mut job.work),
                 span: job.span,
                 lease,
             };

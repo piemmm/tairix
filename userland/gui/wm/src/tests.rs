@@ -6965,6 +6965,29 @@ fn the_keyboard_reaches_the_command_controls() {
     ));
 }
 
+/// A control pressed to close its window leaves no window after it with its keys
+/// in its title bar: a program's next window is typed in as it opens.
+#[test]
+fn a_window_opened_after_one_is_closed_from_its_title_bar_is_typed_in() {
+    let (mut c, id) = decorated_compositor();
+    let mut router = InputRouter::new();
+    let control =
+        scan_title(&c, id, |p| matches!(p, FurniturePart::WindowControl(_))).expect("a control");
+    router.handle(moved(control.x, control.y), &mut c, T0);
+    router.handle(press_primary(), &mut c, T0);
+    router.handle(release_primary(), &mut c, T0);
+    assert!(c.remove(id));
+
+    let next = add_client_window(&mut c, Point::new(20, 20), &opaque(240, 150, RED));
+    assert!(c.set_window_frame(next, WindowFrame::new(decorated())));
+    assert!(router.focus(next, &c));
+    let typed = router.handle(key_pressed(Key::Char('a')), &mut c, T0);
+    assert!(
+        matches!(typed, InputResponse::Key { window, .. } if window == next),
+        "{typed:?}"
+    );
+}
+
 #[test]
 fn a_client_press_returns_the_keyboard_to_the_client() {
     let (mut c, id) = decorated_compositor();
@@ -10805,6 +10828,13 @@ fn a_released_window_is_asked_to_present_once_when_it_is_shown() {
         c.pending_redraws().is_empty(),
         "draining must leave the queue empty"
     );
+
+    // One hidden again before it was asked is asked as it is next shown, not while hidden.
+    assert!(c.set_visible(hidden, false) && c.set_visible(hidden, true));
+    assert!(c.set_visible(hidden, false));
+    assert!(c.pending_redraws().is_empty());
+    assert!(c.set_visible(hidden, true));
+    assert_eq!(c.pending_redraws(), alloc::vec![hidden]);
 }
 
 #[test]
@@ -13014,6 +13044,27 @@ fn a_restack_stamps_the_family_it_moved_and_moves_the_stack_generation_on() {
     assert_ne!(with_menu, restacked, "a window joining");
     assert!(c.remove(menu));
     assert_ne!(c.stack_generation(), with_menu, "and one leaving");
+}
+
+#[test]
+fn a_window_shown_or_hidden_moves_the_shown_generation_on() {
+    let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
+    let window = c.add_window(Point::new(0, 0), opaque(20, 20, RED));
+    let menu = c
+        .add_transient_window(window, Point::new(0, 0), opaque(5, 5, BLUE))
+        .expect("a transient of a known window");
+    for (id, visible, moves) in [
+        (window, true, false),
+        (window, false, true),
+        (menu, false, false),
+        (window, true, true),
+        (menu, false, true),
+    ] {
+        let before = c.shown_generation();
+        assert!(c.set_visible(id, visible));
+        assert_eq!(c.shown_generation() != before, moves, "{id:?} {visible}");
+    }
+    assert!(!c.set_visible(WindowId(u64::MAX), true));
 }
 
 #[test]

@@ -7,7 +7,8 @@ the harness that makes "the art is good" a **measured, gated property** instead
 of an opinion.
 
 It is deliberately split across two homes, because exactly one part of it is
-general and the rest is a game's:
+general and the rest is a game's, work on which has stopped
+(`plans/WINTERSUN.md`, User ruling, 2027-01-01):
 
 | Half | Home | Why there |
 |---|---|---|
@@ -203,20 +204,38 @@ exactly, everywhere.
   the surface's end exactly where that joint is; the rings before it take
   the blend, which is what makes the bend smooth. A gated test holds every
   seam rigid across eight headings and six poses.
+- **Mitred, so a joint never opens.** Two parts that meet at a joint are cut
+  there along one mitre, half-way between the frame above it and its own, and
+  widened along the bend as a cut aslant is, by a fifth at most: the one's last
+  ring is the other's first at any bend. Each cut square to itself, the two
+  would part on the outside of every bent elbow and knee.
+- **Joined point for point.** Each surface shows its own half of the ring two
+  share, from wherever that turns away from the eye, so its corners fall between
+  the other's and its strips would run straight where those turn. A strip's end
+  takes the other's corner as its own (`Strip::corners`), and both run along the
+  ring by the same points: no sliver is left between them, by either engine. Where
+  several parts begin at one end, the first is the one joined to it.
 - **Drawn as shaded strips, so a limb reads as round.** The visible half of
   each ring is split into four arcs and each becomes one closed strip down
   the part, filled at the tone its own surface normal takes from the light.
   The tone is rounded to a fixed ladder, so the whole figure stays drawable
   in a small, exactly-known set of colours — which is what lets the harness
   check the palette by equality and count separable regions at all.
+- **Nothing shows through a figure.** Shapes filled in turn that share a pixel
+  each cover part of it, and laid one over the other let some of what is behind
+  them through. So a surface's strips are filled as the one shape they make,
+  each pixel taking each tone by its share of it, and two surfaces that meet lie
+  on a bed: the pixels that lie wholly within the two and the ring they share,
+  looked for only where both reach. No pixel of a figure's own edge is in it.
 - **No new rasteriser and no depth buffer.** A strip is a closed contour
   filled through `lib/raster`'s existing scan converter, and parts are
-  depth-sorted exactly as before. The shipped figure traces 688 outline
-  points against the billboard's 468, so it is not the dearer design.
+  depth-sorted exactly as before. The reference human traces about 1,250
+  outline points, its strips' and its seams', and the richest figure in the grid
+  1,545.
 - **Still no allocator.** A part holds its rings in a fixed array and a
   placement holds its strips in another; nothing on the path allocates.
 - **Placing is a fifth of what a figure costs.** Posing, planting and
-  carrying every ring to the screen costs about 21 µs a figure on one core of
+  carrying every ring to the screen costs about 45 µs a figure on one core of
   the development host (`wintersun/app`'s `tests/budget.rs` prints it), and
   the heading's cosine and sine are worked out once per figure
   (`frame::Heading`) rather than per projected point.
@@ -819,7 +838,8 @@ sliders, windows, the character library — and the preset set are the game's
   within a ten-thousandth, verified by resolving the solved pose rather than
   by trusting the solver's own arithmetic. The terrain correction drops to the
   lowest ground and never lifts; a slope inside the reach leaves the figure
-  square and one past it leans, handed by which foot is higher; ground no leg
+  square and one past it leans, handed by which foot is higher and by thirty
+  degrees at most, however sheer the ground; ground no leg
   can reach is reported as a miss rather than fudged. The height a clip states
   is what lands its planted foot, and a pose tucked into both legs rises with
   its clip rather than sinking by its fold — the flight-phase defect, as its

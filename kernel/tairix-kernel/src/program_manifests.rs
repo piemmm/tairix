@@ -1587,12 +1587,15 @@ mod tests {
         CapabilityId::SYSINFO_HW,
     ];
 
-    // The game `wintersun` (plans/WINTERSUN.md): the windowed application's
-    // pair, plus `CAP_FS_ACCESS` to read the figure preset its bundle ships in
-    // `Resources/` before its window opens.
-    const WINTERSUN_REQUEST: &[CapabilityId] = &[
+    // A window a GPU draws, `wintersun`'s (plans/WINTERSUN.md) and `daymark`'s
+    // (plans/GPU.md): the windowed application's pair, `CAP_GPU` to have a
+    // served GPU draw it, `CAP_LOG_EMIT` to record what draws it, and
+    // `CAP_FS_ACCESS` to read what its own bundle ships.
+    const GPU_DRAWN_REQUEST: &[CapabilityId] = &[
         CapabilityId::CONSOLE_WRITE,
         CapabilityId::FS_ACCESS,
+        CapabilityId::GPU,
+        CapabilityId::LOG_EMIT,
         CapabilityId::SHM,
     ];
 
@@ -1801,6 +1804,7 @@ mod tests {
         ("configure", ProgramKind::Command, CONFIGURE_REQUEST),
         ("cp", ProgramKind::Command, FILE_TOOL_REQUEST),
         ("datetime", ProgramKind::Component, DATETIME_REQUEST),
+        ("daymark", ProgramKind::Application, GPU_DRAWN_REQUEST),
         ("desktop", ProgramKind::Component, DESKTOP_SESSION_REQUEST),
         ("devmgr", ProgramKind::Service, DEVMGR_MANIFEST),
         ("df", ProgramKind::Command, PURE_TOOL_REQUEST),
@@ -1898,7 +1902,7 @@ mod tests {
         ("whoami", ProgramKind::Command, PURE_TOOL_REQUEST),
         ("widgets", ProgramKind::Application, WINDOWED_APP_REQUEST),
         ("wifi", ProgramKind::Command, WIFI_TOOL_REQUEST),
-        ("wintersun", ProgramKind::Application, WINTERSUN_REQUEST),
+        ("wintersun", ProgramKind::Application, GPU_DRAWN_REQUEST),
         ("wland", ProgramKind::Service, tairix_users::WLAND_CEILING),
         ("yes", ProgramKind::Command, PURE_TOOL_REQUEST),
     ];

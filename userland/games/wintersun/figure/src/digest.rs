@@ -73,7 +73,7 @@ use crate::species::Species;
 /// change that moves it changes every figure anybody will ever see, and the
 /// new value is written down deliberately rather than pasted out of a
 /// failure.
-pub const REFERENCE_DIGEST: u64 = 0xB42E_AE46_C6C5_4E2D;
+pub const REFERENCE_DIGEST: u64 = 0xEA92_D22D_A089_7123;
 
 /// The stream the reference grid is folded into.
 pub const REFERENCE_SEED: u64 = 0x5749_4E54_4552_4647;
@@ -182,7 +182,7 @@ pub fn reference() -> Result<u64, FigureError> {
                 .resolve(planted.root(), &mut frames);
             let heading = Heading::of(cell.facing);
             for part in figure.rig().parts() {
-                for hoop in figure.surfaces(part, &frames)? {
+                for hoop in figure.rig().hoops(part, &frames)? {
                     fold_hoop(&mut hasher, heading, hoop);
                 }
             }
@@ -485,12 +485,12 @@ fn fold_hoop(hasher: &mut FastHash, heading: Heading, hoop: Hoop) {
 fn fold_strip(hasher: &mut FastHash, strip: &Strip<'_>) {
     hasher.write(&strip.surface.to_le_bytes());
     fold_usize(hasher, strip.near.len());
-    for side in [strip.near, strip.far] {
-        for (x, y) in side {
-            hasher.write(&x.to_le_bytes());
-            hasher.write(&y.to_le_bytes());
-        }
+    let points = strip.near.iter().chain(strip.far).copied();
+    for (x, y) in points.chain(strip.corners.into_iter().flatten()) {
+        hasher.write(&x.to_le_bytes());
+        hasher.write(&y.to_le_bytes());
     }
+    hasher.write(&strip.corners.map(|corner| u8::from(corner.is_some())));
     hasher.write(&[strip.color.r, strip.color.g, strip.color.b, strip.color.a]);
 }
 

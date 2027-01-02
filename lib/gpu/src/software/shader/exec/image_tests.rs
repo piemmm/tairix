@@ -91,6 +91,8 @@ fn a_projective_coordinate_s_implicit_derivatives_are_of_the_projected_point() {
         coord_num: Num::F32,
         operands: ImageOperands::default(),
         component: Component::Float,
+        halves: false,
+        wanted: 0b1111,
         dst: Reg::varying(9),
     };
     let [row, column] = machine.quad_rates(&image, 0, (2, true));

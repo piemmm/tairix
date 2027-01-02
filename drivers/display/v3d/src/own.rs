@@ -8,6 +8,8 @@
 //! address, so a context only has them written into a carve of its own, where
 //! the GPU reads them alone.
 
+use alloc::vec::Vec;
+
 use tairix_abi::DriverError;
 use tairix_gpu::{
     ColourMask, ColourTarget, CullMode, Error, Format, FrontFace, Multisample, Rasterization,
@@ -17,10 +19,11 @@ use tairix_inline::ArrayVec;
 use tairix_log::Sink;
 use tairix_sandbox::{Launcher, ParserSandbox};
 use tairix_shaders::draws::{Drawn, COVERING, NOTHING, RESOLVE, RESOLVED};
-use tairix_spirv::{Admitted, Module};
+use tairix_spirv::{Admitted, EntryPoint, Module};
 
 use crate::admit::Layout;
 use crate::backend::Core;
+use crate::compile::stored_words;
 use crate::image::{V3dView, ViewWords};
 use crate::moves::Moves;
 use crate::pipeline::{failure, Descriptors, Slots};
@@ -55,8 +58,22 @@ pub(crate) fn compile<L: Launcher, S: Sink>(
     setting: &Setting,
     (bindings, push_bytes): (&[Binding], u32),
 ) -> Result<Program, Error> {
+    let declared = |binding: &Binding| {
+        let mut points = module.entry_points().iter().flat_map(EntryPoint::bindings);
+        points.find(|b| (b.set, b.binding) == (binding.set, binding.number))
+    };
+    let mut stores = Vec::new();
+    stores
+        .try_reserve_exact(bindings.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    stores.extend(
+        bindings
+            .iter()
+            .map(|b| declared(b).map_or(0, |b| stored_words(b.kind))),
+    );
     let layout = Layout {
         bindings,
+        stores: &stores,
         max_workgroup_bytes: 0,
         max_scratch_bytes: 0,
         push_bytes,

@@ -337,20 +337,24 @@ pub enum Uniform {
         normalised: bool,
     },
     /// A lookup's first configuration word: the address of the state record
-    /// `record` of [`Program::records`] holds, and the mask of the four
-    /// channels the lookup returns.
+    /// `record` of [`Program::records`] holds, and the mask of the four words
+    /// the lookup returns: a channel each, or of halves two in the first and
+    /// two in the second.
     Texture {
         /// The record.
         record: u32,
-        /// The channels returned.
-        channels: u8,
+        /// The words returned.
+        words: u8,
     },
     /// A lookup's second configuration word: the address of the sampler state
-    /// record `record` holds, 32-bit returns asked for, the lanes it is made
-    /// for, and whether the bound sampler's coordinates count texels.
+    /// record `record` holds, whether it returns halves or 32-bit channels,
+    /// the lanes it is made for, and whether the bound sampler's coordinates
+    /// count texels.
     Sampler {
         /// The record.
         record: u32,
+        /// Whether it returns each channel as a half float.
+        halves: bool,
         /// Whether it is made for whole quads, not covered lanes alone.
         quads: bool,
     },

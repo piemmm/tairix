@@ -22,6 +22,10 @@ view backends read an admitted module through, and its encoder.
   through `if_then`, `if_else` and `while_loop`, and `finish` answering it
   only as the validator admits it; `GlslStd450` names each extended
   instruction. `lib/shaders`' pinned set is written through it.
+- `write` — stages written as arithmetic, over a `Builder`: values of a kind and
+  a count with Rust's operators, textures, buffers and switches declared by what
+  they hold, and `block!`, one definition of what a draw is pushed for both its
+  Rust and its stage. WinterSun's passes and Daymark's are written in it.
 - `Admitted::new` — the validator: a module refused naming the word at fault
   and the `Rule` broken, or admitted with the capabilities a device must
   support and each `EntryPoint`'s stage, workgroup size, bindings, push

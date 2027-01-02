@@ -55,7 +55,7 @@ log never reads as a test that failed. A measured cold run:
 | Stage | Cost | Shape |
 | --- | --- | --- |
 | `deny` | 1 s | sequential; reads `Cargo.lock`, compiles nothing |
-| static gates (`deps-check`, `cfg-check`, `board-check`, `event-ids`, `driver-exits`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`, `nanos-check`, `help-lint`, `devids`, `unicode`, `spirv`, `shaders`, `c-header`, `font-atlas`, `icons`, `abi-check`, `model-check`, …) | 5 s makespan | concurrent group |
+| static gates (`deps-check`, `cfg-check`, `board-check`, `event-ids`, `driver-exits`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`, `nanos-check`, `help-lint`, `devids`, `unicode`, `spirv`, `shaders`, `surfaces`, `c-header`, `font-atlas`, `icons`, `abi-check`, `model-check`, …) | 5 s makespan | concurrent group |
 | `fmt --check` | 17 s | sequential, streams live |
 | `crypto-constant-time` | 17 s | `lib/crypto` re-run under release |
 | `proptest --once` | 49 s | one iteration, logged seed |
@@ -251,7 +251,8 @@ concurrently as the one `static gates` stage:
 | `devids` | Verifies the PCI, USB and IEEE OUI tables against their vetted snapshots, regenerated in-process |
 | `unicode` | Verifies the Unicode property tables against the pinned UCD snapshot, regenerated in-process |
 | `spirv` | Verifies the SPIR-V grammar tables against the pinned Khronos grammar, regenerated in-process |
-| `shaders` | Builds the pinned shader set from its Rust sources and compares each module with its committed file |
+| `shaders` | Builds the pinned shader sets from their Rust sources and compares each module with its committed file |
+| `surfaces` | Learns the surfaces Daymark's scene is made of from the wallpaper again and compares each with its committed file |
 | `artsheet` | Measures the shipped figure art against its bounds and the committed ledger |
 | `icons` | Redraws the file-type icon masters in-process and compares each with its committed file |
 | `openmicro-roms` | Rebuilds each clean-room ROM image `OpenMicro.app` carries and compares it with its committed file in the crate's `firmware/`, refusing any other image there |

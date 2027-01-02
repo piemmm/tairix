@@ -221,8 +221,8 @@ impl Stretch {
     }
 }
 
-/// One ring after the joints have carried it: where it sits and the two
-/// half-axes its cross-section spans.
+/// One ring after the joints have carried it: where it sits, the two
+/// half-axes its cross-section spans, and how the surface runs through it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Hoop {
     /// Its centre, in the figure's frame.
@@ -231,13 +231,17 @@ pub struct Hoop {
     pub wide: Body,
     /// Its half-axis through the part.
     pub deep: Body,
+    /// The way the surface runs, a unit long and to the same side of the ring as
+    /// `wide` cross `deep`: square to both, but where a mitre cuts it aslant.
+    pub along: Body,
 }
 
 impl Hoop {
     /// The surface point at `angle` round it, and the outward normal there.
     ///
-    /// The normal is the ellipse's own, so a flattened cross-section shades
-    /// as the flattened surface it is rather than as a circle.
+    /// The normal is the surface's own: square to the way it runs and to the
+    /// ring there, so a flattened cross-section shades as the flattened surface
+    /// it is, and one cut aslant as the limb it is cut from.
     #[must_use]
     pub fn surface(self, angle: f64) -> (Body, Body) {
         let (sin, cos) = (mathf::sin(angle), mathf::cos(angle));
@@ -245,23 +249,64 @@ impl Hoop {
             .at
             .plus(self.wide.scaled(cos))
             .plus(self.deep.scaled(sin));
-        // An ellipse's outward normal is the radius divided by the square of
-        // the semi-axis it lies along, which is what makes a flattened
-        // cross-section shade as the flat surface it is.
-        let normal = self
-            .wide
-            .scaled(cos / squared(self.wide))
-            .plus(self.deep.scaled(sin / squared(self.deep)));
-        (at, unit(normal))
+        let round = self.wide.scaled(-sin).plus(self.deep.scaled(cos));
+        (at, unit(round.cross(self.along)))
     }
 }
 
+/// The joint a part's far end is carried by.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Far {
+    /// The frame it is in.
+    pub frame: (Body, Basis),
+    /// Where it sits in the part's own frame at rest, which is what expresses a
+    /// ring's position in the joint's frame without a second authored set of
+    /// numbers.
+    pub rest: (Body, Basis),
+}
+
+/// The last ring of a part, where another begins.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Above {
+    /// The frame that part hangs in.
+    pub basis: Basis,
+    /// Its half-width and half-depth.
+    pub girth: (f64, f64),
+}
+
+/// What a part's two ends meet.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Ends {
+    /// The ring another part ends by where its first is, whose size it takes: a
+    /// build that widens the two apart would leave a step there.
+    pub above: Option<Above>,
+    /// Whether another part begins where its last ring is.
+    pub below: bool,
+    /// The joint its later rings are carried by.
+    pub far: Option<Far>,
+}
+
+impl Ends {
+    /// Those of a part that meets nothing, carried by its own joint alone.
+    pub const FREE: Self = Self {
+        above: None,
+        below: false,
+        far: None,
+    };
+}
+
+/// The most a cross-section widens where a mitre cuts it aslant: past it a joint
+/// bent double would end in a spike.
+const MOST_MITRE: f64 = 1.2;
+
 /// Carry `rings`, scaled by `stretch` and stated in the frame `own` offset by
-/// `at`, through to the figure's frame, skinning each across `own` and `end`.
+/// `at`, through to the figure's frame, skinning each across `own` and the joint
+/// its far end reaches.
 ///
-/// `rest` is where the end joint sits in the part's own frame at rest, which
-/// is what expresses a ring's position in the end joint's frame without a
-/// second authored set of numbers.
+/// A ring two parts meet at is cut along the mitre between them, half-way from
+/// the frame above to the frame below, and is as large as the one above has it: so
+/// the one's last is the other's first however far the joint is bent and whatever
+/// each is scaled by.
 ///
 /// # Errors
 ///
@@ -271,8 +316,7 @@ pub fn carry(
     stretch: Stretch,
     at: Body,
     own: (Body, Basis),
-    end: Option<(Body, Basis)>,
-    rest: Option<(Body, Basis)>,
+    ends: Ends,
 ) -> Result<ArrayVec<Hoop, MAX_RINGS>, FigureError> {
     let mut hoops: ArrayVec<Hoop, MAX_RINGS> = ArrayVec::new();
     let mut centres: ArrayVec<Body, MAX_RINGS> = ArrayVec::new();
@@ -283,15 +327,20 @@ pub fn carry(
             .try_push(stretch.apply(*ring))
             .map_err(|_| FigureError::TooManyParts)?;
     }
+    if let (Some(first), Some(above)) = (scaled.first_mut(), ends.above) {
+        (first.wide, first.deep) = above.girth;
+    }
 
-    // A part with no end joint is carried wholly by its own, whatever its
-    // rings claim.
-    let bent = end.zip(rest);
     for ring in &scaled {
         let local = at.plus(ring.at);
         let here = own.0.plus(own.1.apply(local));
-        let (centre, basis) = match bent {
-            Some(((end_at, end_basis), (rest_at, rest_basis))) if ring.bind > 0.0 => {
+        // A part with no end joint is carried wholly by its own, whatever its
+        // rings claim.
+        let (centre, basis) = match ends.far {
+            Some(Far {
+                frame: (end_at, end_basis),
+                rest: (rest_at, rest_basis),
+            }) if ring.bind > 0.0 => {
                 let in_end = rest_basis.unapply(local.plus(rest_at.scaled(-1.0)));
                 let there = end_at.plus(end_basis.apply(in_end));
                 (
@@ -311,21 +360,52 @@ pub fn carry(
 
     for (index, ring) in scaled.iter().enumerate() {
         let spine = spine(&centres, index, frames[index]);
-        // The wide axis is the body's own side direction taken square to the
-        // spine, so a limb's flattening keeps its anatomical sense however
-        // the joint above it is turned.
-        let side = frames[index].side;
-        let wide = unit(side.plus(spine.scaled(-spine.dot(side))));
-        let deep = unit(spine.cross(wide));
+        let last = index + 1 == scaled.len();
+        let met = match ends.above.filter(|_| index == 0) {
+            Some(above) => Some((above.basis, own.1)),
+            None if last && ends.below => Some((own.1, ends.far.map_or(own.1, |far| far.frame.1))),
+            None => None,
+        };
+        let (wide, deep) = match met {
+            Some((above, below)) => mitred(above, below, spine),
+            None => square(frames[index].side, spine),
+        };
         hoops
             .try_push(Hoop {
                 at: centres[index],
                 wide: wide.scaled(ring.wide),
                 deep: deep.scaled(ring.deep),
+                along: spine,
             })
             .map_err(|_| FigureError::TooManyParts)?;
     }
     Ok(hoops)
+}
+
+/// The two half-axes of a cross-section a unit round and square to `spine`: the wide one the
+/// body's own side direction taken square to it, so a limb's flattening keeps its anatomical
+/// sense however the joint above it is turned.
+fn square(side: Body, spine: Body) -> (Body, Body) {
+    let wide = unit(side.plus(spine.scaled(-spine.dot(side))));
+    (wide, unit(spine.cross(wide)))
+}
+
+/// The two half-axes, of a cross-section a unit round, of the mitre between a part hanging
+/// in `above` and one in `below`, whose surfaces run along `spine`: the same from either,
+/// each as much longer than the unit as the cut crosses the parts aslant along it.
+fn mitred(above: Basis, below: Basis, spine: Body) -> (Body, Body) {
+    let half = blend(above, below, 0.5);
+    let across = if half.up.dot(spine) < 0.0 {
+        half.up.scaled(-1.0)
+    } else {
+        half.up
+    };
+    let aslant = |axis: Body| {
+        let along = above.up.dot(axis);
+        let square = mathf::sqrt(mathf::fmax(0.0, 1.0 - along * along));
+        axis.scaled(1.0 / mathf::fmax(square, 1.0 / MOST_MITRE))
+    };
+    (aslant(half.side), aslant(across.cross(half.side)))
 }
 
 /// Which way the surface runs at ring `index`.
@@ -369,16 +449,6 @@ fn blend(a: Basis, b: Basis, t: f64) -> Basis {
     }
 }
 
-/// A half-axis's squared length, never zero.
-fn squared(axis: Body) -> f64 {
-    let squared = axis.dot(axis);
-    if squared > 0.0 {
-        squared
-    } else {
-        1.0
-    }
-}
-
 /// `direction` as a unit vector, or the up axis where it has no length.
 fn unit(direction: Body) -> Body {
     let length = direction.length();
@@ -389,18 +459,18 @@ fn unit(direction: Body) -> Body {
     }
 }
 
-/// Where the near side of `hoop` begins, for a camera looking along `view`.
+/// Where the near side of `hoop` begins, for a camera `view` leads to.
 ///
-/// The visible half runs a half turn from there. A cross-section is an
-/// ellipse, so the two points where its outward normal is square to the view
-/// are a closed-form arctangent rather than a search.
+/// The visible half runs a half turn from there. It ends where the surface
+/// turns away, which is where the ring is widest across the way the surface runs
+/// as it is seen: of an ellipse a closed-form arctangent rather than a search, and
+/// of one cut aslant the limb's own edges still, whichever way the cut itself
+/// faces.
 #[must_use]
 pub fn near(hoop: Hoop, view: Body) -> f64 {
-    let along = hoop.wide.dot(view) / squared(hoop.wide);
-    let through = hoop.deep.dot(view) / squared(hoop.deep);
-    // The normal leans most toward the camera here, so the near half is the
-    // quarter turn either side of it.
-    mathf::atan2(through, along) - core::f64::consts::FRAC_PI_2
+    let across = hoop.along.cross(view);
+    // The normal leans most toward the camera a quarter turn on.
+    mathf::atan2(-hoop.wide.dot(across), hoop.deep.dot(across)) - core::f64::consts::FRAC_PI_2
 }
 
 /// How far round a ring one shaded strip spans.

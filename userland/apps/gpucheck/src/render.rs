@@ -465,10 +465,7 @@ pub(crate) fn located(
     (class, ty): (StorageClass, Id),
     location: u32,
 ) -> Result<Id, BuildError> {
-    let pointer = b.pointer(class, ty)?;
-    let variable = b.variable(pointer, class)?;
-    b.decorate(variable, Decoration::LOCATION, &[location])?;
-    Ok(variable)
+    b.decorated((class, ty), Decoration::LOCATION, &[location])
 }
 
 /// [`located`], unblended between vertices.
@@ -484,10 +481,7 @@ pub(crate) fn built_in(
     (class, ty): (StorageClass, Id),
     built_in: BuiltIn,
 ) -> Result<Id, BuildError> {
-    let pointer = b.pointer(class, ty)?;
-    let variable = b.variable(pointer, class)?;
-    b.decorate(variable, Decoration::BUILT_IN, &[built_in.0])?;
-    Ok(variable)
+    b.decorated((class, ty), Decoration::BUILT_IN, &[built_in.0])
 }
 
 /// Part `at` of `of`, a vector of `ty`s.

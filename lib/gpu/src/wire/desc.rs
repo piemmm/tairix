@@ -371,6 +371,9 @@ impl Wire for Capability {
     }
 }
 
+/// The most bytes a binding of a layout is described in: one of an image and a sampler.
+pub(crate) const LAYOUT_BINDING_BYTES: usize = 24;
+
 impl Wire for DescriptorType {
     fn put(&self, writer: &mut Writer<'_>) -> Result<(), Error> {
         match *self {

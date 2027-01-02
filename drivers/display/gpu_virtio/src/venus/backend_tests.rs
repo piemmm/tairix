@@ -23,12 +23,12 @@ use tairix_abi::hwtree::HwResource;
 use tairix_abi::{DriverError, Duration64, PAGE_SIZE};
 use tairix_collections::SlotMap;
 use tairix_gpu::{
-    AllocationDesc, BindSet, BindSetEntry, BindSetLayout, BufferDesc, BufferUsage,
-    ComputePipelineDesc, ContextDesc, CopyRegion, Device, Error, Granularity, LayoutBinding, Loss,
-    MemoryProperties, NoThreads, PushConstants, QueueCapabilities, QueueFamily, Resource,
-    SoftwareDesc, Spawn, Submission, DEFAULT_SUBGROUP_SIZE, MAX_UPDATE_BYTES,
+    AddressMode, AllocationDesc, BindSet, BindSetEntry, BindSetLayout, BufferDesc, BufferUsage,
+    ComputePipelineDesc, ContextDesc, CopyRegion, Device, Error, Format, Granularity, ImageUsage,
+    LayoutBinding, Loss, MemoryProperties, NoThreads, PushConstants, QueueCapabilities,
+    QueueFamily, Resource, SamplerDesc, SoftwareDesc, Spawn, Submission, DEFAULT_SUBGROUP_SIZE,
+    MAX_UPDATE_BYTES,
 };
-use tairix_rt::sync::Mutex;
 use tairix_shaders::compose::fill;
 use tairix_spirv::{Admitted, Module, Op, Stage, Stages, Version};
 use tairix_virtio::{MockRegion, Part, SharedMemory};
@@ -37,16 +37,20 @@ use self::host_images::{HostImage, HostTexels, ImageCommand, Mirrored, Reply};
 use super::{
     bind_ids, bring_up, check_counts, device, finish_commands, lose, make_context, payload, ring,
     run_check, stream, submit_and_read, utility, Admits, Area, Channel, ContextState, Making, Then,
-    DEVICE, EXCHANGE_LEN, FEEDBACK, FEEDBACK_SLOTS, FIRST_QUEUE, LONGEST_COMMAND, POOL,
-    RECORDS_CHECK, SHARED_SPEC,
+    VenusContext, VenusDevice, DEVICE, EXCHANGE_LEN, FEEDBACK, FEEDBACK_SLOTS, FIRST_QUEUE,
+    LONGEST_COMMAND, OWN_RING, POOL, RECORDS_CHECK, SHARED_SPEC,
 };
 use crate::three_d::{Blob, Context};
-use crate::venus::desk::{Answer, Desk, Order, Rouse};
+use crate::venus::departures::Departures;
+use crate::venus::desk::{Answer, Desk, End, Order, Rouse, Work};
 use crate::venus::encode::{Encoder, LayoutEntry, SamplerInfo, ViewInfo, Written};
+use crate::venus::region::{Mapped, Region};
 use crate::venus::reply::{
-    chained_members, HostFeatures, HostFormatFeatures, RobustAlignments, CHAINED,
+    chained_members, Few, HostFeatures, HostFormatFeatures, RobustAlignments, CHAINED,
 };
-use crate::venus::testing::{features_reply, lined_limits, properties_reply, Grammar, Still};
+use crate::venus::testing::{
+    features_reply, offered_limits, properties_reply, Grammar, Still, FEW,
+};
 use crate::venus::{
     api_version, descriptor, extension, queue, stage, Command, Structure, API_VERSION,
     BIND_POINT_COMPUTE, BIND_POINT_GRAPHICS, CORE_FEATURES, EXTENSION_NAME_LEN, MAX_MEMORY_HEAPS,
@@ -195,6 +199,8 @@ struct Offered {
     uncubed: Vec<i32>,
     /// Whether its own lines are rectangles, so no pipeline asks for them.
     strict_lines: bool,
+    /// The most memories and samplers a device of it holds at a time.
+    few: Few,
     /// The core features it lacks, by their place.
     lacks: Vec<usize>,
     /// The members of the chained feature structures it lacks: each
@@ -230,6 +236,7 @@ impl Default for Offered {
             copy_engine: None,
             uncubed: Vec::new(),
             strict_lines: true,
+            few: FEW,
             lacks: Vec::new(),
             withheld: Vec::new(),
         }
@@ -457,6 +464,14 @@ enum Misbehaviour {
     /// Maps carried out but answered with what cannot be read, as an answer
     /// without its fence is: the blob may be mapped, and its part is kept.
     DoubtMaps,
+    /// Memories refused as more than the device holds at a time.
+    RefuseMemories,
+    /// Blobs of a context's memory refused for want of host memory.
+    RefuseBlobs,
+    /// Blobs of a context's memory made but answered with what cannot be read.
+    DoubtBlobs,
+    /// Blobs, unmapped, kept though their end was asked for.
+    RefuseBlobEnds,
     /// Pipelines refused for want of host memory.
     RefusePipelines,
     /// Sets refused for want of host memory.
@@ -488,6 +503,7 @@ struct HostState {
     /// How the host departs from a well-behaved one, if it does.
     misbehaves: Misbehaviour,
     unmaps_refused: usize,
+    ends_refused: usize,
     offered: Offered,
     /// What the device was last made with.
     enabled: Option<Enablement>,
@@ -508,23 +524,39 @@ struct HostState {
     paused: bool,
     /// Orders taken while paused.
     held: usize,
-    /// A ring whose submissions are carried out but answered only once it is
-    /// let go, as a device's work runs before its fence is seen to retire.
-    withheld: Option<u8>,
+    /// Orders carried out but answered only once they are let go, as a
+    /// device's work runs before its fence is seen to retire.
+    withheld: Option<Withheld>,
     /// The answers it keeps back.
     kept: usize,
+    /// The contexts submissions of which are among them.
+    kept_of: Vec<Context>,
+    /// Contexts ended over a submission not answered, which the device refuses
+    /// for as long as it is out, and every order behind it waits.
+    ended_over_work: usize,
     /// How many submissions go by before one is refused, unrun, for want of
     /// memory.
     refuse_submit_in: Option<usize>,
-    /// Orders carried out while a thread held the shared memory the display
-    /// end maps parts through.
-    served_while_shared_held: usize,
+    /// Orders carried out while a thread held the region the display end maps
+    /// parts of.
+    served_while_region_held: usize,
+    /// Of each image made for no use but a pass's, as it was let go: whether the
+    /// last rendering instance drawing it had stored it.
+    unkept: Vec<bool>,
+}
+
+/// Orders the host carries out at once and answers only when it is let.
+#[derive(Copy, Clone)]
+enum Withheld {
+    /// What is submitted on this ring.
+    Ring(u8),
+    Unmaps,
 }
 
 /// The host: its device, its renderer, and the region its blobs map into.
 struct Host {
-    region: Arc<MockRegion>,
-    shared: Arc<Mutex<SharedMemory>>,
+    memory: Arc<MockRegion>,
+    region: Arc<Region>,
     state: StdMutex<HostState>,
     /// Told each time an order has been carried out.
     changed: StdCondvar,
@@ -538,16 +570,28 @@ impl Host {
     fn serve(
         &self,
         desk: &Desk<Then>,
-        held: &mut VecDeque<(u64, Order)>,
+        held: &mut VecDeque<(u64, Work)>,
         kept: &mut VecDeque<(u64, Answer)>,
     ) {
-        while let Some((tag, order)) = held.pop_front() {
+        while let Some((tag, work)) = held.pop_front() {
             let withheld = self.state.lock().expect("unpoisoned").withheld;
-            let keep = matches!(order, Order::Submit { ring, .. } if Some(ring) == withheld);
-            let answer = self.carry_out(order);
+            let keep = match (&work, withheld) {
+                (Work::Order(Order::Submit { ring, .. }), Some(Withheld::Ring(kept))) => {
+                    *ring == kept
+                }
+                (Work::End(End::Mapping(_)), Some(Withheld::Unmaps)) => true,
+                _ => false,
+            };
+            let of = match &work {
+                Work::Order(Order::Submit { context, .. }) if keep => Some(*context),
+                _ => None,
+            };
+            let answer = self.carry_out(work);
             if keep {
                 kept.push_back((tag, answer));
-                self.state.lock().expect("unpoisoned").kept = kept.len();
+                let mut state = self.state.lock().expect("unpoisoned");
+                state.kept = kept.len();
+                state.kept_of.extend(of);
             } else {
                 desk.answer(tag, answer);
             }
@@ -556,6 +600,7 @@ impl Host {
         let mut state = self.state.lock().expect("unpoisoned");
         if state.withheld.is_none() {
             state.kept = 0;
+            state.kept_of.clear();
             drop(state);
             while let Some((tag, answer)) = kept.pop_front() {
                 desk.answer(tag, answer);
@@ -563,10 +608,37 @@ impl Host {
         }
     }
 
-    fn carry_out(&self, order: Order) -> Answer {
-        let shared_held = self.shared.try_lock().is_none();
+    fn carry_out(&self, work: Work) -> Answer {
+        let region_held = self.region.is_held();
         let mut state = self.state.lock().expect("unpoisoned");
-        state.served_while_shared_held += usize::from(shared_held);
+        state.served_while_region_held += usize::from(region_held);
+        match work {
+            Work::Order(order) => self.carry_out_order(&mut state, order),
+            Work::End(End::Context(context)) => {
+                state.ended_over_work += usize::from(state.kept_of.contains(&context));
+                match state.contexts.remove(context) {
+                    Some(_) => Answer::Done,
+                    None => Answer::Refused(tairix_abi::DriverError::NotFound, None),
+                }
+            }
+            Work::End(End::Blob(_)) if state.misbehaves == Misbehaviour::RefuseBlobEnds => {
+                state.ends_refused += 1;
+                Answer::Refused(tairix_abi::DriverError::DeviceFault, None)
+            }
+            Work::End(End::Blob(blob)) => match state.blobs.get(blob) {
+                Some(held) if held.at.is_none() => {
+                    state.blobs.remove(blob);
+                    Answer::Done
+                }
+                _ => Answer::Refused(tairix_abi::DriverError::AlreadyExists, None),
+            },
+            Work::End(End::Mapping(Mapped { blob, part, .. })) => {
+                self.unmap(&mut state, blob, part)
+            }
+        }
+    }
+
+    fn carry_out_order(&self, state: &mut HostState, order: Order) -> Answer {
         match order {
             Order::MakeContext => {
                 let context = HostContext {
@@ -580,10 +652,6 @@ impl Host {
                 };
                 Answer::Context(state.contexts.try_insert(context).expect("room"))
             }
-            Order::EndContext(context) => match state.contexts.remove(context) {
-                Some(_) => Answer::Done,
-                None => Answer::Refused(tairix_abi::DriverError::NotFound, None),
-            },
             Order::MakeBlob(context, spec) => {
                 let fits = spec.blob_id == 0
                     || state.contexts.get(context).is_some_and(|host| {
@@ -593,6 +661,10 @@ impl Host {
                 if !fits {
                     return Answer::Refused(tairix_abi::DriverError::OutOfRange, None);
                 }
+                let exports = spec.blob_id != 0;
+                if exports && state.misbehaves == Misbehaviour::RefuseBlobs {
+                    return Answer::Refused(tairix_abi::DriverError::OutOfMemory, None);
+                }
                 let blob = HostBlob {
                     context,
                     blob_id: spec.blob_id,
@@ -600,17 +672,13 @@ impl Host {
                     at: None,
                     own: vec![0; usize::try_from(spec.size).expect("small")],
                 };
-                Answer::Blob(state.blobs.try_insert(blob).expect("room"))
-            }
-            Order::EndBlob(blob) => match state.blobs.get(blob) {
-                Some(held) if held.at.is_none() => {
-                    state.blobs.remove(blob);
-                    Answer::Done
+                let blob = state.blobs.try_insert(blob).expect("room");
+                if exports && state.misbehaves == Misbehaviour::DoubtBlobs {
+                    return Answer::Refused(tairix_abi::DriverError::DeviceFault, None);
                 }
-                _ => Answer::Refused(tairix_abi::DriverError::Busy, None),
-            },
-            Order::MapBlob(blob, part) => self.map(&mut state, blob, part),
-            Order::UnmapBlob(blob, part) => self.unmap(&mut state, blob, part),
+                Answer::Blob(blob)
+            }
+            Order::MapBlob(blob, part) => self.map(state, blob, part),
             Order::Submit {
                 context, payload, ..
             } => {
@@ -627,7 +695,7 @@ impl Host {
                     None => {}
                 }
                 if state.misbehaves != Misbehaviour::IgnoreWork {
-                    self.run_payload(&mut state, context, &payload);
+                    self.run_payload(state, context, &payload);
                 }
                 Answer::Done
             }
@@ -640,7 +708,7 @@ impl Host {
         let Some(bytes) = Self::blob_bytes(state, blob) else {
             return Answer::Refused(tairix_abi::DriverError::NotFound, Some(part));
         };
-        self.region
+        self.memory
             .write(usize::try_from(at).expect("small"), &bytes)
             .expect("in the region");
         if let Some(held) = state.blobs.get_mut(blob) {
@@ -650,20 +718,14 @@ impl Host {
             return Answer::Refused(tairix_abi::DriverError::DeviceFault, None);
         }
         let _ = self
-            .shared
-            .lock()
-            .map(&mut part, self.region.as_ref(), RegionCaching::WriteBack);
+            .region
+            .map(&mut part, self.memory.as_ref(), RegionCaching::WriteBack);
         Answer::Mapped(part)
     }
 
     /// Unmap `blob` from `part`, the driver's window first.
     fn unmap(&self, state: &mut HostState, blob: Blob, mut part: Part) -> Answer {
-        if self
-            .shared
-            .lock()
-            .unmap(&mut part, self.region.as_ref())
-            .is_err()
-        {
+        if self.region.unmap(&mut part, self.memory.as_ref()).is_err() {
             return Answer::Refused(tairix_abi::DriverError::DeviceFault, Some(part));
         }
         if state.misbehaves == Misbehaviour::RefuseUnmaps {
@@ -678,7 +740,7 @@ impl Host {
             return Answer::Refused(tairix_abi::DriverError::NotFound, Some(part));
         };
         let mut bytes = vec![0; usize::try_from(size).expect("small")];
-        self.region
+        self.memory
             .read(usize::try_from(at).expect("small"), &mut bytes)
             .expect("in the region");
         Self::put_blob_bytes(state, blob, bytes);
@@ -735,7 +797,7 @@ impl Host {
 
     fn read_memory(&self, state: &HostState, context: Context, id: u64, at: u64, out: &mut [u8]) {
         if let Some(base) = Self::mapped_at(state, context, id) {
-            self.region
+            self.memory
                 .read(usize::try_from(base + at).expect("small"), out)
                 .expect("in the region");
         } else if let Some(Object::Memory { bytes }) = state
@@ -750,7 +812,7 @@ impl Host {
 
     fn write_memory(&self, state: &mut HostState, context: Context, id: u64, at: u64, data: &[u8]) {
         if let Some(base) = Self::mapped_at(state, context, id) {
-            self.region
+            self.memory
                 .write(usize::try_from(base + at).expect("small"), data)
                 .expect("in the region");
         } else if let Some(Object::Memory { bytes }) = state
@@ -832,7 +894,7 @@ impl Host {
         (offset.checked_add(size)? <= held.size).then_some(())?;
         let at = held.at?;
         let mut bytes = vec![0; usize::try_from(size).ok()?];
-        self.region
+        self.memory
             .read(usize::try_from(at + offset).ok()?, &mut bytes)
             .ok()?;
         Some(bytes)
@@ -850,7 +912,7 @@ impl Host {
         let held = Self::resource(state, context, resource)?;
         (base.checked_add(size)? <= held.size).then_some(())?;
         let mapped = held.at?;
-        self.region
+        self.memory
             .write(usize::try_from(mapped + base + at).ok()?, reply)
             .ok()
     }
@@ -871,8 +933,18 @@ impl Host {
     }
 
     fn insert(state: &mut HostState, context: Context, id: u64, object: Object) -> Option<()> {
+        let few = state.offered.few;
         let host = state.contexts.get_mut(context)?;
         (id != 0 && !host.objects.contains_key(&id)).then_some(())?;
+        // Vulkan has its user keep to what a device holds at a time.
+        let most = match &object {
+            Object::Memory { .. } => few.memories,
+            Object::Sampler(_) => few.samplers,
+            _ => u32::MAX,
+        };
+        let alike =
+            |held: &&Object| core::mem::discriminant(*held) == core::mem::discriminant(&object);
+        (host.objects.values().filter(alike).count() < most as usize).then_some(())?;
         host.objects.insert(id, object);
         Some(())
     }
@@ -908,12 +980,13 @@ impl Host {
     }
 
     fn made(command: Command, id: u64) -> Vec<u8> {
-        Grammar::default()
-            .i32(command as i32)
-            .i32(0)
-            .u64(1)
-            .u64(id)
-            .0
+        Self::making(command as i32, 0, id)
+    }
+
+    /// The reply to `command` making one object, `id`, or refusing to as
+    /// `result` says.
+    fn making(command: i32, result: i32, id: u64) -> Vec<u8> {
+        Grammar::default().i32(command).i32(result).u64(1).u64(id).0
     }
 
     #[allow(
@@ -1000,10 +1073,10 @@ impl Host {
                     }
                     _ => return None,
                 };
-                let strict = state.offered.strict_lines;
+                let (strict, few) = (state.offered.strict_lines, state.offered.few);
                 Some(
                     properties_reply(robust, state.offered.api_version, |grammar| {
-                        lined_limits(grammar, strict)
+                        offered_limits(grammar, strict, few)
                     })
                     .0,
                 )
@@ -1305,10 +1378,13 @@ impl Host {
                 words.is(0)?;
                 words.is(1)?;
                 let id = words.u64()?;
-                // What the host held before: the backend zeroes it.
-                let bytes = vec![0xa5; usize::try_from(size).ok()?];
-                Self::insert(state, context, id, Object::Memory { bytes })?;
-                Some(Self::made(Command::AllocateMemory, id))
+                let refused = state.misbehaves == Misbehaviour::RefuseMemories;
+                if !refused {
+                    // What the host held before: the backend zeroes it.
+                    let bytes = vec![0xa5; usize::try_from(size).ok()?];
+                    Self::insert(state, context, id, Object::Memory { bytes })?;
+                }
+                Some(Self::making(command, if refused { -10 } else { 0 }, id))
             }
             c if c == Command::BindBufferMemory2 as i32 => {
                 Self::has(state, context, words.u64()?)?;
@@ -1585,14 +1661,7 @@ impl Host {
                 if !refused {
                     Self::insert(state, context, id, Object::Pipeline(program))?;
                 }
-                Some(
-                    Grammar::default()
-                        .i32(command)
-                        .i32(if refused { -1 } else { 0 })
-                        .u64(1)
-                        .u64(id)
-                        .0,
-                )
+                Some(Self::making(command, if refused { -1 } else { 0 }, id))
             }
             c if c == Command::CreateDescriptorPool as i32 => {
                 Self::has(state, context, words.u64()?)?;
@@ -1652,14 +1721,7 @@ impl Host {
                         },
                     )?;
                 }
-                Some(
-                    Grammar::default()
-                        .i32(command)
-                        .i32(if refused { -1 } else { 0 })
-                        .u64(1)
-                        .u64(set)
-                        .0,
-                )
+                Some(Self::making(command, if refused { -1 } else { 0 }, set))
             }
             c if c == Command::UpdateDescriptorSets as i32 => {
                 Self::has(state, context, words.u64()?)?;
@@ -1799,14 +1861,7 @@ impl Host {
                 if !refused {
                     Self::insert(state, context, id, Object::Graphics(graphics))?;
                 }
-                Some(
-                    Grammar::default()
-                        .i32(command)
-                        .i32(if refused { -1 } else { 0 })
-                        .u64(1)
-                        .u64(id)
-                        .0,
-                )
+                Some(Self::making(command, if refused { -1 } else { 0 }, id))
             }
             c if c == Command::CmdBeginRendering as i32 => {
                 let id = words.u64()?;
@@ -2638,8 +2693,8 @@ impl Rig {
         })
         .expect("the reference");
         let host = Arc::new(Host {
-            region: Arc::new(MockRegion::new(REGION_BYTES)),
-            shared: Arc::new(Mutex::new(SharedMemory::new(whole).expect("a region"))),
+            memory: Arc::new(MockRegion::new(REGION_BYTES)),
+            region: Arc::new(Region::new(SharedMemory::new(whole).expect("a region"))),
             state: StdMutex::new(HostState::default()),
             changed: StdCondvar::new(),
             reference,
@@ -2716,7 +2771,7 @@ impl Rig {
     fn try_device(&self) -> Result<Device, DriverError> {
         device(
             Arc::clone(&self.desk),
-            Arc::clone(&self.host.shared),
+            Arc::clone(&self.host.region),
             &self.threads,
             Arc::new(Still),
         )
@@ -2738,14 +2793,18 @@ impl Rig {
     }
 
     /// Carry out what is submitted on `ring` but answer it only once
-    /// [`Self::let_ring_go`].
+    /// [`Self::let_go`].
     fn withhold(&self, ring: u8) {
-        self.host.state.lock().expect("unpoisoned").withheld = Some(ring);
+        self.withhold_all(Withheld::Ring(ring));
     }
 
-    /// Give the answers the withheld ring kept back, in order, and keep none
-    /// back again.
-    fn let_ring_go(&self) {
+    /// Carry out every one of `orders` but answer none until [`Self::let_go`].
+    fn withhold_all(&self, orders: Withheld) {
+        self.host.state.lock().expect("unpoisoned").withheld = Some(orders);
+    }
+
+    /// Give the answers kept back, in order, and keep none back again.
+    fn let_go(&self) {
         self.host.state.lock().expect("unpoisoned").withheld = None;
         self.rouse();
     }
@@ -2906,15 +2965,18 @@ fn goes_on(kept: &tairix_gpu::Context) {
 fn let_go(host: &Host) {
     let state = host.state.lock().expect("unpoisoned");
     assert_eq!(state.contexts.iter().count(), 0, "every context ended");
+    assert_eq!(
+        state.ended_over_work, 0,
+        "none while the device had work of its"
+    );
     assert_eq!(state.blobs.iter().count(), 0, "every blob ended");
     assert!(
         !state.reached.contains(Unsent::FREED_EXPORTED),
         "no memory freed while a blob made it the device's"
     );
-    assert_eq!(host.region.mapped(), 0, "no part left mapped");
+    assert_eq!(host.memory.mapped(), 0, "no part left mapped");
     assert_eq!(
-        host.shared
-            .lock()
+        host.region
             .reserve(REGION_BYTES as u64)
             .map(|part| part.size())
             .ok(),
@@ -3674,6 +3736,30 @@ fn a_job_whose_number_never_lands_loses_its_context_alone() {
     let_go(&rig.finish());
 }
 
+/// Regression: the program was told that its context was lost, and the driver kept the
+/// context, and whatever the host had made for it, until the program let it go.
+#[test]
+fn an_allocation_the_device_faults_on_loses_its_context() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let (faulted, other) = (context(&device), context(&device));
+    rig.misbehave(Misbehaviour::RefuseSubmits);
+    let asked = faulted.allocate(&AllocationDesc {
+        size: 4096,
+        memory_type: 1,
+    });
+    rig.misbehave(Misbehaviour::Nothing);
+    assert!(
+        matches!(asked, Err(Error::Lost(Loss::Fault))),
+        "{:?}",
+        asked.err()
+    );
+    rig.wait_for(|state| state.contexts.iter().count() == 1);
+    goes_on(&other);
+    drop((faulted, other, device));
+    let_go(&rig.finish());
+}
+
 #[test]
 fn a_job_answered_late_keeps_its_slot_while_more_jobs_than_slots_end_on_another_queue() {
     let rig = Rig::new();
@@ -3695,7 +3781,7 @@ fn a_job_answered_late_keeps_its_slot_while_more_jobs_than_slots_end_on_another_
             .and_then(|fence| fence.wait(SECOND))
             .expect("another queue's job ran");
     }
-    rig.let_ring_go();
+    rig.let_go();
     answered_late
         .wait(SECOND)
         .expect("judged by the slot it holds, not one another job took");
@@ -3712,7 +3798,7 @@ fn a_zero_fill_answered_late_holds_its_slot_until_its_number_is_read() {
     let rig = Rig::new();
     let core = super::bring_up(
         Arc::clone(&rig.desk),
-        Arc::clone(&rig.host.shared),
+        Arc::clone(&rig.host.region),
         &rig.threads,
     )
     .expect("the host served");
@@ -3731,12 +3817,81 @@ fn a_zero_fill_answered_late_holds_its_slot_until_its_number_is_read() {
         "no other zero-fill marks or reads the slot before its number is read"
     );
     let next = zero(&second);
-    rig.let_ring_go();
+    rig.let_go();
     late.join()
         .expect("joined")
         .expect("judged by its own number");
     next.join().expect("joined").expect("zeroed in its turn");
     drop((first, second, context, core));
+    let_go(&rig.finish());
+}
+
+/// Memory and images are zeroed behind what the context has running, which may take as long
+/// as its client likes, and nothing else the context asks waits for that. Regression: every
+/// request of it did, each holding a worker of every client's.
+#[test]
+fn a_context_is_asked_for_more_while_a_zero_fill_waits_behind_its_work() {
+    let rig = Rig::new();
+    let core = super::bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.region),
+        &rig.threads,
+    )
+    .expect("the host served");
+    let context = Arc::new(super::make_context(&core).expect("a context").0);
+    let (memory, _) = super::allocate(&context, 0, 4096).expect("device-local memory");
+    rig.withhold(super::ring(0).expect("a ring"));
+    let zeroing = {
+        let (context, buffer) = (Arc::clone(&context), memory.buffer);
+        std::thread::spawn(move || super::zero_device(&context, buffer))
+    };
+    rig.wait_for(|state| state.kept == 1);
+    let (sent, answered) = std::sync::mpsc::channel();
+    let asking = {
+        let context = Arc::clone(&context);
+        // Memory the CPU reaches, which it zeroes itself.
+        std::thread::spawn(move || {
+            let _ = sent.send(super::allocate(&context, 1, 4096).map(drop));
+        })
+    };
+    let made = answered.recv_timeout(std::time::Duration::from_secs(10));
+    rig.let_go();
+    zeroing.join().expect("joined").expect("zeroed");
+    asking.join().expect("joined");
+    assert_eq!(made, Ok(Ok(())), "answered while the queue was withheld");
+    drop((memory, context, core));
+    let_go(&rig.finish());
+}
+
+#[test]
+fn memory_let_go_is_room_on_its_way_back_until_the_device_has_unmapped_it() {
+    let rig = Rig::new();
+    let core = super::bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.region),
+        &rig.threads,
+    )
+    .expect("the host served");
+    let context = Arc::new(super::make_context(&core).expect("a context").0);
+    // Two of them never fit in the region.
+    let most = REGION_BYTES as u64 / 4 * 3;
+    let (first, _) = super::allocate(&context, 1, most).expect("memory");
+    rig.withhold_all(Withheld::Unmaps);
+    drop(first);
+    let region = &rig.host.region;
+    assert_eq!(region.leaving(), 1);
+    let wanting = {
+        let context = Arc::clone(&context);
+        std::thread::spawn(move || super::allocate(&context, 1, most))
+    };
+    while !region.is_waited_for() && !wanting.is_finished() {
+        std::thread::yield_now();
+    }
+    assert!(!wanting.is_finished(), "its room is waited for");
+    rig.let_go();
+    let (second, _) = wanting.join().expect("joined").expect("and had");
+    assert_eq!(region.leaving(), 0);
+    drop((second, context, core));
     let_go(&rig.finish());
 }
 
@@ -3759,11 +3914,26 @@ fn a_blob_the_device_would_not_unmap_keeps_its_part_and_its_memory() {
         !state.reached.contains(Unsent::FREED_EXPORTED),
         "its memory is never freed under it"
     );
-    assert_eq!(host.region.mapped(), 0, "no window left mapped");
+    assert_eq!(host.memory.mapped(), 0, "no window left mapped");
     assert!(
-        host.shared.lock().reserve(REGION_BYTES as u64).is_err(),
+        host.region.reserve(REGION_BYTES as u64).is_err(),
         "the part it may still hold is kept from every other"
     );
+}
+
+#[test]
+fn a_context_ends_though_the_device_would_not_unmap_what_it_kept() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let context = context(&device);
+    drop(buffer(&context, 1, 4096));
+    rig.wait_for(|state| state.blobs.iter().count() == 2);
+    rig.misbehave(Misbehaviour::RefuseUnmaps);
+    drop((context, device));
+    let host = rig.finish();
+    let state = host.state.lock().expect("unpoisoned");
+    assert_eq!(state.unmaps_refused, 2, "its shared and feedback memory");
+    assert_eq!(state.contexts.iter().count(), 0);
 }
 
 #[test]
@@ -3793,6 +3963,8 @@ fn memory_whose_blob_may_be_mapped_is_kept_with_it() {
 fn nothing_joins_the_queue_of_a_context_lost_or_ended() {
     let mut state = ContextState {
         next_id: 1,
+        few: Few::default(),
+        departures: Departures::new(),
         spans: tairix_collections::RangeMap::new(),
         free_commands: Default::default(),
         pending: VecDeque::new(),
@@ -3801,7 +3973,7 @@ fn nothing_joins_the_queue_of_a_context_lost_or_ended() {
         next_seq: 0,
         lost: false,
         ended: false,
-        waiting: None,
+        waiting: [const { None }; 2],
     };
     let jobs: fn(&mut ContextState) -> &mut VecDeque<_> = |state| &mut state.pending;
     let releases: fn(&mut ContextState) -> &mut VecDeque<_> = |state| &mut state.releases;
@@ -3837,6 +4009,430 @@ fn memory_of(context: &tairix_gpu::Context, memory_type: u32, size: u64) -> tair
     context
         .allocate(&AllocationDesc { size, memory_type })
         .expect("memory")
+}
+
+/// A host short of memory for one thing costs the program that thing, and no more.
+#[test]
+fn a_blob_the_host_has_no_memory_for_costs_its_context_nothing_else() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let context = context(&device);
+    let held = host_memories(&rig.host.state.lock().expect("unpoisoned"));
+    rig.misbehave(Misbehaviour::RefuseBlobs);
+    let visible = AllocationDesc {
+        size: 4096,
+        memory_type: 1,
+    };
+    assert!(matches!(
+        context.allocate(&visible),
+        Err(Error::OutOfMemory)
+    ));
+    rig.misbehave(Misbehaviour::Nothing);
+    // Asked after what lets the refused one go, and so answered after it.
+    let more = memory_of(&context, 1, 4096);
+    assert_eq!(
+        host_memories(&rig.host.state.lock().expect("unpoisoned")),
+        held + 1,
+        "nothing is left of the one refused"
+    );
+    goes_on(&context);
+    drop((more, context, device));
+    let_go(&rig.finish());
+}
+
+/// A blob whose making was answered unreadably may be there, naming the memory it
+/// was made of, which is then the host's to let go with the context. Regression:
+/// it was freed under the blob.
+#[test]
+fn memory_a_blob_may_yet_name_is_never_freed_under_it() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let context = context(&device);
+    rig.misbehave(Misbehaviour::DoubtBlobs);
+    let visible = AllocationDesc {
+        size: 4096,
+        memory_type: 1,
+    };
+    assert!(matches!(
+        context.allocate(&visible),
+        Err(Error::Lost(Loss::Fault))
+    ));
+    rig.misbehave(Misbehaviour::Nothing);
+    drop((context, device));
+    let host = rig.finish();
+    let state = host.state.lock().expect("unpoisoned");
+    assert_eq!(state.contexts.iter().count(), 0, "every context ended");
+    assert_eq!(state.blobs.iter().count(), 1, "the one nobody can name");
+    assert!(!state.reached.contains(Unsent::FREED_EXPORTED));
+}
+
+/// Hold every page of the host's region.
+fn region_taken(rig: &Rig) -> Vec<Part> {
+    let mut taken = Vec::new();
+    let mut run = REGION_BYTES as u64;
+    while run >= PAGE_SIZE as u64 {
+        match rig.host.region.reserve(run) {
+            Ok(part) => taken.push(part),
+            Err(_) => run /= 2,
+        }
+    }
+    taken
+}
+
+/// A blob the device would not end names its memory yet, so that is kept, and counted,
+/// whether it was let go or its making given up.
+#[test]
+fn memory_whose_blob_would_not_end_is_kept_and_counted() {
+    let rig = Rig::new();
+    let context = held_to(
+        &rig,
+        Few {
+            memories: 3,
+            samplers: 1,
+        },
+    );
+    let memory = |kind| super::allocate(&context, kind, 4096).map(drop);
+    let held = super::allocate(&context, 1, 4096).expect("room");
+    rig.misbehave(Misbehaviour::RefuseBlobEnds);
+    drop(held);
+    rig.wait_for(|state| state.ends_refused == 1);
+    let taken = region_taken(&rig);
+    assert_eq!(memory(1), Err(DriverError::NoSpace), "its making given up");
+    assert_eq!(
+        memory(0),
+        Err(DriverError::OutOfMemory),
+        "two are there beside its own"
+    );
+    rig.misbehave(Misbehaviour::Nothing);
+    for part in taken {
+        rig.host.region.release(part);
+    }
+    drop(context);
+    let host = rig.finish();
+    let state = host.state.lock().expect("unpoisoned");
+    assert_eq!(state.contexts.iter().count(), 0, "every context ended");
+    assert_eq!(state.blobs.iter().count(), 2, "those it would not end");
+    assert!(!state.reached.contains(Unsent::FREED_EXPORTED));
+}
+
+/// A device of the host's holds only so many memories and samplers at a time, which
+/// Vulkan has its user keep to: a context past that is refused, and has room again
+/// for each it lets go. Regression: it was asked for them all, and lost its context
+/// where the host would not.
+#[test]
+fn a_context_keeps_to_what_its_host_holds_at_a_time() {
+    let rig = Rig::new();
+    rig.offer(|offered| {
+        offered.few = Few {
+            memories: 4,
+            samplers: 3,
+        };
+    });
+    let device = rig.device();
+    let context = context(&device);
+    let memory = |memory_type| {
+        context.allocate(&AllocationDesc {
+            size: 4096,
+            memory_type,
+        })
+    };
+    let sampler = |address| {
+        context.create_sampler(&SamplerDesc {
+            address: [address; 3],
+            ..SamplerDesc::LINEAR
+        })
+    };
+    let full = |refused: Option<Error>| assert_eq!(refused, Some(Error::OutOfMemory));
+    // One of the memories is the context's own, and a sampler that may reach a
+    // border is two.
+    let mut memories: Vec<_> = (0..3).map(|at| memory(at % 2).expect("room")).collect();
+    let plain = sampler(AddressMode::Repeat).expect("room");
+    let bordered = sampler(AddressMode::ClampToBorder).expect("room");
+    for _ in 0..3 {
+        full(memory(0).err());
+        full(memory(1).err());
+        full(sampler(AddressMode::Repeat).err());
+        memories.remove(0);
+        memories.push(memory(0).expect("room for as many as were let go"));
+    }
+    drop(plain);
+    full(sampler(AddressMode::ClampToBorder).err());
+    let plain = sampler(AddressMode::Repeat).expect("room for one again");
+    drop(bordered);
+    let bordered = sampler(AddressMode::ClampToBorder).expect("room for two again");
+    drop(memories);
+    goes_on(&context);
+    drop((plain, bordered, context, device));
+    let_go(&rig.finish());
+}
+
+/// What a host refuses was never made, so as much room is left for more as there
+/// was before it was asked for.
+#[test]
+fn what_its_host_refuses_takes_none_of_a_contexts_room() {
+    let rig = Rig::new();
+    rig.offer(|offered| {
+        offered.few = Few {
+            memories: 3,
+            samplers: 3,
+        };
+    });
+    let device = rig.device();
+    let context = context(&device);
+    let memory = |memory_type| {
+        context.allocate(&AllocationDesc {
+            size: 4096,
+            memory_type,
+        })
+    };
+    let sampler = |address| {
+        context.create_sampler(&SamplerDesc {
+            address: [address; 3],
+            ..SamplerDesc::LINEAR
+        })
+    };
+    rig.misbehave(Misbehaviour::RefuseMemories);
+    for memory_type in [0, 1, 0] {
+        assert_eq!(memory(memory_type).err(), Some(Error::OutOfMemory));
+    }
+    rig.misbehave(Misbehaviour::RefuseIntegerBorders);
+    for _ in 0..3 {
+        let refused = sampler(AddressMode::ClampToBorder).err();
+        assert_eq!(refused, Some(Error::OutOfMemory));
+    }
+    rig.misbehave(Misbehaviour::Nothing);
+    let memories = [0, 1].map(|memory_type| memory(memory_type).expect("the room there was"));
+    let samplers = [AddressMode::ClampToBorder, AddressMode::Repeat]
+        .map(|address| sampler(address).expect("the room there was"));
+    drop((memories, samplers));
+    goes_on(&context);
+    drop((context, device));
+    let_go(&rig.finish());
+}
+
+/// A context of a device whose host holds `few` at a time.
+fn held_to(rig: &Rig, few: Few) -> Arc<VenusContext> {
+    rig.offer(|offered| offered.few = few);
+    let core = bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.region),
+        &rig.threads,
+    )
+    .expect("brought up");
+    Arc::new(make_context(&core).expect("a context").0)
+}
+
+/// A thread asking `context` for what `ask` does, which waits for room by now or
+/// has its answer.
+fn asked<T: Send + 'static>(
+    context: &Arc<VenusContext>,
+    ask: impl FnOnce(&Arc<VenusContext>) -> Result<T, DriverError> + Send + 'static,
+) -> JoinHandle<Result<(), DriverError>> {
+    let asking = Arc::clone(context);
+    let thread = std::thread::spawn(move || ask(&asking).map(drop));
+    while !context.state.lock().departures.are_waited_for() && !thread.is_finished() {
+        std::thread::yield_now();
+    }
+    thread
+}
+
+/// Regression: a memory let go was counted until its blob had been unmapped, and
+/// one asked for meanwhile was refused.
+#[test]
+fn what_is_on_its_way_out_is_waited_for_at_its_hosts_limit() {
+    let rig = Rig::new();
+    let context = held_to(
+        &rig,
+        Few {
+            memories: 2,
+            samplers: 1,
+        },
+    );
+    let memory = super::allocate(&context, 1, 4096).expect("room for one beside its own");
+    rig.withhold_all(Withheld::Unmaps);
+    drop(memory);
+    let wanted = asked(&context, |context| super::allocate(context, 0, 4096));
+    assert!(!wanted.is_finished(), "its blob is yet to be unmapped");
+    rig.let_go();
+    assert_eq!(wanted.join().expect("joined"), Ok(()));
+
+    let plain = |context: &Arc<_>| super::images::make_sampler(context, &SamplerDesc::LINEAR);
+    let sampler = plain(&context).expect("room for one");
+    rig.withhold(OWN_RING);
+    drop(sampler);
+    let wanted = asked(&context, plain);
+    assert!(!wanted.is_finished(), "the device is yet to let it go");
+    rig.let_go();
+    assert_eq!(wanted.join().expect("joined"), Ok(()));
+    drop(context);
+    let_go(&rig.finish());
+}
+
+/// An image on its way out makes no room for a memory, so nobody waits for it.
+#[test]
+fn only_what_its_host_holds_few_of_is_waited_for_at_its_limit() {
+    let rig = Rig::new();
+    let context = held_to(
+        &rig,
+        Few {
+            memories: 1,
+            samplers: 1,
+        },
+    );
+    let desc = image_tests::desc(
+        Format::Rgba8Unorm,
+        (image_tests::extent(4, 4), 1, 1),
+        ImageUsage::SAMPLED,
+    );
+    let image = super::images::make_image(&context, &desc).expect("an image");
+    rig.withhold(OWN_RING);
+    drop(image);
+    assert_eq!(context.count(Few::MEMORY), Err(DriverError::OutOfMemory));
+    rig.let_go();
+    drop(context);
+    let_go(&rig.finish());
+}
+
+#[test]
+fn what_stays_after_all_ends_the_wait_for_it_at_its_hosts_limit() {
+    let rig = Rig::new();
+    let context = held_to(
+        &rig,
+        Few {
+            memories: 2,
+            samplers: 1,
+        },
+    );
+    let memory = super::allocate(&context, 1, 4096).expect("room for one beside its own");
+    rig.misbehave(Misbehaviour::RefuseUnmaps);
+    rig.withhold_all(Withheld::Unmaps);
+    drop(memory);
+    let another = |context: &Arc<_>| super::allocate(context, 0, 4096);
+    let wanted = asked(&context, another);
+    assert!(!wanted.is_finished(), "its blob may yet be unmapped");
+    rig.let_go();
+    assert_eq!(
+        wanted.join().expect("joined"),
+        Err(DriverError::OutOfMemory)
+    );
+    assert_eq!(
+        another(&context).map(drop),
+        Err(DriverError::OutOfMemory),
+        "what stays is counted still"
+    );
+    rig.misbehave(Misbehaviour::Nothing);
+    drop(context);
+    let host = rig.finish();
+    let state = host.state.lock().expect("unpoisoned");
+    assert_eq!(state.contexts.iter().count(), 0, "every context ended");
+}
+
+#[test]
+fn a_contexts_loss_ends_the_wait_for_room_at_its_hosts_limit() {
+    let rig = Rig::new();
+    let context = held_to(
+        &rig,
+        Few {
+            memories: 2,
+            samplers: 1,
+        },
+    );
+    let memory = super::allocate(&context, 1, 4096).expect("room for one beside its own");
+    rig.withhold_all(Withheld::Unmaps);
+    drop(memory);
+    let wanted = asked(&context, |context| super::allocate(context, 0, 4096));
+    assert!(!wanted.is_finished(), "its blob is yet to be unmapped");
+    super::lose(&context);
+    assert_eq!(
+        wanted.join().expect("joined"),
+        Err(DriverError::DeviceOffline)
+    );
+    rig.let_go();
+    drop(context);
+    let_go(&rig.finish());
+}
+
+/// What a context has no memory to name for the host goes with the context, lost
+/// for it, and no other context is.
+#[test]
+fn a_context_that_cannot_name_what_it_lets_go_is_lost_and_lets_it_all_go() {
+    fn loses<T>(rig: &Rig, device: &Device, make: impl FnOnce(&tairix_gpu::Context) -> T) {
+        let context = context(device);
+        let held = make(&context);
+        super::STARVED.set(true);
+        drop(held);
+        super::STARVED.set(false);
+        rig.wait_for(|state| state.contexts.iter().count() == 1);
+        assert_eq!(
+            submit(&context, &context.command_buffer()).err(),
+            Some(Error::Lost(Loss::Fault))
+        );
+    }
+    let rig = Rig::new();
+    let device = rig.device();
+    let kept = context(&device);
+    loses(&rig, &device, |context| buffer(context, 0, 4096));
+    loses(&rig, &device, |context| buffer(context, 1, 4096));
+    loses(&rig, &device, |context| {
+        context
+            .create_sampler(&SamplerDesc::LINEAR)
+            .expect("a sampler")
+    });
+    goes_on(&kept);
+    drop((kept, device));
+    let_go(&rig.finish());
+}
+
+/// Regression: a part that found no memory for its place while the device had
+/// none of the context's was sent by no answer, and who waited for what it let go
+/// waited for good.
+#[test]
+fn a_context_places_what_it_sends_first_in_room_it_was_made_with() {
+    let rig = Rig::new();
+    let context = held_to(&rig, FEW);
+    {
+        let mut state = context.state.lock();
+        assert!(state.spans.is_empty());
+        let room = state.spans.allocated_bytes();
+        let area = super::RELEASES_AT as u64..super::UTILITY_AT as u64;
+        assert!(matches!(
+            state.spans.place(area.clone(), 1, ()),
+            Ok(Some(_))
+        ));
+        state.spans.remove(area.start).expect("placed");
+        assert_eq!(state.spans.allocated_bytes(), room, "and none made for it");
+    }
+    drop(context);
+    let_go(&rig.finish());
+}
+
+/// What a context is charged past what it asks for is what the driver has for it:
+/// the memory it shares with the host, and the places the desk keeps for letting
+/// go all that was made.
+#[test]
+fn a_context_pays_for_its_places_at_the_desk() {
+    let rig = Rig::new();
+    let core = bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.region),
+        &rig.threads,
+    )
+    .expect("brought up");
+    let held = || {
+        let state = rig.host.state.lock().expect("unpoisoned");
+        let blobs: u64 = state.blobs.iter().map(|(_, blob)| blob.size).sum();
+        blobs + rig.desk.kept() as u64 * Desk::<Then>::kept_bytes()
+    };
+    assert_eq!(held(), 0, "the one the device was read in is gone");
+    let (context, charged) = make_context(&core).expect("a context");
+    assert_eq!(charged, held());
+    let context = Arc::new(context);
+    let (memory, past) = super::allocate(&context, 1, 100).expect("memory");
+    assert_eq!(charged + 100 + past, held(), "one with a blob");
+    let (local, past) = super::allocate(&context, 0, 4096).expect("memory");
+    assert_eq!(past, 0, "and one without");
+    drop((memory, local, context, core));
+    let_go(&rig.finish());
 }
 
 #[test]
@@ -3904,8 +4500,12 @@ fn a_free_is_carried_out_while_a_job_waits_for_room_in_the_job_area() {
     };
     assert_eq!(kept, 3, "the fourth job still waits for room");
     assert_eq!(memories, held, "freed, and the next made");
-    assert_eq!(context.memory_used().allocations, used);
-    rig.let_ring_go();
+    assert_eq!(
+        context.memory_used().allocations,
+        used + Desk::<Then>::kept_bytes(),
+        "the next is let go through the desk too"
+    );
+    rig.let_go();
     for fence in fences {
         fence.wait(SECOND).expect("ran");
     }
@@ -3916,12 +4516,21 @@ fn a_free_is_carried_out_while_a_job_waits_for_room_in_the_job_area() {
     let_go(&rig.finish());
 }
 
+/// As many images there never were, to be let go.
+fn images(count: usize) -> super::Letting {
+    let mut letting = super::Letting::of(count).expect("room");
+    for id in (1 << 32..).take(count) {
+        letting.name(Command::DestroyImage, id).expect("named");
+    }
+    letting
+}
+
 #[test]
 fn a_release_is_sent_however_full_the_job_area_is() {
     let rig = Rig::new();
     let core = bring_up(
         Arc::clone(&rig.desk),
-        Arc::clone(&rig.host.shared),
+        Arc::clone(&rig.host.region),
         &rig.threads,
     )
     .expect("brought up");
@@ -3932,15 +4541,78 @@ fn a_release_is_sent_however_full_the_job_area_is() {
         let whole = jobs.end - jobs.start;
         assert!(matches!(state.spans.place(jobs, whole, ()), Ok(Some(_))));
         state.releases.push_back(super::Freeing {
-            commands: vec![0; 64],
+            letting: images(2),
             upkeep: super::Owing::default(),
         });
         super::next_part(&context, &mut state)
     };
     let (_, span, on, then) = sent.expect("sent");
     drop(then);
-    assert!(span.start >= super::RELEASES_AT as u64 && span.end <= super::JOBS_AT as u64);
+    assert!(span.start >= super::RELEASES_AT as u64 && span.end <= super::UTILITY_AT as u64);
     assert_eq!(on, 0, "on the ring answered as it is decoded");
+    drop((context, core));
+    let_go(&rig.finish());
+}
+
+/// What is let go fills its own area and no more of the shared memory: with none of that
+/// left it waits, and never lies where the driver's own work does. Regression: it lay there.
+#[test]
+fn a_release_past_its_area_waits_for_room_in_it() {
+    let rig = Rig::new();
+    let core = bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.region),
+        &rig.threads,
+    )
+    .expect("brought up");
+    let context = Arc::new(make_context(&core).expect("a context").0);
+    let releases = super::RELEASES_AT as u64..super::UTILITY_AT as u64;
+    {
+        let mut state = context.state.lock();
+        let (whole, one) = (images(super::RELEASES_LEN / 32), images(1));
+        assert_eq!(whole.commands.as_bytes().len(), super::RELEASES_LEN);
+        for letting in [whole, one] {
+            state.releases.push_back(super::Freeing {
+                letting,
+                upkeep: super::Owing::default(),
+            });
+        }
+        let (_, span, _, then) = super::next_part(&context, &mut state).expect("sent");
+        assert_eq!(span, releases);
+        assert!(super::next_part(&context, &mut state).is_none());
+        state.spans.remove(span.start);
+        let (_, span, _, next) = super::next_part(&context, &mut state).expect("sent");
+        assert!(releases.contains(&span.start) && span.end <= releases.end);
+        state.spans.remove(span.start);
+        drop(state);
+        drop((then, next));
+    }
+    drop((context, core));
+    let_go(&rig.finish());
+}
+
+/// All a context is asked to make waits while its host is at one thing, so the runtime is
+/// told to count each among what takes long.
+#[test]
+fn what_a_context_makes_waits_its_turn() {
+    let rig = Rig::new();
+    let core = bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.region),
+        &rig.threads,
+    )
+    .expect("brought up");
+    let context = Arc::new(make_context(&core).expect("a context").0);
+    rig.withhold(OWN_RING);
+    let making = {
+        let context = Arc::clone(&context);
+        std::thread::spawn(move || super::allocate(&context, 1, 4096).map(drop))
+    };
+    rig.wait_for(|state| state.kept == 1);
+    assert!(context.exchange.try_lock().is_none());
+    const { assert!(<VenusDevice as tairix_gpu::Hardware>::IN_TURN) };
+    rig.let_go();
+    assert_eq!(making.join().expect("joined"), Ok(()));
     drop((context, core));
     let_go(&rig.finish());
 }
@@ -3985,7 +4657,7 @@ fn a_lost_context_is_held_until_the_host_has_ended_it() {
     let rig = Rig::new();
     let core = bring_up(
         Arc::clone(&rig.desk),
-        Arc::clone(&rig.host.shared),
+        Arc::clone(&rig.host.region),
         &rig.threads,
     )
     .expect("brought up");
@@ -4088,13 +4760,13 @@ fn a_blob_no_part_is_left_for_is_ended_with_the_shared_memory_let_go() {
     let mut taken = Vec::new();
     let mut run = REGION_BYTES as u64;
     while run >= PAGE_SIZE as u64 {
-        match rig.host.shared.lock().reserve(run) {
+        match rig.host.region.reserve(run) {
             Ok(part) => taken.push(part),
             Err(_) => run /= 2,
         }
     }
     {
-        let mut making = Making::new(&rig.desk, &rig.host.shared);
+        let mut making = Making::new(&rig.desk, &rig.host.region).expect("a waiter");
         let context = making.context().expect("a context");
         assert!(making.mapped(context, SHARED_SPEC).is_err());
         assert!(making.let_go(), "every blob ended");
@@ -4104,12 +4776,78 @@ fn a_blob_no_part_is_left_for_is_ended_with_the_shared_memory_let_go() {
         .state
         .lock()
         .expect("unpoisoned")
-        .served_while_shared_held;
+        .served_while_region_held;
     assert_eq!(held, 0, "the display end maps parts through the memory");
     for part in taken {
-        assert!(rig.host.shared.lock().release(part).is_ok());
+        rig.host.region.release(part);
     }
     drop(device);
+    let_go(&rig.finish());
+}
+
+/// What was made is let go with no memory to be had: blobs and contexts in the
+/// places their making left, and what a context can name to nobody with it, lost.
+/// Regression: a context's end and its blobs' were asked for once, refused where
+/// there was none, and the host kept it all for good.
+#[test]
+fn everything_made_is_let_go_with_no_memory_to_be_had() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let (one, other) = (context(&device), context(&device));
+    let held: Vec<_> = (0..3).map(|_| buffer(&one, 1, 4096)).collect();
+    let theirs = buffer(&other, 1, 64);
+    rig.desk.starve();
+    drop((held, one, theirs, other, device));
+    let_go(&rig.finish());
+}
+
+#[test]
+fn a_blob_whose_mapping_cannot_be_asked_for_is_ended_and_its_part_given_back() {
+    let rig = Rig::new();
+    let device = rig.device();
+    {
+        let mut making = Making::new(&rig.desk, &rig.host.region).expect("a waiter");
+        let context = making.context().expect("a context");
+        // Once the blob's making is asked for, before its mapping is.
+        let desk = Arc::clone(&rig.desk);
+        rig.on_rouse(Some(Box::new(move || desk.starve())));
+        rig.desk.begin_turn();
+        let mapped = making.mapped(context, SHARED_SPEC).map(drop);
+        rig.on_rouse(None);
+        assert_eq!(mapped, Err(DriverError::OutOfMemory));
+        assert!(making.let_go(), "every blob ended");
+    }
+    drop(device);
+    let_go(&rig.finish());
+}
+
+/// Memory the CPU does not reach takes none of the region it reaches the device's through,
+/// so a full one refuses only the memory it does reach, of which the host keeps nothing.
+#[test]
+fn memory_the_cpu_does_not_reach_needs_no_room_in_the_region() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let context = context(&device);
+    let taken = region_taken(&rig);
+    let of = |memory_type| {
+        context.allocate(&AllocationDesc {
+            size: PAGE_SIZE as u64,
+            memory_type,
+        })
+    };
+    let own = of(0).expect("the device's own");
+    let held = || host_memories(&rig.host.state.lock().expect("unpoisoned"));
+    let before = held();
+    assert!(matches!(of(1), Err(Error::OutOfMemory)));
+    // Asked after what lets the refused one go, and so answered after it.
+    let more = of(0).expect("more of the device's own");
+    assert_eq!(held(), before + 1, "nothing is left of the one refused");
+    drop((own, more));
+    for part in taken {
+        rig.host.region.release(part);
+    }
+    drop(of(1).expect("there is room again"));
+    drop((context, device));
     let_go(&rig.finish());
 }
 
@@ -4117,8 +4855,11 @@ fn a_blob_no_part_is_left_for_is_ended_with_the_shared_memory_let_go() {
 fn a_refusal_is_answered_as_the_seam_names_its_kind() {
     use crate::venus::backend::device_error;
     assert_eq!(device_error(DriverError::Unsupported), Error::Unsupported);
-    assert_eq!(device_error(DriverError::NotFound), Error::Unsupported);
-    for fault in [DriverError::DeviceFault, DriverError::DeviceOffline] {
+    for fault in [
+        DriverError::DeviceFault,
+        DriverError::DeviceOffline,
+        DriverError::NotFound,
+    ] {
         assert_eq!(device_error(fault), Error::Lost(Loss::Fault));
     }
     for past in [DriverError::OutOfRange, DriverError::LengthOutOfRange] {
@@ -4130,33 +4871,41 @@ fn a_refusal_is_answered_as_the_seam_names_its_kind() {
 }
 
 #[test]
-fn a_waited_exchange_is_released_by_its_context_s_loss_and_a_lost_one_asks_nothing() {
+fn all_that_waits_is_released_by_its_context_s_loss_and_a_lost_one_asks_nothing() {
     let rig = Rig::new();
     let core = bring_up(
         Arc::clone(&rig.desk),
-        Arc::clone(&rig.host.shared),
+        Arc::clone(&rig.host.region),
         &rig.threads,
     )
     .expect("brought up");
     let context = Arc::new(make_context(&core).expect("a context").0);
     // Queue 0's ring answers nothing, as a queue behind a dispatch the host
     // cannot stop.
-    rig.withhold(ring(0).expect("a ring"));
     let (sent, answered) = std::sync::mpsc::channel();
-    let waiting = {
-        let context = Arc::clone(&context);
+    let waits = |ask: fn(&Arc<VenusContext>) -> Result<(), DriverError>| {
+        let (context, sent) = (Arc::clone(&context), sent.clone());
         std::thread::spawn(move || {
-            let _ = sent.send(utility(&context, |_| Ok(())));
+            let _ = sent.send(ask(&context));
         })
     };
+    rig.withhold(ring(0).expect("a ring"));
+    let filling = waits(|context| utility(context, |_| Ok(())));
     rig.wait_for(|state| state.kept == 1);
+    // Nor do the context's own commands, as on a host that has stopped decoding them.
+    rig.withhold(OWN_RING);
+    let asking = waits(|context| super::allocate(context, 1, 4096).map(drop));
+    rig.wait_for(|state| state.kept == 2);
     lose(&context);
-    let released = answered.recv_timeout(std::time::Duration::from_secs(10));
-    rig.let_ring_go();
-    waiting.join().expect("the waiting thread ended");
+    let released = [(); 2].map(|()| answered.recv_timeout(std::time::Duration::from_secs(10)));
+    rig.let_go();
+    for waited in [filling, asking] {
+        waited.join().expect("the waiting thread ended");
+    }
     assert_eq!(
-        released.expect("answered once its context was lost"),
-        Err(DriverError::DeviceOffline)
+        released,
+        [Ok(Err(DriverError::DeviceOffline)); 2],
+        "each is answered once its context is lost"
     );
     let submits = rig.host.state.lock().expect("unpoisoned").submits;
     assert_eq!(
@@ -4174,7 +4923,7 @@ fn an_exchange_is_ordered_under_the_lock_its_context_s_loss_is_marked_under() {
     let rig = Rig::new();
     let core = bring_up(
         Arc::clone(&rig.desk),
-        Arc::clone(&rig.host.shared),
+        Arc::clone(&rig.host.region),
         &rig.threads,
     )
     .expect("brought up");
@@ -4229,12 +4978,12 @@ fn an_exchange_that_cannot_hold_its_replies_sends_nothing() {
     let rig = Rig::new();
     let device = rig.device();
     {
-        let mut making = Making::new(&rig.desk, &rig.host.shared);
+        let mut making = Making::new(&rig.desk, &rig.host.region).expect("a waiter");
         let context = making.context().expect("a context");
         let mapped = making.mapped(context, SHARED_SPEC).expect("mapped");
         let at = Channel {
             desk: &rig.desk,
-            shared: &rig.host.shared,
+            region: &rig.host.region,
             context,
             resource: mapped.blob.resource_id().expect("a resource"),
             area: Area::Owned(mapped),
@@ -4243,7 +4992,7 @@ fn an_exchange_that_cannot_hold_its_replies_sends_nothing() {
         let submits = rig.host.state.lock().expect("unpoisoned").submits;
         let seek = payload(|encoder| encoder.seek_reply_command_stream(0)).expect("a payload");
         assert_eq!(
-            submit_and_read(at, (0, seek), (at.area, 0, usize::MAX)),
+            submit_and_read(at, seek, (at.area, 0, usize::MAX)),
             Err(DriverError::OutOfMemory)
         );
         let sent = rig.host.state.lock().expect("unpoisoned").submits;
@@ -4337,11 +5086,13 @@ fn a_pass_s_stream_is_no_longer_than_its_bound() {
         view: 7,
         resolve: Some(8),
         clear: Some(HostClear::Colour(2, [u32::MAX; 4])),
+        stored: true,
     };
     let depth = AttachmentInfo {
         view: 9,
         resolve: None,
         clear: Some(HostClear::DepthStencil(1.0, 255)),
+        stored: true,
     };
     let colour = vec![cleared; MAX_PASS_ATTACHMENTS];
     let instance = |e: &mut Encoder| {

@@ -119,7 +119,7 @@ a reply), withholds it: `DmaSlab::withhold` makes the slab's drop tell its
 pool `SlabEnd::Withheld`, and the pool frees nothing, so the region stays
 mapped until the driver exits and the kernel quarantines it. A request a device leaves unanswered is failed
 to its caller, but the buffers it named stay the device's until the device
-hands them back; a request queue carrying one batch of requests at a time
+hands them back; a request queue carrying one request at a time
 (`tairix_virtio::RequestQueue`) publishes nothing over them until then.
 
 `mailbox(&self) -> Option<&dyn MailboxChannel>` is the board-neutral

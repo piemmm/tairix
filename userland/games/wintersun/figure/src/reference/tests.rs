@@ -380,7 +380,7 @@ fn every_build_stays_within_the_allowances() {
                     .expect("in its limits")
                     .resolve(planted.root(), &mut frames);
                 for part in reference.rig().parts() {
-                    for hoop in reference.surfaces(part, &frames).expect("it carries") {
+                    for hoop in reference.rig().hoops(part, &frames).expect("it carries") {
                         for turn in 0u16..16 {
                             let heading = Heading::of(Facing(turn * 0x1000));
                             let centre = project(heading, hoop.at).dy;

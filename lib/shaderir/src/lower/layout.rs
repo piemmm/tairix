@@ -972,12 +972,17 @@ impl Lowering<'_> {
                 &mut successors,
             )?),
             Op::BRANCH_CONDITIONAL => {
-                let cond = self
-                    .value(instances, instance, self.id(&instruction, 0)?)?
-                    .reg();
-                let then = edge(self, instances, self.id(&instruction, 1)?, &mut successors)?;
-                let other = edge(self, instances, self.id(&instruction, 2)?, &mut successors)?;
-                Term::Conditional { cond, then, other }
+                let labels = [self.id(&instruction, 1)?, self.id(&instruction, 2)?];
+                let then = edge(self, instances, labels[0], &mut successors)?;
+                if labels[0] == labels[1] {
+                    // Between a block and itself there is nothing to choose.
+                    Term::Branch(then)
+                } else {
+                    let cond = self.id(&instruction, 0)?;
+                    let cond = self.value(instances, instance, cond)?.reg();
+                    let other = edge(self, instances, labels[1], &mut successors)?;
+                    Term::Conditional { cond, then, other }
+                }
             }
             Op::SWITCH => {
                 let Val::Data { reg, ty } =
@@ -1096,8 +1101,6 @@ impl Lowering<'_> {
             Op::KILL | Op::TERMINATE_INVOCATION => Term::Kill,
             _ => return Err(Fault::Malformed),
         };
-        // A conditional naming one block twice reaches it once.
-        successors.dedup();
         Ok((term, successors))
     }
 

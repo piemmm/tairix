@@ -12,10 +12,10 @@ use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, SQRT_2};
 use super::{
     acos, acosh, asin, asinh, atan, atan2, atanh, bilinear, byte, ceil, clamp, cos, cosh,
     double_to_half, exp, exp2, fabs, float_bits, float_of, floor, fmax, fmin, from_half,
-    from_shared_exponent, from_small_float, hypot, ln, log2, power, quantized_to_half, real,
-    reduce, round, round_even, round_i32, share, sin, single, sinh, smoothstep, smoothstepf, sqrt,
-    tan, tanh, to_half, to_shared_exponent, to_small_float, trunc, with_one_nan, Phasor, Turn,
-    EXP_MAX_ARG, EXP_MIN_ARG, REDUCIBLE,
+    from_shared_exponent, from_small_float, half_within, hypot, ln, log2, power, quantized_to_half,
+    real, reduce, round, round_even, round_i32, share, signed_byte, sin, single, sinh, smoothstep,
+    smoothstepf, sqrt, tan, tanh, to_half, to_shared_exponent, to_small_float, trunc,
+    unsigned_byte, with_one_nan, Phasor, Turn, EXP_MAX_ARG, EXP_MIN_ARG, REDUCIBLE,
 };
 use super::{expm1, log1p};
 
@@ -1284,6 +1284,43 @@ fn a_byte_rounds_a_share_and_holds_it_to_the_unit() {
     assert_eq!(byte(f64::NAN), 0);
 }
 
+/// Each step of a byte is its own share's, from half a step under it to half a step over, a tie
+/// going to the even; and what no share is, is the nearest or nought.
+#[test]
+fn a_single_s_share_is_the_nearest_step_of_a_byte() {
+    for step in 0..=255u8 {
+        let share = f32::from(step) / 255.0;
+        assert_eq!(unsigned_byte(share), step);
+        for near in [f32::from(step) - 0.49, f32::from(step) + 0.49] {
+            assert_eq!(unsigned_byte(near / 255.0), step, "{near}");
+        }
+    }
+    for step in -127..=127i8 {
+        let share = f32::from(step) / 127.0;
+        assert_eq!(signed_byte(share), step);
+        for near in [f32::from(step) - 0.49, f32::from(step) + 0.49] {
+            assert_eq!(signed_byte(near / 127.0), step, "{near}");
+        }
+    }
+    assert_eq!(
+        [0.5, 1.5].map(|step: f32| unsigned_byte(step / 255.0)),
+        [0, 2]
+    );
+    assert_eq!([-1.0, 7.0, f32::INFINITY].map(unsigned_byte), [0, 255, 255]);
+    assert_eq!(
+        [-9.0, 9.0, f32::NEG_INFINITY].map(signed_byte),
+        [-127, 127, -127]
+    );
+    for bits in [0x7fc0_0000, 0x7fc0_0001, 0xffc0_00ff, 0x7f80_0001] {
+        let none = f32::from_bits(bits);
+        assert_eq!(
+            (unsigned_byte(none), signed_byte(none)),
+            (0, 0),
+            "{bits:#x}"
+        );
+    }
+}
+
 #[test]
 fn a_half_rounds_to_nearest_even() {
     assert_eq!(to_half(1.0), 0x3c00);
@@ -1365,6 +1402,29 @@ fn every_half_survives_a_round_trip_through_a_single() {
             continue;
         }
         assert_eq!(to_half(single), bits, "{bits:#06x} came back changed");
+    }
+}
+
+/// Of whatever a half can hold, the quick way rounds as the careful one does, but for what is
+/// below its normals, which may be one step off.
+#[test]
+fn a_single_within_a_half_s_range_rounds_alike_either_way() {
+    let most = 65_504.0f32;
+    let held = (0..=u32::from(u16::MAX)).flat_map(|high| {
+        // Every exponent and the top of its fraction, with what falls short of a tie, on it
+        // and past it below that.
+        [0, 0x0fff, 0x1000, 0x1001, 0x2fff, 0x3000, 0x3001, 0xffff].map(|low| high << 16 | low)
+    });
+    for single in held
+        .map(f32::from_bits)
+        .filter(|single| single.abs() <= most)
+    {
+        let (quick, careful) = (half_within(single), to_half(single));
+        let off = u16::from(single.abs() < 6.103_515_6e-5);
+        assert!(
+            quick.abs_diff(careful) <= off,
+            "{single:e}: {quick:#x} {careful:#x}"
+        );
     }
 }
 

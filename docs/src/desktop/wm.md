@@ -1717,7 +1717,8 @@ plate. See [theming](./theming.md) for the four roles.
   shared `ResizeGrabber`. When the frame furniture holds the keyboard, arrows
   move focus between the controls and Space/Enter activate one
   (`Compositor::frame_key` → `TitleBar::on_key`); a client press returns the
-  keyboard to the app. The furniture controls report their own repainted
+  keyboard to the app, and the next window to hold it has it in its content.
+  The furniture controls report their own repainted
   rectangles into the sink the compositor hands them, so a hover, a press, and
   a keyboard focus move each cost only the control that changed — a focus move
   reports the control the ring left and the one it reached, never the strip
@@ -1735,8 +1736,9 @@ plate. See [theming](./theming.md) for the four roles.
   file in the file manager, an app with no such notion ignores it, and a
   session-owned window with no channel drops it. A press on Close, either
   button, is the user working in that window, as a press inside it is; **Minimize** hides
-  the window, marks its taskbar entry minimised, drops focus, and returns
-  `WindowEvent::Minimized`; **PutToBack** restacks to the bottom of the
+  the window and the transients it owns, marks its taskbar entry minimised, drops
+  focus, and returns `WindowEvent::Minimized`, and each of them is told as it is
+  shown again ([the session](./session.md)); **PutToBack** restacks to the bottom of the
   z-order with no app-ward event; **SizeToggle** maximizes to the session work
   area (the screen minus the band the taskbar holds, which runs from that
   screen edge to the bar's inner side and so includes the wallpaper margin the

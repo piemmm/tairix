@@ -13,7 +13,8 @@ use super::image::{Kind, Packing};
 use super::mach::{Loc, MInst, Op, Sig, Src, ROW};
 use super::math::ONE;
 use super::runs::{accesses, Access, Part, Place, MOST_WORDS, WORD_BYTES};
-use super::select::{narrow, Held, Kept, Sel, EITHER_BLOCKS};
+use super::select::{narrow, Kept, Sel, EITHER_BLOCKS};
+use super::survey::Held;
 use super::{filled, imm, push, Refusal};
 use crate::program::{
     Attribute, Gives, Uniform, VertexForm, VertexSetting, ViewportTerm, MAX_POINT_SIZE,
@@ -314,7 +315,11 @@ impl Sel<'_> {
         let mut reads: Vec<Read> = Vec::new();
         for port in &shader.inputs {
             for (word, at) in (0..port.words).zip(port.first..) {
-                let into = *self.private.get(at as usize).ok_or(Refusal::Malformed)?;
+                let into = *self
+                    .survey
+                    .private
+                    .get(at as usize)
+                    .ok_or(Refusal::Malformed)?;
                 match port.carries {
                     Carries::Fixed(which) => {
                         let number = if which == Fixed::InstanceIndex {

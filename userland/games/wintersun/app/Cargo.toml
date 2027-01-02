@@ -94,6 +94,15 @@ tairix-appconf = { path = "../../../../lib/appconf", version = "=0.0.0", optiona
 tairix-controls = { path = "../../../../lib/controls", version = "=0.0.0", optional = true }
 tairix-theme = { path = "../../../../lib/theme", version = "=0.0.0", optional = true }
 tairix-icon = { path = "../../../../lib/icon", version = "=0.0.0", optional = true }
+# The GPU seam the second engine draws through, the admitted SPIR-V it is handed
+# and the builder that wrote it, and the pinned set's covering stage. Optional
+# behind `gpu`: the seam links the userland runtime, and a consumer that draws
+# frames in software brings its own.
+tairix-gpu = { path = "../../../../lib/gpu", version = "=0.0.0", optional = true }
+# The ordered map the meshes a device holds are found in.
+tairix-collections = { path = "../../../../lib/collections", version = "=0.0.0", optional = true }
+tairix-shaders = { path = "../../../../lib/shaders", version = "=0.0.0", optional = true }
+tairix-spirv = { path = "../../../../lib/spirv", version = "=0.0.0", optional = true }
 # The desktop's one icon-bar menu convention the slot's declaration is built
 # through, without the runtime half the `Run` binary adds below.
 tairix-window = { path = "../../../../lib/window", version = "=0.0.0", default-features = false, optional = true }
@@ -110,7 +119,7 @@ tairix-window = { path = "../../../../lib/window", version = "=0.0.0", default-f
 # a vertical takes `default-features = false` and gets only the library.
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../../lib/rt", version = "=0.0.0", optional = true }
-tairix-window = { path = "../../../../lib/window", version = "=0.0.0", optional = true }
+tairix-window = { path = "../../../../lib/window", version = "=0.0.0", features = ["gpu"], optional = true }
 # The one help engine: the bundle's own `Help/` tree and the shared short-help
 # render the `-h`/`-?` switches use, exactly as every other program.
 tairix-help = { path = "../../../../lib/help", version = "=0.0.0", features = [
@@ -119,6 +128,11 @@ tairix-help = { path = "../../../../lib/help", version = "=0.0.0", features = [
 # The `Run` binary asks the System Information API how many cores to size its
 # frame pool from, which is not the library's business.
 tairix-procinfo = { path = "../../../../lib/procinfo", version = "=0.0.0", features = ["program"], optional = true }
+
+# It models the window's own state, which the window library keeps.
+[[test]]
+name = "proptest_model"
+required-features = ["settings"]
 
 # `run` is what the `Run` binary needs beyond the library, and is default so
 # the image build and every ordinary `cargo` invocation compose the program.
@@ -135,8 +149,17 @@ settings = [
     "dep:tairix-icon",
     "dep:tairix-window",
 ]
+# The engine drawing a frame on a GPU. Off for a consumer that draws frames in
+# software alone, such as the four client-frame verticals.
+gpu = [
+    "dep:tairix-collections",
+    "dep:tairix-gpu",
+    "dep:tairix-shaders",
+    "dep:tairix-spirv",
+]
 run = [
     "settings",
+    "gpu",
     # The worker pool the frame's tiles are handed to. Turned on here rather
     # than declared a second time for the bare-metal target, because the
     # library already names `tairix-parallel` for its `JobRunner` contract and
@@ -177,9 +200,13 @@ tairix-help = { path = "../../../../lib/help", version = "=0.0.0" }
 tairix-parallel = { path = "../../../../lib/parallel", version = "=0.0.0", default-features = false, features = [
     "test-util",
 ] }
+# A software device stating limits of the test's own, which the engine is
+# refused by.
+tairix-gpu = { path = "../../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
 # The budget measurement times the passes against the host's monotonic
-# clock; both are integration tests, which link `std`.
-tairix-log = { path = "../../../../lib/log", version = "=0.0.0" }
+# clock; both are integration tests, which link `std`. What is recorded is read
+# back through the log's own test sink.
+tairix-log = { path = "../../../../lib/log", version = "=0.0.0", features = ["test-support"] }
 tairix-reclaim = { path = "../../../../lib/reclaim", version = "=0.0.0" }
 # The invariant model: no sequence of legal ladder steps, camera moves or
 # window events leaves the client projecting outside the realm, shedding out of

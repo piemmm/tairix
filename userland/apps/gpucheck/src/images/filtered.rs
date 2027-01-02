@@ -17,8 +17,7 @@ use tairix_spirv::enumerant::{
 use tairix_spirv::{Access, Admitted, Arg, BuildError, Builder, Component, Op, Version};
 
 use super::{
-    bound_in_order, flat, global_id, image_type, packed, placed, resource, square, words_buffer,
-    CHANNELS,
+    bound_in_order, flat, global_id, image_type, packed, placed, square, words_buffer, CHANNELS,
 };
 use crate::{buffer, in_binding_order, submit};
 
@@ -167,7 +166,7 @@ fn module() -> Result<Admitted, BuildError> {
         ImageFormat::UNKNOWN,
     )?;
     let combined_t = b.sampled_image(image_t)?;
-    let combined = resource(&mut b, combined_t, 0)?;
+    let combined = b.resource(combined_t, 0)?;
     let (inputs, input) = words_buffer(&mut b, uint, 1)?;
     let (out, word) = words_buffer(&mut b, uint, 2)?;
     let (void, main) = (b.void()?, b.id()?);

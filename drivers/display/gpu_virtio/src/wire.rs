@@ -6,8 +6,8 @@
 //! type, or a body shorter than its type implies, is the device's error.
 //!
 //! The device may answer a command before it has run it unless the command
-//! is fenced (§5.7.6.7): the driver fences every command it sends on the
-//! control queue, and an answer that does not carry its fence is a fault.
+//! is fenced (§5.7.6.7): the driver fences every display command and every
+//! submission, and an answer to one that does not carry its fence is a fault.
 
 use tairix_abi::driver::display::DamageRect;
 use tairix_abi::driver::RegionCaching;
@@ -134,6 +134,7 @@ const RESP_OK_CAPSET_INFO: u32 = 0x1102;
 const RESP_OK_CAPSET: u32 = 0x1103;
 const RESP_OK_EDID: u32 = 0x1104;
 const RESP_OK_MAP_INFO: u32 = 0x1106;
+const RESP_ERR_UNSPEC: u32 = 0x1200;
 const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 const RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
 const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
@@ -453,6 +454,15 @@ pub fn fenced(response: &[u8], id: u64) -> Result<(), DriverError> {
     } else {
         Err(DriverError::DeviceFault)
     }
+}
+
+/// Whether `response` says the device refused the request, doing nothing of it.
+#[must_use]
+pub fn refused(response: &[u8]) -> bool {
+    matches!(
+        read32(response, 0),
+        Ok(RESP_ERR_UNSPEC..=RESP_ERR_INVALID_PARAMETER)
+    )
 }
 
 fn read32(bytes: &[u8], at: usize) -> Result<u32, DriverError> {

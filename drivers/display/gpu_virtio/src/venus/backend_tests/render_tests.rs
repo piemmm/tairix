@@ -19,7 +19,7 @@ use tairix_gpu::{
 use tairix_spirv::assemble::admit;
 
 use super::image_tests::software;
-use super::{context, goes_on, let_go, submit, Rig, Unsent};
+use super::{context, goes_on, let_go, submit, Host, Rig, Unsent};
 use crate::venus::Structure;
 
 /// A vertex stage passing its position and a flat colour on.
@@ -158,16 +158,25 @@ struct Target {
 }
 
 fn target(context: &tairix_gpu::Context, format: Format, samples: u32) -> Target {
+    target_kept(context, format, (samples, true))
+}
+
+/// The same, of an image a pass keeps only where `kept`.
+fn target_kept(
+    context: &tairix_gpu::Context,
+    format: Format,
+    (samples, kept): (u32, bool),
+) -> Target {
     let aspects = format.aspects();
     let attachment = if aspects == Aspects::COLOR {
         ImageUsage::COLOR_ATTACHMENT
     } else {
         ImageUsage::DEPTH_STENCIL_ATTACHMENT
     };
-    let usage = if samples == 1 {
-        attachment.with(ImageUsage::TRANSFER_SRC)
-    } else {
-        attachment
+    let usage = match (kept, samples) {
+        (false, _) => attachment.with(ImageUsage::TRANSIENT),
+        (true, 1) => attachment.with(ImageUsage::TRANSFER_SRC),
+        (true, _) => attachment,
     };
     let desc = ImageDesc {
         dimension: ImageDimension::D2,
@@ -633,10 +642,11 @@ fn a_draw_writes_only_the_channels_its_fragment_stage_writes_and_only_within_its
     let_go(&rig.finish());
 }
 
-/// What a pass leaves in the one-sample target four samples resolve into.
-fn resolved(device: &Device) -> Vec<u8> {
+/// What a pass leaves in the one-sample target four samples resolve into, those
+/// of an image it keeps where `kept`.
+fn resolved(device: &Device, kept: bool) -> Vec<u8> {
     let context = context(device);
-    let samples = target(&context, Format::Rgba32Float, 4);
+    let samples = target_kept(&context, Format::Rgba32Float, (4, kept));
     let into = target(&context, Format::Rgba32Float, 1);
     let targets = [plain(Format::Rgba32Float)];
     let pipeline = pipeline(
@@ -696,18 +706,36 @@ fn four_samples_resolve_on_the_host_as_on_the_software_device() {
         .formats
         .get(Format::Rgba32Float)
         .contains(tairix_gpu::FormatFeatures::MULTISAMPLED));
-    assert_eq!(resolved(&device), resolved(&software()));
+    let expected = resolved(&software(), true);
+    for kept in [true, false] {
+        assert_eq!(resolved(&device, kept), expected, "kept: {kept}");
+    }
     drop(device);
-    let_go(&rig.finish());
+    let host = rig.finish();
+    let_go(&host);
+    assert_eq!(unkept(&host), [false], "nothing reads its samples again");
+}
+
+/// Whether the last to draw each image no pass keeps had stored it.
+fn unkept(host: &Host) -> Vec<bool> {
+    host.state.lock().expect("unpoisoned").unkept.clone()
 }
 
 /// What a pass leaves of a triangle, then `records` null indirect draws of
-/// records `stride` bytes apart twice, then another triangle, the target
-/// cleared first and loaded across every rendering instance the device
-/// runs it as.
-fn split(device: &Device, (records, stride): (u32, u32)) -> Vec<u8> {
+/// records `stride` bytes apart twice, then another triangle and one behind the
+/// first, the target and the depths cleared first and loaded across every
+/// rendering instance the device runs it as, the depths of an image it keeps
+/// where `kept`.
+fn split(device: &Device, (records, stride): (u32, u32), kept: bool) -> Vec<u8> {
     let context = context(device);
     let colour = target(&context, Format::Rgba32Float, 1);
+    let depth = target_kept(&context, Format::Depth32Float, (1, kept));
+    let nearest = DepthStencilState {
+        format: Format::Depth32Float,
+        depth_compare: CompareOp::Less,
+        depth_write: true,
+        stencil: None,
+    };
     let targets = [plain(Format::Rgba32Float)];
     let pipeline = pipeline(
         &context,
@@ -716,13 +744,14 @@ fn split(device: &Device, (records, stride): (u32, u32)) -> Vec<u8> {
             topology: Topology::Triangles,
             restart: false,
             targets: &targets,
-            depth_stencil: None,
+            depth_stencil: Some(nearest),
             samples: 1,
         },
     );
     let mut points = Vec::new();
     points.extend(triangle(([-1.0, -1.0], [0.0, 0.0]), 0.5, RED));
     points.extend(triangle(([0.0, 0.0], [1.0, 1.0]), 0.5, GREEN));
+    points.extend(triangle(([-1.0, -1.0], [0.0, 0.0]), 0.75, GREEN));
     let (_memory, vertices) = holding(device, &context, &corners(&points));
     let words = usize::try_from(records * stride / 4).expect("small");
     let (_record_memory, nulls) = holding(device, &context, &alloc::vec![0; words.max(1)]);
@@ -753,14 +782,21 @@ fn split(device: &Device, (records, stride): (u32, u32)) -> Vec<u8> {
                     resolve: None,
                     load: Load::Clear(ClearValue::Float([0.0, 0.0, 0.0, 1.0])),
                 }],
-                depth_stencil: None,
+                depth_stencil: Some(DepthStencilAttachment {
+                    view: &depth.view,
+                    depth_load: Load::Clear(ClearValue::DepthStencil {
+                        depth: 1.0,
+                        stencil: 0,
+                    }),
+                    stencil_load: Load::Keep,
+                }),
                 area: scissor,
             },
             |drawer| {
                 drawer.draw(&draw, 0..3, 0..1)?;
                 drawer.draw_indirect(&draw, &none)?;
                 drawer.draw_indirect(&draw, &none)?;
-                drawer.draw(&draw, 3..6, 0..1)
+                drawer.draw(&draw, 3..9, 0..1)
             },
         )
         .expect("recorded");
@@ -773,18 +809,19 @@ const DRAW_INDIRECT_FIRST_INSTANCE: usize = 10;
 
 /// A pass whose checked records outrun the slot holding them renders as a
 /// rendering instance a slot's worth, leaving what one instance would, its
-/// records packed or strided.
+/// records packed or strided, its depths kept by it or not.
 #[test]
 fn records_outrunning_their_slot_split_their_pass_into_rendering_instances() {
     let rig = Rig::new();
     rig.offer(|offered| offered.lacks.push(DRAW_INDIRECT_FIRST_INSTANCE));
     let device = rig.device();
     let records = crate::venus::info::CHECKED_RECORDS * 3 / 4;
-    for stride in [16, 24] {
+    for (stride, kept) in [(16, true), (24, true), (16, false)] {
         let before = rig.host.state.lock().expect("unpoisoned").rendered;
         assert_eq!(
-            split(&device, (records, stride)),
-            split(&software(), (records, stride))
+            split(&device, (records, stride), kept),
+            split(&software(), (records, stride), true),
+            "{stride} bytes apart, kept: {kept}"
         );
         let after = rig.host.state.lock().expect("unpoisoned").rendered;
         assert_eq!(
@@ -794,7 +831,9 @@ fn records_outrunning_their_slot_split_their_pass_into_rendering_instances() {
         );
     }
     drop(device);
-    let_go(&rig.finish());
+    let host = rig.finish();
+    let_go(&host);
+    assert_eq!(unkept(&host), [false], "the last instance stores no depths");
 }
 
 /// A host drawing no first instance from a record has its device state none
@@ -1013,7 +1052,10 @@ fn two_record_checks_of_one_rendering_instance_are_ordered() {
     rig.offer(|offered| offered.lacks.push(DRAW_INDIRECT_FIRST_INSTANCE));
     let device = rig.device();
     let before = rig.host.state.lock().expect("unpoisoned").dispatched;
-    assert_eq!(split(&device, (2, 16)), split(&software(), (2, 16)));
+    assert_eq!(
+        split(&device, (2, 16), true),
+        split(&software(), (2, 16), true)
+    );
     let state = rig.host.state.lock().expect("unpoisoned");
     assert_eq!(state.dispatched - before, 2, "one check a draw");
     assert_eq!(state.rendered, 1, "one rendering instance");
@@ -1030,7 +1072,10 @@ fn a_pass_reading_no_record_runs_no_check_on_a_host_checking_records() {
     rig.offer(|offered| offered.lacks.push(DRAW_INDIRECT_FIRST_INSTANCE));
     let device = rig.device();
     let before = rig.host.state.lock().expect("unpoisoned").dispatched;
-    assert_eq!(split(&device, (0, 16)), split(&software(), (0, 16)));
+    assert_eq!(
+        split(&device, (0, 16), true),
+        split(&software(), (0, 16), true)
+    );
     let state = rig.host.state.lock().expect("unpoisoned");
     assert_eq!(state.dispatched, before, "no record checked");
     assert_eq!(state.rendered, 1, "one rendering instance");

@@ -85,6 +85,8 @@ pub use transport::{
     TRANSPORT_FEATURES, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
 };
 #[cfg(any(test, feature = "mock"))]
-pub use transport::{ChainView, ConfigResponder, DeviceShim, HoldingShim, MockTransport};
+pub use transport::{
+    BeforeAck, ChainView, ConfigResponder, DeviceShim, HoldingShim, MockTransport,
+};
 pub use transport_mmio::MmioTransport;
 pub use transport_pci::{PciTransport, VIRTIO_MSI_NO_VECTOR};

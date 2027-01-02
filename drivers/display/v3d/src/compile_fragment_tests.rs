@@ -480,6 +480,52 @@ OpStore %second %two",
     }
 }
 
+/// A fragment's place converted to an integer, signed or not and however it was copied,
+/// is the column or row the hardware counts, no conversion made; and one computed from it
+/// is converted as any float is.
+#[test]
+fn a_fragment_s_column_and_row_are_what_its_place_truncates_to() {
+    let stage = |place: &str| {
+        Stage {
+            interface: "%coord %first",
+            decorations: "OpDecorate %coord BuiltIn FragCoord\nOpDecorate %first Location 0",
+            decls: "%coord = OpVariable %i4 Input\n%first = OpVariable %o4u Output",
+            body: "%at = OpLoad %v4 %coord
+%column = OpCompositeExtract %float %at 0
+%row = OpCompositeExtract %float %at 1
+%turned = OpVectorShuffle %v2 %at %at 1 0
+PLACE
+%x = OpConvertFToS %int %across
+%y = OpConvertFToU %uint %down
+%xw = OpBitcast %uint %x
+%two = OpCompositeConstruct %v4u %xw %y %u0 %u0
+OpStore %first %two",
+            ..Stage::default()
+        }
+        .text()
+        .replace("PLACE", place)
+    };
+    let counted = |program: &Program| {
+        let made = listing(program, program.code.len(), usize::MAX);
+        [" xcd ", " ycd ", "fcmp"].map(|op| made.contains(op))
+    };
+    let batch = quads();
+    let copied = "%across = OpCopyObject %float %column\n%down = OpCopyObject %float %row";
+    let turned = "%across = OpCompositeExtract %float %turned 1
+%down = OpCompositeExtract %float %turned 0";
+    let past = "%across = OpFAdd %float %column %f1\n%down = OpFAdd %float %row %f1";
+    for (place, by, own) in [(copied, 0, true), (turned, 0, true), (past, 1, false)] {
+        let program = compiled(&stage(place), &writing(Pixel::Words(2)));
+        assert_eq!(counted(&program), [own, own, !own], "{place}");
+        let shaded = shaded(&program, &batch);
+        let expected = [
+            batch.pixels.map(|(x, _)| x + by),
+            batch.pixels.map(|(_, y)| y + by),
+        ];
+        assert_eq!(words(&shaded, 0), expected, "{place}");
+    }
+}
+
 /// A point's place comes ahead of its varyings, its row counted up from its
 /// square's lower edge and given counted down; what draws no points has none,
 /// and is given nought.
@@ -594,6 +640,249 @@ fn a_discarded_fragment_is_written_nowhere() {
         let written = shaded(&program, &batch);
         assert_eq!((written.coverage, written.depth), (kept, None));
     }
+}
+
+/// A fragment dropped by what it looked up, as a cut-out's is, its coverage narrowed with
+/// little left to do but write it.
+#[test]
+fn a_fragment_dropped_by_what_it_loaded_is_written_nowhere() {
+    let early = "OpExecutionMode %main EarlyFragmentTests";
+    let words: Vec<u32> = (0..16u8)
+        .map(|lane| (f32::from(lane) / 4.0).to_bits())
+        .collect();
+    let mut batch = quads();
+    batch.coverage[15] = 0;
+    let number = |lane| u32::try_from(lane).expect("small");
+    batch.varyings = vec![([0.0; N], core::array::from_fn(number))];
+    let level = each(|lane| lane / 4.0);
+    let kept: [u8; N] = core::array::from_fn(|lane| u8::from((4..15).contains(&lane)));
+    for (channels, of) in [(1, "%of"), (2, "%o2"), (4, "%o4")] {
+        let value = match channels {
+            1 => String::from("%value = OpFMul %float %v %f1"),
+            2 => String::from("%value = OpCompositeConstruct %v2 %v %v"),
+            _ => String::from("%value = OpCompositeConstruct %v4 %v %v %v %v"),
+        };
+        for (modes, tests_write) in [("", true), ("", false), (early, true), (early, false)] {
+            let text = Stage {
+                interface: "%number %colour %buf",
+                modes,
+                decorations: &format!(
+                    "{}OpDecorate %number Location 0
+OpDecorate %number Flat
+OpDecorate %colour Location 0",
+                    BUFFER.0
+                ),
+                decls: &format!(
+                    "{}%number = OpVariable %iu Input
+%colour = OpVariable {of} Output",
+                    BUFFER.1
+                ),
+                body: &format!(
+                    "%k = OpLoad %uint %number
+%p = OpAccessChain %pword %buf %u0 %k
+%word = OpLoad %uint %p
+%v = OpBitcast %float %word
+%lower = OpFOrdLessThan %bool %v %f1
+OpSelectionMerge %kept None
+OpBranchConditional %lower %gone %kept
+%gone = OpLabel
+OpKill
+%kept = OpLabel
+{value}
+OpStore %colour %value"
+                ),
+                ..Stage::default()
+            }
+            .text();
+            for pixel in [
+                Pixel::Words(channels),
+                Pixel::Halves {
+                    four: channels == 4,
+                },
+            ] {
+                let setting = FragmentSetting {
+                    tests_write,
+                    ..writing(pixel)
+                };
+                let program = try_compiled(&text, &setting).unwrap_or_else(|refusal| {
+                    panic!("{pixel:?} {modes:?} {tests_write}: {refusal:?}")
+                });
+                let (written, _) = shaded_over(&program, &batch, &[&words]);
+                assert_eq!(written.coverage, kept, "{pixel:?} {modes:?} {tests_write}");
+                let colour = written.colours[0].as_ref().expect("written");
+                let first = colour.words[0];
+                for lane in 4..15 {
+                    let got = if colour.halves {
+                        from_half((first[lane] & 0xffff) as u16)
+                    } else {
+                        f32::from_bits(first[lane])
+                    };
+                    assert_eq!(got.to_bits(), level[lane].to_bits(), "{pixel:?} {lane}");
+                }
+            }
+        }
+    }
+}
+
+/// A stage giving its varying as its colour, once what `dropped` runs of it has.
+fn cut_out(dropped: &str) -> String {
+    Stage {
+        interface: "%level %colour",
+        decorations: "OpDecorate %level Location 0
+OpDecorate %colour Location 0",
+        decls: "%level = OpVariable %if Input
+%colour = OpVariable %of Output
+%u9 = OpConstant %uint 9",
+        body: &format!(
+            "%v = OpLoad %float %level
+%lower = OpFOrdLessThan %bool %v %f1
+%higher = OpFOrdGreaterThanEqual %bool %v %f1
+{dropped}
+OpStore %colour %v"
+        ),
+        ..Stage::default()
+    }
+    .text()
+}
+
+/// The fragments of a varying below one dropped, by a choice of either sense.
+const DROPPED: [&str; 2] = [
+    "OpSelectionMerge %kept None
+OpBranchConditional %lower %gone %kept
+%gone = OpLabel
+OpKill
+%kept = OpLabel",
+    "OpSelectionMerge %kept None
+OpBranchConditional %higher %kept %gone
+%gone = OpLabel
+OpKill
+%kept = OpLabel",
+];
+
+/// Fragments discarded run on covering nothing: a discard takes its test, its narrowing and
+/// a switch of threads past them, whose immediates no switch is raised beside, and nothing
+/// after it is made for some lanes alone.
+#[test]
+fn a_discard_parts_no_lanes() {
+    let setting = FragmentSetting {
+        tests_write: false,
+        ..writing(Pixel::Words(1))
+    };
+    let plain = compiled(&cut_out(""), &setting).code.len();
+    let level = each(|lane| lane / 4.0);
+    let mut batch = quads();
+    batch.varyings = vec![component(level, [1.0; N], 0.0)];
+    let kept = core::array::from_fn(|lane| u8::from(lane >= 4));
+    for dropped in DROPPED {
+        let program = compiled(&cut_out(dropped), &setting);
+        let more = program.code.len() - plain;
+        assert!(
+            more <= 5,
+            "{more} more:\n{}",
+            listing(&program, program.code.len() - 1, usize::MAX)
+        );
+        let written = shaded(&program, &batch);
+        assert_eq!(written.coverage, kept, "{dropped}");
+        let colour = floats(&written, 0)[0];
+        assert_eq!(bits(colour)[4..], bits(level)[4..], "{dropped}");
+    }
+}
+
+/// A batch whose every fragment is discarded has no vote, so a loop its lanes go round
+/// together after that is left by none: it ends nonetheless.
+#[test]
+fn a_batch_discarded_whole_ends_the_loops_after_it() {
+    let looped = "%flag = OpAccessChain %ppu %push %u0
+%first = OpLoad %uint %flag
+%leaves = OpIEqual %bool %first %u0
+OpBranch %head
+%head = OpLabel
+OpLoopMerge %done %turn None
+OpBranchConditional %leaves %done %turn
+%turn = OpLabel
+OpBranch %head
+%done = OpLabel";
+    for dropped in DROPPED {
+        let text = cut_out(&format!("{dropped}\n{looped}"))
+            .replace("%level %colour", "%level %colour %push")
+            .replace(
+                "OpDecorate %level Location 0\n",
+                "OpDecorate %level Location 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0\n",
+            )
+            .replace(
+                "%level = OpVariable %if Input\n",
+                "%level = OpVariable %if Input
+%block = OpTypeStruct %uint
+%pblock = OpTypePointer PushConstant %block
+%ppu = OpTypePointer PushConstant %uint
+%push = OpVariable %pblock PushConstant\n",
+            );
+        let program = compiled(&text, &writing(Pixel::Words(1)));
+        for (level, kept) in [(0.5, 0), (2.0, 1)] {
+            let mut batch = quads();
+            batch.varyings = vec![component([level; N], [1.0; N], 0.0)];
+            let (mut memory, supply, _) = supplied(&program, &[]);
+            let supply = Supply {
+                push: vec![0],
+                ..supply
+            };
+            let written = run_fragments(&program, &mut memory, &supply, &batch);
+            let written = written.unwrap_or_else(|fault| {
+                let end = program.code.len() - 1;
+                panic!("{fault:?}:\n{}", listing(&program, end, usize::MAX))
+            });
+            assert_eq!(written.coverage, [kept; N], "{dropped}");
+        }
+    }
+}
+
+/// A loop each lane leaves by being discarded ends once the last has.
+#[test]
+fn a_loop_left_by_a_discard_alone_ends() {
+    let looped = "OpBranch %before
+%before = OpLabel
+OpBranch %head
+%head = OpLabel
+%i = OpPhi %uint %u0 %before %more %head
+%more = OpIAdd %uint %i %u1
+%counted = OpConvertUToF %float %more
+%past = OpFOrdGreaterThan %bool %counted %v
+OpLoopMerge %gone %head None
+OpBranchConditional %past %gone %head
+%gone = OpLabel
+OpKill
+%never = OpLabel";
+    let program = compiled(&cut_out(looped), &writing(Pixel::Words(1)));
+    let mut batch = quads();
+    batch.varyings = vec![component(each(|lane| lane), [1.0; N], 0.0)];
+    assert_eq!(shaded(&program, &batch).coverage, [0; N]);
+}
+
+/// Of lanes a choice has parted, those that come to a discard alone are discarded by it,
+/// whatever its condition is of the rest.
+#[test]
+fn a_discard_among_parted_lanes_is_theirs_alone() {
+    let nested = "%u9f = OpConvertUToF %float %u9
+%high = OpFOrdGreaterThan %bool %v %u9f
+OpSelectionMerge %out None
+OpBranchConditional %high %in %out
+%in = OpLabel
+%twice = OpFMul %float %v %v
+%far = OpFOrdGreaterThanEqual %bool %twice %f0
+OpSelectionMerge %kept None
+OpBranchConditional %far %gone %kept
+%gone = OpLabel
+OpKill
+%kept = OpLabel
+OpBranch %out
+%out = OpLabel";
+    let program = compiled(&cut_out(nested), &writing(Pixel::Words(1)));
+    let mut batch = quads();
+    batch.varyings = vec![component(each(|lane| lane), [1.0; N], 0.0)];
+    let kept = core::array::from_fn(|lane| u8::from(lane <= 9));
+    assert_eq!(shaded(&program, &batch).coverage, kept);
 }
 
 #[test]
@@ -759,6 +1048,65 @@ OpStore %colour %all",
     assert_eq!(bits(of(1)), bits([7.0, -8.0, -9.0]));
     // Lane 2 helps lane 3; lanes 4 and 5 are both covered.
     assert_eq!(bits(of(2))[..2], bits([-1.0, 0.0]));
+}
+
+/// Fragments discarded between two sums over the batch count in the first alone, and a word
+/// the rest load after is summed of them alone, whatever those gone were left holding. What
+/// tells the lanes apart is asked again once some are gone.
+#[test]
+fn fragments_discarded_between_two_sums_are_in_the_first_alone() {
+    let decorations = format!(
+        "{}OpDecorate %number Location 0\nOpDecorate %number Flat\n\
+         OpDecorate %colour Location 0",
+        BUFFER.0
+    );
+    let decls = format!(
+        "{}%number = OpVariable %iu Input\n%colour = OpVariable %o4u Output",
+        BUFFER.1
+    );
+    let fragment = Stage {
+        capabilities: "OpCapability GroupNonUniform\nOpCapability GroupNonUniformArithmetic",
+        interface: "%number %colour %buf",
+        decorations: &decorations,
+        decls: &decls,
+        body: "%n = OpLoad %uint %number
+%before = OpGroupNonUniformIAdd %uint %u3 Reduce %n
+%third = OpUMod %uint %n %u3
+%goes = OpIEqual %bool %third %u0
+OpSelectionMerge %stays None
+OpBranchConditional %goes %out %stays
+%out = OpLabel
+OpKill
+%stays = OpLabel
+%from = OpAccessChain %pword %buf %u0 %n
+%word = OpLoad %uint %from
+%after = OpGroupNonUniformIAdd %uint %u3 Reduce %word
+%all = OpCompositeConstruct %v4u %before %word %after %n
+OpStore %colour %all",
+        ..Stage::default()
+    };
+    let program = compiled(&fragment.text(), &WORDS);
+    let buffer: Vec<u32> = (0..16).map(|k| k * k + 100).collect();
+    let mut batch = quads();
+    batch.coverage = core::array::from_fn(|lane| u8::from(lane % 5 != 1));
+    let number = |lane: usize| u32::try_from(lane).expect("small");
+    batch.varyings = vec![([0.0; N], core::array::from_fn(number))];
+    let covered = |lane: &usize| batch.coverage[*lane] != 0;
+    let kept = |lane: &usize| covered(lane) && !lane.is_multiple_of(3);
+    let before: u32 = (0..N).filter(covered).map(number).sum();
+    let after: u32 = (0..N).filter(kept).map(|lane| buffer[lane]).sum();
+    for leftover in [0, 1, 0x7fba_dbad] {
+        let (mut memory, supply, _) = supplied(&program, &[&buffer]);
+        let supply = Supply { leftover, ..supply };
+        let shaded = run_fragments(&program, &mut memory, &supply, &batch).expect("shaded");
+        let words = words(&shaded, 0);
+        for lane in (0..N).filter(kept) {
+            let got: Vec<u32> = words.iter().map(|word| word[lane]).collect();
+            assert_eq!(got, [before, buffer[lane], after, number(lane)], "{lane}");
+        }
+        let left = shaded.coverage.map(|samples| samples != 0);
+        assert_eq!(left, core::array::from_fn(|lane| kept(&lane)));
+    }
 }
 
 /// An atomic load is an atomic: a helper lane makes none and reads nought,
@@ -1029,6 +1377,69 @@ fn a_program_computes_only_what_its_targets_take() {
             6,
             "two switches and the tile's one write"
         );
+    }
+}
+
+/// A stage whose last work is the function unit's: one value in every channel.
+fn ending_on(function: &str) -> String {
+    Stage {
+        interface: "%tint %colour",
+        decorations: "OpDecorate %tint Location 0
+OpDecorate %colour Location 0",
+        decls: "%tint = OpVariable %if Input
+%colour = OpVariable %o4 Output
+%gamma = OpConstant %float 0.4545454680919647",
+        body: &format!(
+            "%v = OpLoad %float %tint
+{function}
+%all = OpCompositeConstruct %v4 %last %last %last %last
+OpStore %colour %all"
+        ),
+        ..Stage::default()
+    }
+    .text()
+    .replace(
+        "OpMemoryModel Logical GLSL450",
+        "%std = OpExtInstImport \"GLSL.std.450\"\nOpMemoryModel Logical GLSL450",
+    )
+}
+
+/// A program may end on any of the function unit's results, which lands before the
+/// end's own instructions.
+#[test]
+fn a_program_ends_on_what_the_function_unit_answers() {
+    let functions = [
+        ("%last = OpFDiv %float %f1 %v", 0.25),
+        ("%last = OpExtInst %float %std InverseSqrt %v", 0.5),
+        ("%last = OpExtInst %float %std Exp2 %v", 16.0),
+        ("%last = OpExtInst %float %std Log2 %v", 2.0),
+        ("%last = OpExtInst %float %std Pow %v %gamma", 1.877_618),
+    ];
+    let mut batch = quads();
+    batch.varyings = vec![component([4.0; N], [1.0; N], 0.0)];
+    for (function, answer) in functions {
+        let text = ending_on(function);
+        for pixel in [
+            Pixel::Halves { four: true },
+            Pixel::Halves { four: false },
+            Pixel::Words(1),
+            Pixel::Words(2),
+            Pixel::Words(4),
+        ] {
+            let program = try_compiled(&text, &writing(pixel))
+                .unwrap_or_else(|refusal| panic!("{function} to {pixel:?}: {refusal:?}"));
+            let shaded = shaded(&program, &batch);
+            let written = shaded.colours[0].as_ref().expect("written");
+            for word in &written.words {
+                let first = if written.halves {
+                    from_half((word[0] & 0xffff) as u16)
+                } else {
+                    f32::from_bits(word[0])
+                };
+                let error = (first - answer).abs();
+                assert!(error < answer / 512.0, "{function} to {pixel:?}: {first}");
+            }
+        }
     }
 }
 

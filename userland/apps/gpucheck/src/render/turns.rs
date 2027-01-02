@@ -94,14 +94,9 @@ const PUSHED: PushConstants = PushConstants {
 impl Pushed {
     fn new(b: &mut Builder) -> Result<Self, BuildError> {
         let uint = b.int(32, false)?;
-        let block = b.structure(&[uint, uint])?;
-        b.decorate(block, Decoration::BLOCK, &[])?;
-        b.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
-        b.member_decorate(block, 1, Decoration::OFFSET, &[4])?;
-        let pointer = b.pointer(StorageClass::PUSH_CONSTANT, block)?;
         Ok(Self {
             uint,
-            held: b.variable(pointer, StorageClass::PUSH_CONSTANT)?,
+            held: b.pushed(&[uint, uint])?,
             word: b.pointer(StorageClass::PUSH_CONSTANT, uint)?,
         })
     }

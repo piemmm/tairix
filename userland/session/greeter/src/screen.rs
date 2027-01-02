@@ -19,7 +19,7 @@ use tairix_abi::window_ipc::PointerAction;
 use tairix_abi::{DriverError, NO_TIMEOUT_NS};
 use tairix_controls::damage;
 use tairix_cursor::{CursorImage, PlacedCursor};
-use tairix_display::{Base, BaseFrame, DisplaySleep, Presenter, SwitchedOff};
+use tairix_display::{Base, BaseFrame, DisplaySleep, Presenter, Retry, SwitchedOff};
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_greeter::{AccountTile, Asking, AuthSurface, Backdrop, Courier, EventContext, Outcome};
 use tairix_input::{InputEvent, PointerButton};
@@ -119,11 +119,22 @@ pub struct LoginScreen<C: Courier<Answer = Checked>> {
     refresh: RefreshRate,
     /// What the ribbon is painted across.
     runner: Box<dyn JobRunner>,
-    /// Whether the display dims a frame itself, so a fade moves no pixel; one
-    /// that does not is drawn each step of it.
-    display_dims: bool,
+    display: Display,
     /// The strength the screen was last shown at.
     shown_at: u8,
+    /// When the display is asked again for what its device was late with.
+    retry: Retry,
+}
+
+/// What the screen is shown on.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Display {
+    /// None: nobody would see what is drawn.
+    Absent,
+    /// A display drawn each step of a fade.
+    Plain,
+    /// One that dims a frame itself, so a fade moves no pixel.
+    Dimming,
 }
 
 /// One pointing action, from a mouse report or a touch gesture.
@@ -180,8 +191,9 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
             touch,
             refresh: RefreshRate::ASSUMED,
             runner,
-            display_dims: false,
+            display: Display::Absent,
             shown_at: u8::MAX,
+            retry: Retry::new(),
         }
     }
 
@@ -191,12 +203,25 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// again and goes back to sleep once the input it has seen is a full wait
     /// old.
     pub fn take_display(&mut self, display: &mut dyn Presenter) {
-        self.display_dims = display
+        let dims = display
             .layers()
             .is_some_and(|engine| engine.caps().per_layer_opacity);
+        self.display = if dims {
+            Display::Dimming
+        } else {
+            Display::Plain
+        };
         self.sleep = DisplaySleep::new();
         self.wake_owed = false;
         self.owed = damage::Repaint::Whole;
+    }
+
+    /// The display the screen was shown on is gone: until it has
+    /// [another](Self::take_display) it draws nothing and paces nothing, and keeps
+    /// only what it was told.
+    pub fn lose_display(&mut self) {
+        self.display = Display::Absent;
+        self.retry.clear();
     }
 
     /// How much of the painted screen reaches the display: less than all of it
@@ -221,21 +246,29 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// drawn straight into the frame it scans next.
     ///
     /// What a display still reading its last frame cannot take yet stays owed
-    /// until that latches, and so does all of a screen the heap gives no
-    /// surface to paint: the frame on screen then stays as it is.
-    pub fn show(&mut self, display: &mut dyn Presenter) {
-        self.show_at(self.strength(), display);
+    /// until that latches, what its device did not answer in time until it does,
+    /// nothing drawn for it before it is next asked, and so does all of a screen
+    /// the heap gives no surface to paint: the frame on screen then stays as it
+    /// is.
+    pub fn show(&mut self, display: &mut dyn Presenter, now_ns: u64) {
+        self.show_at(self.strength(), display, now_ns);
     }
 
     /// [`show`](Self::show) the screen at `strength`.
-    fn show_at(&mut self, strength: u8, display: &mut dyn Presenter) {
-        if self.is_shown(strength) || !display.ready() {
+    fn show_at(&mut self, strength: u8, display: &mut dyn Presenter, now_ns: u64) {
+        if self.is_shown(strength) {
+            if !self.wake_owed {
+                self.retry.clear();
+            }
+            return;
+        }
+        if self.retry.waits(now_ns) || !display.ready() {
             return;
         }
         if self.paint_owed {
             self.paint();
         }
-        let display_dims = self.display_dims;
+        let display_dims = self.display == Display::Dimming;
         let redrawn = strength != self.shown_at && !display_dims;
         let Self {
             composer,
@@ -283,14 +316,16 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
             None => display.present_drawn(area, &mut draw),
         };
         match shown {
-            Err(DriverError::Busy) => return,
+            Err(refusal) if Retry::is_late(refusal) => {
+                return self.retry.late(now_ns, self.refresh.frame_ns());
+            }
             // It states an opacity it will not lay, so it is drawn the fade.
             Err(
                 DriverError::Unsupported | DriverError::OutOfRange | DriverError::LengthOutOfRange,
             ) if display_dims => {
-                self.display_dims = false;
+                self.display = Display::Plain;
                 self.owed = damage::Repaint::Whole;
-                return self.show_at(strength, display);
+                return self.show_at(strength, display, now_ns);
             }
             // Any other refusal is the output's to announce, or a lost seat
             // the next drain observes.
@@ -303,6 +338,7 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
         if let Some(scene) = scene {
             scene.shown();
         }
+        self.retry.clear();
         self.shown_at = strength;
     }
 
@@ -538,20 +574,25 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     ///
     /// Called on every round the loop wakes for. Nothing is owed unless one
     /// of them actually changed, so a wake that finds nothing to do shows
-    /// nothing — and nothing at all is owed while the display sleeps.
+    /// nothing — and nothing is brought up to date while the display sleeps, nor,
+    /// with none, anything but the lockout, which holds back what is typed unseen
+    /// as well.
     pub fn refresh(&mut self, now_ns: u64, wall: Option<Time64>) {
         if !self.sleep.is_awake() {
             return;
-        }
-        if let Some(chrome) = self.teller.tell(wall) {
-            let clock = self.surface.set_chrome(chrome);
-            self.owe(clock);
         }
         let remaining = self
             .cooldown
             .remaining(now_ns, self.surface.selected_account());
         let lockout = self.surface.set_cooldown(remaining);
         self.owe(lockout);
+        if self.display == Display::Absent {
+            return;
+        }
+        if let Some(chrome) = self.teller.tell(wall) {
+            let clock = self.surface.set_chrome(chrome);
+            self.owe(clock);
+        }
         let motion = self.surface.advance(now_ns);
         self.owe(motion);
         if let Some(scene) = self.scene.as_mut() {
@@ -562,17 +603,26 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// The relative nanosecond timeout for the next park.
     ///
     /// The nearest of the clock's next minute, a lockout's next tick, the
-    /// next frame of whatever the surface or the ribbon is animating, and the
-    /// moment the display is owed its sleep. While the display sleeps there is
-    /// none: nothing it shows can change, and only input wakes it.
+    /// next frame of whatever the surface or the ribbon is animating, the next
+    /// asking of a display whose device did not answer, before which no such
+    /// frame is drawn, and the moment the display is owed its sleep. While the
+    /// display sleeps only that asking is left: nothing it shows can change, and
+    /// only input wakes it. With no display there is nothing to show either, and
+    /// only a lockout to run out and what was typed to be let go once the screen
+    /// has been left alone.
     #[must_use]
     pub fn park_timeout(&self, now_ns: u64, wall: Option<Time64>) -> u64 {
+        let retry = self.retry.due_in(now_ns);
         if !self.sleep.is_awake() {
-            return NO_TIMEOUT_NS;
+            return retry.unwrap_or(NO_TIMEOUT_NS);
         }
+        let idle = self.idle.timeout(now_ns);
         let remaining = self
             .cooldown
             .remaining(now_ns, self.surface.selected_account());
+        if self.display == Display::Absent {
+            return park_timeout(None, remaining).min(idle);
+        }
         let clock = wall.and_then(|wall| {
             let next = self.teller.next_minute(wall)?;
             Some(
@@ -580,13 +630,18 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
                     .saturating_total_nanos(),
             )
         });
+        let drawn = |due: u64| due.max(retry.unwrap_or(0));
         [
-            self.surface.motion_due(now_ns, self.refresh),
-            self.scene.as_ref().and_then(|scene| scene.due_in(now_ns)),
-            Some(self.idle.timeout(now_ns)),
+            self.surface.motion_due(now_ns, self.refresh).map(drawn),
+            self.scene
+                .as_ref()
+                .and_then(|scene| scene.due_in(now_ns))
+                .map(drawn),
+            Some(idle),
             self.touch
                 .deadline_ns()
                 .map(|due| due.saturating_sub(now_ns)),
+            retry,
         ]
         .into_iter()
         .flatten()
@@ -603,17 +658,21 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// one that can is left holding it, so it wakes on black rather than on
     /// the screen it went dark over. Either way nothing more is shown, and no
     /// timer is armed, until input wakes it — but the black itself, to a
-    /// display that was still latching the last frame.
+    /// display that was still latching the last frame or whose device did not
+    /// answer. With no display it goes to rest all the same.
     pub fn sleep_if_idle(
         &mut self,
-        display: &mut dyn Presenter,
+        display: Option<&mut dyn Presenter>,
         now_ns: u64,
     ) -> Option<SwitchedOff> {
         if !self.sleep.is_awake() || !self.idle.is_due(now_ns) {
             return None;
         }
         self.rest();
-        self.show_at(0, display);
+        let Some(display) = display else {
+            return self.sleep.switch_off(None, true);
+        };
+        self.show_at(0, display, now_ns);
         self.sleep.switch_off(Some(display), true)
     }
 
@@ -631,18 +690,28 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// # Errors
     ///
     /// The display's refusal to switch back on. It stays asleep, and the next
-    /// input asks again.
+    /// input asks again, or, where its device did not answer, the screen itself
+    /// does before long.
     pub fn wake(
         &mut self,
-        display: &mut dyn Presenter,
+        display: Option<&mut dyn Presenter>,
         now_ns: u64,
         wall: Option<Time64>,
     ) -> Result<bool, DriverError> {
-        if !core::mem::take(&mut self.wake_owed) || !self.sleep.wake(Some(display))? {
+        if !self.wake_owed || self.retry.waits(now_ns) {
             return Ok(false);
         }
-        self.open(now_ns, wall);
-        Ok(true)
+        let woken = self.sleep.wake(display);
+        if woken.is_err_and(Retry::is_late) {
+            self.retry.late(now_ns, self.refresh.frame_ns());
+            return woken;
+        }
+        self.wake_owed = false;
+        self.retry.clear();
+        if woken == Ok(true) {
+            self.open(now_ns, wall);
+        }
+        woken
     }
 
     /// Begin the fade to black the screen leaves through.

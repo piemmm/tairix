@@ -192,13 +192,14 @@ enum DepthStart {
 }
 
 /// An attachment of a frame's colour: what is rendered to, what the tile
-/// buffer is cleared to instead of loading it, and what its samples are
-/// averaged into as each tile is stored.
+/// buffer is cleared to instead of loading it, what its samples are averaged into
+/// as each tile is stored, and whether anything reads what it leaves itself.
 struct Attached<'a> {
     view: &'a V3dView,
     format: Format,
     clear: Option<ClearValue>,
     averaged: Option<&'a V3dView>,
+    read: bool,
 }
 
 /// Why a pass is not run, where its attachments are none the V3D states.
@@ -264,7 +265,7 @@ impl<'a, P: Platform> Pass<'a, P> {
         };
         let whole = self.whole;
         let colours = self.targets.iter().filter_map(move |target| {
-            let value = cleared(target.load).filter(|_| !whole)?;
+            let value = cleared(target.load).filter(|_| !clears_in_tile(whole, target.view))?;
             Some(clear(target.view, Aspects::COLOR, value))
         });
         let depth = self
@@ -320,11 +321,10 @@ impl<'a, P: Platform> Pass<'a, P> {
     /// Whether a frame of its draws does anything: a pass whose clears are made
     /// before it and which draws nothing has none.
     fn renders(&self) -> bool {
-        let tile_clears = self.whole
-            && self
-                .targets
-                .iter()
-                .any(|target| target.resolve.is_some() || cleared(target.load).is_some());
+        let tile_clears = self.targets.iter().any(|target| {
+            clears_in_tile(self.whole, target.view)
+                && (target.resolve.is_some() || cleared(target.load).is_some())
+        });
         !self.draws.is_empty()
             || tile_clears
             || self
@@ -357,7 +357,7 @@ impl<'a, P: Platform> Pass<'a, P> {
         }
         if aspects == Aspects::NONE {
             DepthStart::Loaded
-        } else if self.whole && aspects == held {
+        } else if clears_in_tile(self.whole, target.view) && aspects == held {
             DepthStart::InTile(depth, stencil)
         } else {
             DepthStart::Before(aspects, ClearValue::DepthStencil { depth, stencil })
@@ -404,12 +404,14 @@ impl<'a, P: Platform> Pass<'a, P> {
     /// anything, those after it loading what the last left, and only the last
     /// averages.
     pub(crate) fn frame(&self, part: &Part) -> Result<FrameLists, Loss> {
-        let (clears, averages) = (self.whole && part.first(), self.whole && part.last);
+        let averages = self.whole && part.last;
         let attached = self.targets.iter().map(|target| Attached {
             view: target.view,
             format: target.format,
-            clear: cleared(target.load).filter(|_| clears),
+            clear: cleared(target.load)
+                .filter(|_| part.first() && clears_in_tile(self.whole, target.view)),
             averaged: target.resolve.filter(|_| averages),
+            read: target.view.kept() || !part.last || (target.resolve.is_some() && !averages),
         });
         let mut lists = frame_lists(self.tiling, self.contents, self.area, attached)?;
         if let Some(target) = &self.depth_stencil {
@@ -432,7 +434,9 @@ impl<'a, P: Platform> Pass<'a, P> {
             } else {
                 lists.loads.try_push(moved).map_err(fault)?;
             }
-            lists.stores.try_push(moved).map_err(fault)?;
+            if target.view.kept() || !part.last {
+                lists.stores.try_push(moved).map_err(fault)?;
+            }
         }
         Ok(lists)
     }
@@ -457,6 +461,7 @@ impl<'a, P: Platform> Pass<'a, P> {
         let mut lists = self.frame(part)?;
         let early = self.early(&lists);
         let mut frame = Writer::open(room, &lists, early)?;
+        let mut read = [0; RECORDS_BYTES];
         for draw in self.draws.within(part.draws.clone()).iter() {
             let (code, scratch) = draw.pipeline.placed()?;
             let drawing = draw.pipeline.drawing();
@@ -491,8 +496,7 @@ impl<'a, P: Platform> Pass<'a, P> {
                 sets: draw.sets,
                 slots: &program.slots,
             };
-            let indexed = index.is_some();
-            let counts = (0..records(&draw.count)).map(|at| counted(&draw.count, at, indexed));
+            let counts = Counting::of(draw.count, index.is_some(), &mut read);
             frame.draw(&call, bound, (index.as_ref(), counts))?;
         }
         frame.close(&mut lists)
@@ -521,6 +525,7 @@ impl<'a, P: Platform> Pass<'a, P> {
             format: target.format,
             clear: None,
             averaged: None,
+            read: true,
         };
         let mut lists = frame_lists(tiling, contents, self.area, iter::once(attached))?;
         let early = Early::default();
@@ -582,10 +587,17 @@ const fn cleared(load: Load) -> Option<ClearValue> {
     }
 }
 
+/// Whether a pass clears `view` in its tiles, its area the whole of them or not:
+/// what of a tile lies past its area is stored as it was loaded, but of an image
+/// no pass keeps nothing there is ever read.
+fn clears_in_tile(whole: bool, view: &V3dView) -> bool {
+    whole || !view.kept()
+}
+
 /// The lists of a frame tiled as `tiling` holding `contents`, its supertiles
 /// those `area` meets, whose colour targets are `attached` and which has no
-/// depth: each loaded or cleared, and stored once its samples are averaged
-/// where it says into what.
+/// depth: each loaded or cleared, and stored where it is read again, once its
+/// samples are averaged where it says into what.
 fn frame_lists<'a>(
     tiling: Tiling,
     contents: TileContents,
@@ -615,12 +627,18 @@ fn frame_lists<'a>(
         *lists.targets.get_mut(slot).ok_or(Loss::Fault)? = form.target;
         *lists.clears.get_mut(slot).ok_or(Loss::Fault)? = Some(Clear {
             pixel,
-            padded_blocks: attached.view.stated_padding(tiling.height),
+            padded_blocks: if attached.read {
+                attached.view.stated_padding(tiling.height)
+            } else {
+                0
+            },
         });
         if let Some(into) = attached.averaged {
             lists.stores.try_push(moved(into, true)?).map_err(fault)?;
         }
-        lists.stores.try_push(own).map_err(fault)?;
+        if attached.read {
+            lists.stores.try_push(own).map_err(fault)?;
+        }
     }
     Ok(lists)
 }
@@ -641,33 +659,63 @@ const fn records<M>(count: &DrawCount<'_, M>) -> u32 {
     }
 }
 
-/// What record `at` of `count` makes of a draw, of indices where `indexed`,
+/// The most bytes of a draw's records read in a turn: the CPU waits as long for a word of
+/// the memory it shares with the GPU as for the many a wide load brings.
+const RECORDS_BYTES: usize = 640;
+
+/// What each of a draw's records makes of it, of indices where `indexed`, in order, each
 /// read once.
-///
-/// # Errors
-///
-/// [`Loss::Fault`] for a record out of reach, or of more than the V3D draws at
-/// once.
-fn counted<P: Platform>(
-    count: &DrawCount<'_, V3dMemory<P>>,
-    at: u32,
+struct Counting<'a, 'r, P: Platform> {
+    count: DrawCount<'a, V3dMemory<P>>,
     indexed: bool,
-) -> Result<DrawCounts, Loss> {
-    let counts = match *count {
-        DrawCount::Direct(counts) => counts,
-        DrawCount::Indirect {
-            memory,
-            offset,
-            stride,
-            ..
-        } => {
-            let len = if indexed {
-                INDEXED_DRAW_RECORD_BYTES
-            } else {
-                DRAW_RECORD_BYTES
-            };
-            let mut bytes = [0; INDEXED_DRAW_RECORD_BYTES as usize];
-            let from = u64::from(at)
+    next: u32,
+    read: &'r mut [u8; RECORDS_BYTES],
+    /// Where the next lies in what is read, and how many are read from there on.
+    at: usize,
+    left: u32,
+}
+
+impl<'a, 'r, P: Platform> Counting<'a, 'r, P> {
+    /// Those of `count`, read through `read`.
+    fn of(
+        count: DrawCount<'a, V3dMemory<P>>,
+        indexed: bool,
+        read: &'r mut [u8; RECORDS_BYTES],
+    ) -> Self {
+        Self {
+            count,
+            indexed,
+            next: 0,
+            read,
+            at: 0,
+            left: 0,
+        }
+    }
+
+    /// The next record's words.
+    fn words(&mut self) -> Result<DrawCounts, Loss> {
+        let (memory, offset, stride) = match self.count {
+            DrawCount::Direct(counts) => return Ok(counts),
+            DrawCount::Indirect {
+                memory,
+                offset,
+                stride,
+                ..
+            } => (memory, offset, stride),
+        };
+        let len = if self.indexed {
+            INDEXED_DRAW_RECORD_BYTES
+        } else {
+            DRAW_RECORD_BYTES
+        } as usize;
+        let apart = usize::try_from(stride).map_err(fault)?;
+        if self.left == 0 {
+            let fit = (RECORDS_BYTES - len).checked_div(apart).unwrap_or(0);
+            let rest = records(&self.count) - self.next;
+            self.left = u32::try_from(fit).map_or(rest, |fit| rest.min(fit + 1));
+            self.at = 0;
+            let span = (self.left as usize - 1) * apart + len;
+            let from = u64::from(self.next)
                 .checked_mul(stride.into())
                 .and_then(|past| past.checked_add(offset))
                 .and_then(|from| usize::try_from(from).ok())
@@ -675,24 +723,42 @@ fn counted<P: Platform>(
             memory
                 .carve()
                 .ok_or(Loss::Fault)?
-                .read(from, &mut bytes[..len as usize])
+                .read(from, self.read.get_mut(..span).ok_or(Loss::Fault)?)
                 .map_err(fault)?;
-            let mut words = [0; 5];
-            for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                *word = u32::from_le_bytes(*bytes);
-            }
-            DrawCounts::of_record(words, indexed)
         }
-    };
-    let most = if indexed {
-        MAX_DRAW_INDICES
-    } else {
-        MAX_DRAW_INDEX + 1
-    };
-    if counts.positions <= most {
-        Ok(counts)
-    } else {
-        Err(Loss::Fault)
+        let record = self.read.get(self.at..self.at + len).ok_or(Loss::Fault)?;
+        let mut words = [0; 5];
+        for (word, bytes) in words.iter_mut().zip(record.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        self.at += apart;
+        self.left -= 1;
+        Ok(DrawCounts::of_record(words, self.indexed))
+    }
+}
+
+impl<P: Platform> Iterator for Counting<'_, '_, P> {
+    /// [`Loss::Fault`] for a record out of reach, or of more than the V3D draws at once.
+    type Item = Result<DrawCounts, Loss>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next == records(&self.count) {
+            return None;
+        }
+        let counts = self.words();
+        self.next += 1;
+        let most = if self.indexed {
+            MAX_DRAW_INDICES
+        } else {
+            MAX_DRAW_INDEX + 1
+        };
+        Some(counts.and_then(|counts| {
+            if counts.positions <= most {
+                Ok(counts)
+            } else {
+                Err(Loss::Fault)
+            }
+        }))
     }
 }
 
@@ -991,6 +1057,9 @@ impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
             return (self.attend)(1);
         }
         let mut written = None;
+        // What the shader record named last numbers vertices and instances from: every
+        // primitive after it is drawn by it until another is named.
+        let mut numbered = None;
         for counts in counts {
             (self.attend)(1)?;
             let counts = counts?;
@@ -1013,7 +1082,15 @@ impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
                 self.dirties[1] |= drawing.draws_dirty;
                 written.insert(self.once(call, &bound)?)
             };
-            self.record(call, (once, &bound), index.is_some(), &counts)?;
+            let vertex_base = if index.is_some() {
+                counts.base_vertex.cast_unsigned()
+            } else {
+                counts.first
+            };
+            let bases = [vertex_base, counts.first_instance];
+            if changes(&mut numbered, bases) {
+                self.record(call, (once, &bound), bases)?;
+            }
             self.vertices(call, (index, held), &counts)?;
         }
         Ok(())
@@ -1055,23 +1132,16 @@ impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
         })
     }
 
-    /// Write the programs of one record of `call`, `counts`, of indices where
-    /// `indexed`: its vertex stages' streams, its shader record, and the packet
+    /// Write the programs `call`'s vertices and instances numbered from `bases` are
+    /// drawn by: its vertex stages' streams, its shader record, and the packet
     /// naming it.
     fn record<D: Descriptors>(
         &mut self,
         call: &Call<'d, '_>,
         (once, bound): (&Once, &impl Fn(&'d DrawProgram) -> D),
-        indexed: bool,
-        counts: &DrawCounts,
+        bases: [u32; 2],
     ) -> Result<(), Loss> {
         let drawing = call.drawing;
-        let vertex_base = if indexed {
-            counts.base_vertex.cast_unsigned()
-        } else {
-            counts.first
-        };
-        let bases = [vertex_base, counts.first_instance];
         let [coordinate_states, vertex_states, _] = once.records;
         let coordinate = (&drawing.coordinate, coordinate_states, once.copy);
         let coordinate_uniforms = self.stream(call, coordinate, bound, bases)?;
@@ -1364,8 +1434,8 @@ impl<D: Descriptors> Values<'_, D> {
             Uniform::Scratch => call.scratch,
             Uniform::ScratchStride => call.drawing.scratch_bytes,
             Uniform::Discard => self.discard,
-            Uniform::Texture { record, channels } => {
-                texture_word(record_address(self.records.1, record)?, channels)
+            Uniform::Texture { record, words } => {
+                texture_word(record_address(self.records.1, record)?, words)
             }
             Uniform::VertexBase => self.bases[0],
             Uniform::InstanceBase => self.bases[1],

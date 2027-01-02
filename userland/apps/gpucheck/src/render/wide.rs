@@ -8,7 +8,8 @@
 //! that ends with a page. One over part of it clears its colour there alone and
 //! adds cells into it, nearer still; three of four samples clear it whole,
 //! resolved and then not, and draw cells crossing pixels into a part, which
-//! alone is averaged; and one adds two overlapping layers into a ten-bit and an
+//! alone is averaged, and three more do the same of samples and depths no pass
+//! keeps, the cells behind a rectangle; and one adds two overlapping layers into a ten-bit and an
 //! eleven-bit float target, past all the first holds, and draws them into a
 //! single float one at once, and then points, most of them of indices past
 //! their buffer.
@@ -168,11 +169,12 @@ const ADDED: [ColourTarget; 2] = [
 const SAMPLED: [ColourTarget; 1] = [target(RESOLVED_COLOUR, None, ColourMask::ALL)];
 
 /// Every picture's name, in the order the work leaves them.
-pub(crate) const PICTURES: [&str; 7] = [
+pub(crate) const PICTURES: [&str; 8] = [
     "the wide colour picture",
     "the wide picture of tags",
     "the wide picture of depths",
     "the wide averaged picture",
+    "the wide averaged picture of samples no pass keeps",
     "the wide ten-bit picture",
     "the wide eleven-bit picture",
     "the wide picture of single floats",
@@ -467,10 +469,24 @@ impl<'a> Wide<'a> {
     }
 
     /// Three passes over a target of four samples, the first and last of them
-    /// averaged: what the averages leave.
-    fn averaged(&self) -> Result<Vec<Vec<u8>>, Error> {
+    /// averaged: what the averages leave. Where the samples are not `kept`, nor
+    /// are the depths a nearer rectangle in the last hides its cells by.
+    fn averaged(&self, kept: bool) -> Result<Vec<Vec<u8>>, Error> {
         let attachment = ImageUsage::COLOR_ATTACHMENT;
-        let four = square(self.context, (RESOLVED_COLOUR, SIDE, 4), attachment)?;
+        let within = if kept {
+            ImageUsage::NONE
+        } else {
+            ImageUsage::TRANSIENT
+        };
+        let four = square(
+            self.context,
+            (RESOLVED_COLOUR, SIDE, 4),
+            attachment.with(within),
+        )?;
+        let deep = ImageUsage::DEPTH_STENCIL_ATTACHMENT.with(within);
+        let depth = (!kept)
+            .then(|| square(self.context, (DEPTH, SIDE, 4), deep))
+            .transpose()?;
         let averaged = square(
             self.context,
             (RESOLVED_COLOUR, SIDE, 1),
@@ -482,7 +498,8 @@ impl<'a> Wide<'a> {
             alpha_to_coverage: false,
         };
         let shades = (Shades::Colour, Topology::TriangleStrip);
-        let halved = self.pipeline(shades, &SAMPLED, (None, samples))?;
+        let tests = depth.is_some().then_some(NEARER);
+        let halved = self.pipeline(shades, &SAMPLED, (tests, samples))?;
         let bound = self.bound(0);
         let everything = rect(u32::from(SIDE), u32::from(SIDE));
         let [first, unaveraged, part] = SAMPLED_GROUNDS;
@@ -495,12 +512,20 @@ impl<'a> Wide<'a> {
                         resolve: resolves.then_some(&averaged.view),
                         load: Load::Clear(ClearValue::Float(ground)),
                     }],
-                    depth_stencil: None,
+                    depth_stencil: depth.as_ref().map(|depth| DepthStencilAttachment {
+                        view: &depth.view,
+                        depth_load: FARTHEST,
+                        stencil_load: Load::Keep,
+                    }),
                     area,
                 },
                 |drawer| {
                     let through = (viewport(1.0), everything);
-                    drawer.draw(&draw(&halved, &bound, through, 0), 0..SQUARE, cells)
+                    let halved = draw(&halved, &bound, through, 0);
+                    if depth.is_some() && !cells.is_empty() {
+                        drawer.draw(&halved, 0..SQUARE, FARTHER..FARTHER + 1)?;
+                    }
+                    drawer.draw(&halved, 0..SQUARE, cells)
                 },
             )
         };
@@ -596,7 +621,7 @@ pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), E
     let (near, transfer) = work.reach;
     let queues = (near, transfer, work.graphics);
     let wide = Wide::new(work.context, queues, &work.corners.1)?;
-    let [colour, tags, depth, averaged, ten, eleven, singles] = PICTURES;
+    let [colour, tags, depth, averaged, unkept, ten, eleven, singles] = PICTURES;
     let mut keep = |side, named: &[(&'static str, u32)], pictures: Vec<Vec<u8>>| {
         for (&(name, sample_bytes), bytes) in named.iter().zip(pictures) {
             left.push(Picture {
@@ -612,7 +637,14 @@ pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), E
         keep(SIDE, &[(colour, 4), (tags, 4), (depth, 4)], wide.passes()?);
     }
     if states_uses(work.device, &[(RESOLVED_COLOUR, RESOLVING)]) {
-        keep(SIDE, &[(averaged, 8)], wide.averaged()?);
+        keep(SIDE, &[(averaged, 8)], wide.averaged(true)?);
+    }
+    let sampled = FormatFeatures::DEPTH_STENCIL.with(FormatFeatures::MULTISAMPLED);
+    if states_uses(
+        work.device,
+        &[(RESOLVED_COLOUR, RESOLVING), (DEPTH, sampled)],
+    ) {
+        keep(SIDE, &[(unkept, 8)], wide.averaged(false)?);
     }
     let mixes = [
         (MIXED_FORMATS[0], ADDED_INTO),

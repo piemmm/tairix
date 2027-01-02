@@ -95,13 +95,17 @@ mod hardware;
 mod host;
 mod image;
 mod info;
+pub mod kit;
 mod memory;
 mod model;
 mod objects;
+mod parts;
 mod pass;
+mod pieced;
 mod pipeline;
 mod remote;
 mod render;
+mod requests;
 mod resource;
 mod room;
 mod rt;
@@ -110,6 +114,7 @@ mod serve;
 mod software;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+pub mod timing;
 mod transfer;
 mod wire;
 
@@ -124,7 +129,6 @@ pub use device::{
     CommandBuffer, Context, ContextDesc, Device, Export, Fence, Queue, Submission, Timeline,
 };
 pub use error::{Error, Loss, SubmitError};
-pub use fair::{Fair, FairGuard};
 pub use format::{Aspects, Format, FormatFeatures};
 pub use hardware::{
     BufferRange, ClientRegion, Commands, Counts, DrawCommand, DrawCount, Draws, Hardware, Job,
@@ -150,6 +154,7 @@ pub use pass::{
     Indirect, Load, Pass, Rect, Viewport, DRAW_RECORD_BYTES, INDEXED_DRAW_RECORD_BYTES,
     MAX_DRAW_VERTEX_BUFFERS, MAX_PASS_ATTACHMENTS,
 };
+pub use pieced::{Pieced, Pieces};
 pub use pipeline::{ComputePipeline, ComputePipelineDesc, MAX_DISPATCH_SETS, MAX_PUSH_BYTES};
 pub use render::{
     Blend, BlendFactor, BlendOp, ColourMask, ColourTarget, CullMode, DepthBias, DepthStencilState,

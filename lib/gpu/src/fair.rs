@@ -108,9 +108,8 @@ impl<T> Fair<T> {
     }
 
     /// How many turns it has given: one each time it is locked.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn turns(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn turns(&self) -> usize {
         self.turns.lock().given
     }
 

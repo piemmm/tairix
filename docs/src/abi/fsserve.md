@@ -78,7 +78,8 @@ the request it asked: a count no larger than the span, a name that is a path
 component, a security record within its bounds, a listing that makes
 progress. A reply that fails is a malformed answer: the call fails closed and
 the volume reads as degraded until the driver answers cleanly again. The
-driver refuses a request the kernel could not have sent.
+driver refuses a request the kernel could not have sent. That a caller was ended
+(`Interrupted`) is the kernel's alone to say: a reply carrying that code is malformed.
 
 ## Offering a volume
 

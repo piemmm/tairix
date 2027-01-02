@@ -22,6 +22,14 @@ tairix-gpucheck = { path = "../../../userland/apps/gpucheck", version = "=0.0.0"
 # The planes a shape's texels are copied in, and the channel a client's work
 # reaches the driver over.
 tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
+# The demo's engine and its scene.
+tairix-daymark = { path = "../../../userland/apps/daymark", version = "=0.0.0" }
+# The game's GPU engine and the scene it draws, the runner that scene is generated
+# across, and the surface its picture is held in.
+tairix-wintersun-app = { path = "../../../userland/games/wintersun/app", version = "=0.0.0", default-features = false, features = ["gpu"] }
+tairix-wintersun-figure = { path = "../../../userland/games/wintersun/figure", version = "=0.0.0" }
+tairix-parallel = { path = "../../../lib/parallel", version = "=0.0.0", default-features = false, features = ["test-util"] }
+tairix-reclaim = { path = "../../../lib/reclaim", version = "=0.0.0" }
 # The clock both devices read their deadlines from.
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # The recorder the engine's decisions go to.

@@ -57,12 +57,14 @@ pub(super) struct Rendering {
 }
 
 /// An attachment of a rendering instance: its view, the view its samples
-/// are averaged into, and what it is cleared to, else loaded.
+/// are averaged into, what it is cleared to, else loaded, and whether it is
+/// stored.
 #[derive(Copy, Clone)]
 struct Attachment {
     view: u64,
     resolve: Option<u64>,
     clear: Option<Clear>,
+    stored: bool,
 }
 
 /// A clear as an attachment names it: a colour's kind and its bits, or a
@@ -651,7 +653,11 @@ fn attachment(words: &mut Words<'_>) -> Option<Attachment> {
         _ => return None,
     };
     let load = words.i32()?;
-    words.word(0)?;
+    let stored = match words.i32()? {
+        0 => true,
+        1 => false,
+        _ => return None,
+    };
     let value = match words.u32()? {
         0 => {
             let kind = words.u32()?;
@@ -673,6 +679,7 @@ fn attachment(words: &mut Words<'_>) -> Option<Attachment> {
         view,
         resolve,
         clear,
+        stored,
     })
 }
 
@@ -1152,13 +1159,15 @@ impl Host {
         copy_mirrored(&mut commands, &uploaded, Direction::ToBuffer)?;
         host_images::run(&gpu, &commands)?;
         self.write_back(state, context, &uploaded)?;
+        Self::note_stored(state, context, &run.rendering)?;
         state.rendered += 1;
         Some(())
     }
 
     /// Mirror each of `rendering`'s attachments and resolves on the
-    /// reference, refused where a multisampled one is loaded: no sample of
-    /// one outlives the instance drawing it.
+    /// reference, refused where one is loaded that its last instance did not
+    /// store, or a multisampled one is: no sample of one outlives the instance
+    /// drawing it.
     fn mirror_attachments(
         &self,
         state: &HostState,
@@ -1182,7 +1191,35 @@ impl Host {
             let Some(Object::Image(image)) = objects.get(&view.image) else {
                 return None;
             };
-            (image.samples == 1 || attachment.clear.is_some()).then_some(())?;
+            let kept = image.samples == 1 && image.stored;
+            (kept || attachment.clear.is_some()).then_some(())?;
+        }
+        Some(())
+    }
+
+    /// Note what `rendering` stored of its attachments' images, and what it
+    /// averaged into.
+    fn note_stored(state: &mut HostState, context: Context, rendering: &Rendering) -> Option<()> {
+        let objects = &mut state.contexts.get_mut(context)?.objects;
+        let attachments = rendering
+            .colour
+            .iter()
+            .chain(&rendering.depth)
+            .chain(&rendering.stencil);
+        for attachment in attachments {
+            let own = (attachment.view, attachment.stored);
+            for (view, stored) in
+                core::iter::once(own).chain(attachment.resolve.map(|view| (view, true)))
+            {
+                let Object::View(view) = objects.get(&view)? else {
+                    return None;
+                };
+                let image = view.image;
+                let Object::Image(image) = objects.get_mut(&image)? else {
+                    return None;
+                };
+                image.stored = stored;
+            }
         }
         Some(())
     }

@@ -126,21 +126,24 @@ const UNIFORM_BASE_Z: u8 = 15;
 const UNIFORM_TEXTURE: u8 = 16;
 const UNIFORM_SAMPLER: u8 = 17;
 const UNIFORM_VIEW: u8 = 18;
-const UNIFORM_QUAD_SAMPLER: u8 = 19;
-const UNIFORM_VERTEX_BASE: u8 = 20;
-const UNIFORM_INSTANCE_BASE: u8 = 21;
-const UNIFORM_ATTRIBUTE: u8 = 22;
-const UNIFORM_ATTRIBUTE_LAST: u8 = 23;
-const UNIFORM_ZEROS: u8 = 24;
-const UNIFORM_X_SCALE: u8 = 25;
-const UNIFORM_Y_SCALE: u8 = 26;
-const UNIFORM_Z_SCALE: u8 = 27;
-const UNIFORM_Z_OFFSET: u8 = 28;
-const UNIFORM_BLEND_CONSTANT: u8 = 29;
-const UNIFORM_BOUND_ON_BLOCKS: u8 = 30;
+const UNIFORM_VERTEX_BASE: u8 = 19;
+const UNIFORM_INSTANCE_BASE: u8 = 20;
+const UNIFORM_ATTRIBUTE: u8 = 21;
+const UNIFORM_ATTRIBUTE_LAST: u8 = 22;
+const UNIFORM_ZEROS: u8 = 23;
+const UNIFORM_X_SCALE: u8 = 24;
+const UNIFORM_Y_SCALE: u8 = 25;
+const UNIFORM_Z_SCALE: u8 = 26;
+const UNIFORM_Z_OFFSET: u8 = 27;
+const UNIFORM_BLEND_CONSTANT: u8 = 28;
+const UNIFORM_BOUND_ON_BLOCKS: u8 = 29;
+/// Whether what a sampler is read for returns halves, and whether it is made for
+/// whole quads.
+const SAMPLER_HALVES: u8 = 1;
+const SAMPLER_QUADS: u8 = 1 << 1;
 /// The first of the kinds of the bytes a binding is asked for: one for each of
 /// [`WITHIN_BYTES`], so that an entry takes no more than its place does.
-const UNIFORM_WITHIN: u8 = 31;
+const UNIFORM_WITHIN: u8 = 30;
 /// How many a program asks for: what one access of its moves.
 const WITHIN_BYTES: [u32; 5] = [2, 4, 8, 12, 16];
 /// A kind no entry is of.
@@ -601,10 +604,9 @@ pub(super) const fn entry_bytes(uniform: Uniform) -> usize {
     match uniform {
         Uniform::Constant(_)
         | Uniform::Push(_)
-        | Uniform::Sampler { .. }
         | Uniform::Attribute(_)
         | Uniform::AttributeLast(_) => 1 + 4,
-        Uniform::Texture { .. } => 1 + 4 + 1,
+        Uniform::Texture { .. } | Uniform::Sampler { .. } => 1 + 4 + 1,
         Uniform::BlendConstant { .. } => 1 + 1,
         Uniform::Address { .. } | Uniform::Range { .. } => 1 + 2 * 4,
         Uniform::View { .. } => 1 + 2 * 4 + 1,
@@ -676,10 +678,20 @@ pub(super) fn answer(program: &Program) -> Vec<u8> {
 
 pub(super) fn put_uniform(w: &mut Writer<Refusable>, uniform: Uniform) {
     match uniform {
-        Uniform::Texture { record, channels } => {
+        Uniform::Texture { record, words } => {
             w.u8(UNIFORM_TEXTURE);
             w.u32(record);
-            w.u8(channels);
+            w.u8(words);
+            return;
+        }
+        Uniform::Sampler {
+            record,
+            halves,
+            quads,
+        } => {
+            w.u8(UNIFORM_SAMPLER);
+            w.u32(record);
+            w.u8(flag(halves, SAMPLER_HALVES) | flag(quads, SAMPLER_QUADS));
             return;
         }
         Uniform::View {
@@ -734,14 +746,6 @@ pub(super) fn put_uniform(w: &mut Writer<Refusable>, uniform: Uniform) {
         Uniform::Scratch => (UNIFORM_SCRATCH, [None; 2]),
         Uniform::ScratchStride => (UNIFORM_SCRATCH_STRIDE, [None; 2]),
         Uniform::Discard => (UNIFORM_DISCARD, [None; 2]),
-        Uniform::Sampler {
-            record,
-            quads: false,
-        } => (UNIFORM_SAMPLER, [Some(record), None]),
-        Uniform::Sampler {
-            record,
-            quads: true,
-        } => (UNIFORM_QUAD_SAMPLER, [Some(record), None]),
         Uniform::VertexBase => (UNIFORM_VERTEX_BASE, [None; 2]),
         Uniform::InstanceBase => (UNIFORM_INSTANCE_BASE, [None; 2]),
         Uniform::Attribute(attribute) => (UNIFORM_ATTRIBUTE, [Some(attribute), None]),
@@ -753,6 +757,7 @@ pub(super) fn put_uniform(w: &mut Writer<Refusable>, uniform: Uniform) {
         Uniform::Viewport(ViewportTerm::ZScale) => (UNIFORM_Z_SCALE, [None; 2]),
         Uniform::Viewport(ViewportTerm::ZOffset) => (UNIFORM_Z_OFFSET, [None; 2]),
         Uniform::Texture { .. }
+        | Uniform::Sampler { .. }
         | Uniform::View { .. }
         | Uniform::BlendConstant { .. }
         | Uniform::Within { .. } => return,
@@ -789,16 +794,17 @@ pub(super) fn take_uniform(r: &mut Reader<'_>) -> Result<Uniform, WireError> {
         UNIFORM_DISCARD => Uniform::Discard,
         UNIFORM_TEXTURE => Uniform::Texture {
             record: r.u32()?,
-            channels: r.u8()?,
+            words: r.u8()?,
         },
-        UNIFORM_SAMPLER => Uniform::Sampler {
-            record: r.u32()?,
-            quads: false,
-        },
-        UNIFORM_QUAD_SAMPLER => Uniform::Sampler {
-            record: r.u32()?,
-            quads: true,
-        },
+        UNIFORM_SAMPLER => {
+            let record = r.u32()?;
+            let how = flags(r, SAMPLER_HALVES | SAMPLER_QUADS)?;
+            Uniform::Sampler {
+                record,
+                halves: how & SAMPLER_HALVES != 0,
+                quads: how & SAMPLER_QUADS != 0,
+            }
+        }
         UNIFORM_VIEW => Uniform::View {
             binding: r.u32()?,
             element: r.u32()?,

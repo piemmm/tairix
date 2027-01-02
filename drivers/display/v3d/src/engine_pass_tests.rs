@@ -9,7 +9,9 @@ use alloc::vec::Vec;
 
 use tairix_abi::Duration64;
 use tairix_gpu::testing::compute::{Given, Held, SoftwareGpu};
-use tairix_gpu::testing::draw::{tested_first, Pictures, Scene, SceneCount, SceneDraw, ScenePass};
+use tairix_gpu::testing::draw::{
+    tested_first, Kept, Pictures, Scene, SceneCount, SceneDraw, ScenePass,
+};
 use tairix_gpu::{
     AddressMode, Blend, BlendFactor, BlendOp, ClearValue, ColourMask, ColourTarget, CompareOp,
     Context, ContextDesc, CullMode, DepthStencilState, Error, Filter, Format, ImageDimension,
@@ -47,7 +49,17 @@ impl Rig {
         context: &Context,
         scene: Scene<'_>,
     ) -> Result<Pictures, Error> {
-        let drawn = scene.draw(context, DEADLINE)?;
+        self.draw_keeping(context, scene, Kept::All)
+    }
+
+    /// The same, the targets `kept` says alone kept past a pass.
+    fn draw_keeping(
+        &mut self,
+        context: &Context,
+        scene: Scene<'_>,
+        kept: Kept,
+    ) -> Result<Pictures, Error> {
+        let drawn = scene.draw_keeping(context, DEADLINE, kept)?;
         self.settle();
         drawn.fence().wait(Duration64::ZERO)?;
         drawn.pictures()
@@ -56,9 +68,14 @@ impl Rig {
 
 /// `drawn` is what the software device leaves of `scene`.
 pub(super) fn matches(what: &str, drawn: &Pictures, scene: Scene<'_>) {
+    matches_keeping(what, drawn, (scene, Kept::All));
+}
+
+/// The same, the targets `kept` says alone kept past a pass.
+fn matches_keeping(what: &str, drawn: &Pictures, (scene, kept): (Scene<'_>, Kept)) {
     let expected = SoftwareGpu::new(LANES)
         .expect("a software device")
-        .draw(scene)
+        .draw_keeping(scene, kept)
         .expect("drawn by software");
     for (at, (drawn, expected)) in drawn.colour.iter().zip(&expected.colour).enumerate() {
         let differs = tairix_fuzzseed::first_difference(drawn, expected);
@@ -70,8 +87,17 @@ pub(super) fn matches(what: &str, drawn: &Pictures, scene: Scene<'_>) {
 }
 
 /// A scene drawn on the V3D leaves what the software device leaves of it, no
-/// rule of the GPU's broken: the GPU it was drawn on, and what it left.
+/// rule of the GPU's broken, and leaves it too with every target nothing reads
+/// between its passes of an image none keeps: the GPU it was drawn on, and what
+/// it left.
 fn agrees<'a>(what: &str, scene: impl Fn() -> Scene<'a>) -> (Rig, Pictures) {
+    let mut unkept = rig();
+    let context = unkept.context();
+    let drawn = unkept.draw_keeping(&context, scene(), Kept::Read);
+    assert_eq!(unkept.model.breaches(), [], "{what}, unkept");
+    let drawn = drawn.unwrap_or_else(|refused| panic!("{what}, unkept: {refused:?}"));
+    matches_keeping(&format!("{what}, unkept"), &drawn, (scene(), Kept::Read));
+
     let mut rig = rig();
     let drawn = rig.draw(scene());
     assert_eq!(rig.model.breaches(), [], "{what}");
@@ -888,7 +914,8 @@ fn a_draw_tested_first_shares_no_frame_with_a_program_writing_depths() {
     let targets = [replacing(Format::Rgba8Unorm)];
     let counts = [vec![Given::Buffer(vec![0; 70 * 40])]];
     let deep = [0.5f32.to_bits()];
-    for (draws, expected) in cases {
+    let each = |case| [Kept::All, Kept::Read].map(|kept| (case, kept));
+    for ((draws, expected), kept) in cases.into_iter().flat_map(each) {
         let rig = rig();
         let context = rig.context();
         let scene = Scene {
@@ -905,7 +932,9 @@ fn a_draw_tested_first_shares_no_frame_with_a_program_writing_depths() {
                     .collect(),
             )],
         };
-        let _drawn = scene.draw(&context, DEADLINE).expect("submitted");
+        let _drawn = scene
+            .draw_keeping(&context, DEADLINE, kept)
+            .expect("submitted");
         let work = rig.engine.shared.work.lock();
         let commands = work.jobs.front().expect("a job queued").commands();
         let pass = commands
@@ -926,11 +955,13 @@ fn a_draw_tested_first_shares_no_frame_with_a_program_writing_depths() {
                 if first { 0 } else { 2 },
                 "{draws:?}: {part:?}"
             );
-            // Its samples and its depths, and their average.
+            // Its samples and its depths, where a frame after it or the scene reads
+            // them, and at the last their average.
+            let read = kept == Kept::All || !last;
             assert_eq!(
                 lists.stores.len(),
-                2 + usize::from(last),
-                "{draws:?}: {part:?}"
+                2 * usize::from(read) + usize::from(last),
+                "{draws:?}, {kept:?}: {part:?}"
             );
         }
     }
@@ -1745,6 +1776,34 @@ fn a_record_past_its_buffer_s_indices_draws_as_noughts_there_would() {
             });
             assert!(drawn.colour[0].iter().any(|&byte| byte != 0), "{what}");
         }
+    }
+}
+
+/// Each record of a draw is taken once and in its place, however many there are and
+/// however far apart: packed, in runs the CPU reads at once, and each past the next run.
+#[test]
+fn every_record_of_a_draw_is_taken_however_far_apart_they_lie() {
+    const RECORDS: u32 = 75;
+    let indices = eight(IndexFormat::U32, false);
+    let of = (Topology::Triangles, false);
+    for words in [5usize, 6, 32, 160, 161, 200] {
+        let mut records = vec![0; words * RECORDS as usize];
+        for (at, record) in (0..RECORDS).zip(records.chunks_mut(words)) {
+            // Its own triangle of the indices, counted from a vertex few others are.
+            record[..5].copy_from_slice(&[3, 1 + at % 2, at % 5, at % 11, 0]);
+            record[5..].fill(at);
+        }
+        let stride = u32::try_from(4 * words).expect("small");
+        let (_, drawn) = agrees(&format!("{stride} bytes apart"), || {
+            let mut scene = listed(of, (IndexFormat::U32, &indices), &[], &ADDING);
+            scene.passes[0].draws[0].count = SceneCount::Indirect {
+                records: &records,
+                count: RECORDS,
+                stride,
+            };
+            scene
+        });
+        assert!(drawn.colour[0].iter().any(|&byte| byte != 0));
     }
 }
 

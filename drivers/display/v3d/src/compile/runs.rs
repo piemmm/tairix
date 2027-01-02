@@ -184,6 +184,17 @@ pub(super) fn most_stored(threads: Threads) -> usize {
     MOST_WORDS.min(writes.saturating_sub(1))
 }
 
+/// How many scalars `plan` moves.
+const fn scalars(plan: &Plan) -> usize {
+    match *plan {
+        Plan::Words(words) => words as usize,
+        Plan::Scalars {
+            scalars: (from, to),
+            ..
+        } => to.saturating_sub(from) as usize,
+    }
+}
+
 /// Each scalar `plan` moves.
 pub(super) fn parts(shader: &Shader, plan: &Plan) -> Result<Vec<Part>, Refusal> {
     let mut out = Vec::new();
@@ -269,8 +280,14 @@ impl Places {
     }
 
     /// Whether storing through `inst` joins words, each access moving `most` at
-    /// most: what it does where a lane's end past its buffer is then apart.
-    pub(super) fn joins(&self, shader: &Shader, inst: &Inst, most: usize) -> Result<bool, Refusal> {
+    /// most: what it does where a lane's end past its buffer is then apart. Every
+    /// scalar looked at is one fewer of `room`.
+    pub(super) fn joins(
+        &self,
+        shader: &Shader,
+        inst: &Inst,
+        (most, room): (usize, &mut usize),
+    ) -> Result<bool, Refusal> {
         let Inst::Store {
             root: Root::Binding(_),
             ptr,
@@ -281,6 +298,7 @@ impl Places {
             return Ok(false);
         };
         let plan = shader.plans.get(plan as usize).ok_or(Refusal::Malformed)?;
+        *room = room.checked_sub(scalars(plan)).ok_or(Refusal::Budget)?;
         let accesses = accesses(parts(shader, plan)?, self.pointer(shader, ptr), most)?;
         Ok(accesses.iter().any(|access| access.words() > 1))
     }

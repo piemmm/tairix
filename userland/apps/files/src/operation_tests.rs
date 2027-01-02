@@ -513,9 +513,9 @@ fn a_bar_off_show_is_neither_drawn_nor_woken_for() {
     assert!(!pace.on_show());
     assert!(!pace.due(1_000));
     assert_eq!(pace.deadline(), None);
-    pace.observe(&WindowEvent::Focus {
+    pace.observe(&WindowEvent::Shown {
         window_id: WINDOW_ID,
-        focused: true,
+        shown: true,
     });
     assert!(pace.on_show());
     assert!(pace.due(1_000), "shown again, it is drawn at once");

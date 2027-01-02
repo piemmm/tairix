@@ -24,7 +24,7 @@ const STALL_STEPS: u32 = 1 << 16;
 /// A clock that moves only to pass every deadline once the engine's thread
 /// ends.
 #[derive(Default)]
-struct Moved(AtomicU64);
+pub(crate) struct Moved(AtomicU64);
 
 impl MonotonicClock for Moved {
     fn now_ns(&self) -> u64 {
@@ -55,7 +55,7 @@ impl MonotonicClock for Seconds {
 
 /// The engine's decisions, kept where the test reads them.
 #[derive(Clone, Default)]
-struct Kept(Arc<Mutex<Vec<Record>>>);
+pub(crate) struct Kept(Arc<Mutex<Vec<Record>>>);
 
 impl Recorder<Record> for Kept {
     fn record(&mut self, record: Record) {
@@ -100,7 +100,7 @@ impl Drop for Stopping<'_> {
 
 /// What `work` leaves of the V3D over `model`, its engine stepped on a thread of its
 /// own meanwhile and no rule of the hardware's broken.
-fn on_the_v3d<T>(model: &Model, kept: &Kept, work: impl FnOnce(&Device) -> T) -> T {
+pub(crate) fn on_the_v3d<T>(model: &Model, kept: &Kept, work: impl FnOnce(&Device) -> T) -> T {
     let clock = Arc::new(Moved::default());
     let (v3d, mut engine) = tairix_drv_display_v3d::open(
         model.clone(),

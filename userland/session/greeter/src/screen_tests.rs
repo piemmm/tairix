@@ -88,6 +88,8 @@ impl Drawn {
 struct Login {
     screen: LoginScreen<Inline<Authority>>,
     panel: Panel,
+    /// The latest it was told that it is.
+    now_ns: u64,
 }
 
 impl Deref for Login {
@@ -108,8 +110,13 @@ impl Login {
     /// Show what the screen owes, answering what that put on the display.
     fn draw(&mut self) -> Present {
         self.panel.took = Present::Nothing;
-        self.screen.show(&mut self.panel);
+        self.screen.show(&mut self.panel, self.now_ns);
         self.panel.took
+    }
+
+    fn draw_at(&mut self, now_ns: u64) -> Present {
+        self.now_ns = now_ns;
+        self.draw()
     }
 
     /// The bytes the display scans.
@@ -133,27 +140,27 @@ impl Login {
 
     fn open(&mut self, now_ns: u64, wall: Option<Time64>) -> Present {
         self.screen.open(now_ns, wall);
-        self.draw()
+        self.draw_at(now_ns)
     }
 
     fn begin_session_fade(&mut self, now_ns: u64) -> Present {
         self.screen.begin_session_fade(now_ns);
-        self.draw()
+        self.draw_at(now_ns)
     }
 
     fn session_fade_step(&mut self, now_ns: u64) -> Present {
         self.screen.session_fade_step(now_ns);
-        self.draw()
+        self.draw_at(now_ns)
     }
 
     fn sleep_if_idle(&mut self, now_ns: u64) -> Option<SwitchedOff> {
-        self.screen.sleep_if_idle(&mut self.panel, now_ns)
+        self.screen.sleep_if_idle(Some(&mut self.panel), now_ns)
     }
 
     /// Wake the display for input it slept through, then show what the screen owes.
     fn wake(&mut self, now_ns: u64) -> Result<Present, DriverError> {
-        let woke = self.screen.wake(&mut self.panel, now_ns, None)?;
-        let present = self.draw();
+        let woke = self.screen.wake(Some(&mut self.panel), now_ns, None)?;
+        let present = self.draw_at(now_ns);
         assert!(
             woke || present == Present::Nothing,
             "a sleeping screen drew"
@@ -172,7 +179,7 @@ fn round(login: &mut Login, now_ns: u64) -> Drawn {
         answer = Some(step.answer);
     }
     Drawn {
-        present: login.draw(),
+        present: login.draw_at(now_ns),
         verified,
         answer,
     }
@@ -283,10 +290,13 @@ fn screen_in(accounts: Vec<AccountTile>, authority: Authority, theme: Theme) -> 
         Inline::new(authority),
         alloc::boxed::Box::new(tairix_parallel::Serial),
     );
-    Login {
+    let mut login = Login {
         screen,
         panel: Panel::switchable(),
-    }
+        now_ns: 0,
+    };
+    login.screen.take_display(&mut login.panel);
+    login
 }
 
 /// The shipped theme with reduced motion: every animation lands at once.
@@ -1700,6 +1710,9 @@ enum Latching {
     Told,
     /// And it says so only in answer.
     Untold,
+    /// Nothing says: its device does not answer, which comes out only once a
+    /// frame has been drawn for it.
+    Silent,
 }
 
 /// A display that shows one frame of its own, records what it was shown and
@@ -1720,6 +1733,8 @@ struct Panel {
     seen: Vec<Seen>,
     /// What was drawn since it was last asked.
     took: Present,
+    /// The frames its device was given and did not take.
+    asked: u32,
 }
 
 impl Panel {
@@ -1735,6 +1750,7 @@ impl Panel {
             engine: None,
             seen: Vec::new(),
             took: Present::Nothing,
+            asked: 0,
         }
     }
 
@@ -1774,17 +1790,35 @@ impl Panel {
 
     fn draw(&mut self, damage: &Region, draw: &mut DrawInPlace<'_>) -> Result<(), DriverError> {
         let stride = self.mode.stride_bytes;
+        if self.latching == Latching::Silent {
+            // In a frame it does not come to show.
+            return draw(&mut self.frame.clone(), stride, damage);
+        }
         draw(&mut self.frame, stride, damage)?;
         let screen = Rect::new(0, 0, self.mode.width_px, self.mode.height_px);
         self.took = Present::of(damage, screen);
         Ok(())
     }
 
-    fn show(&mut self, opacity: u8) {
+    /// Whether a frame is drawn for it at all.
+    fn takes(&mut self) -> Result<(), DriverError> {
+        if matches!(self.latching, Latching::Told | Latching::Untold) {
+            self.asked += 1;
+            return Err(DriverError::Busy);
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, opacity: u8) -> Result<(), DriverError> {
+        if self.latching == Latching::Silent {
+            self.asked += 1;
+            return Err(DriverError::DeviceOffline);
+        }
         self.lit = true;
         self.opacity = opacity;
         let black = opacity == 0 || is_black(&self.frame);
         self.seen.push(Seen::Shown { black });
+        Ok(())
     }
 }
 
@@ -1815,15 +1849,12 @@ impl Presenter for Panel {
         damage: &Region,
         draw: &mut DrawInPlace<'_>,
     ) -> Result<(), DriverError> {
-        if self.latching != Latching::No {
-            return Err(DriverError::Busy);
-        }
+        self.takes()?;
         if damage.is_empty() {
             return Ok(());
         }
         self.draw(damage, draw)?;
-        self.show(u8::MAX);
-        Ok(())
+        self.show(u8::MAX)
     }
 
     fn set_power(&mut self, power: DisplayPower) -> Result<(), DriverError> {
@@ -1887,9 +1918,7 @@ impl LayerPresenter for Panel {
         base: Option<Base<'_, '_>>,
         layers: &[AccelLayer],
     ) -> Result<(), DriverError> {
-        if self.latching != Latching::No {
-            return Err(DriverError::Busy);
-        }
+        self.takes()?;
         assert!(layers.is_empty(), "the screen is one frame");
         let base = base.expect("the screen's own frame");
         let BaseFrame::Drawn { damage, draw } = base.frame else {
@@ -1900,8 +1929,7 @@ impl LayerPresenter for Panel {
             self.draw(damage, draw)?;
         }
         self.engine.unwrap_or(Err(DriverError::Unsupported))?;
-        self.show(base.opacity);
-        Ok(())
+        self.show(base.opacity)
     }
 }
 
@@ -2552,7 +2580,7 @@ fn a_lost_seat_does_not_change_how_the_fade_is_shown() {
     let start = settled_ns();
     login.begin_session_fade(start);
     login.session_fade_step(start + settled_ns());
-    assert!(login.display_dims);
+    assert_eq!(login.display, super::Display::Dimming);
     assert!(login.panel.seen.is_empty());
 }
 
@@ -2579,11 +2607,11 @@ fn a_display_that_dims_sleeps_and_wakes_through_black() {
 }
 
 /// A display still reading the last frame takes nothing, whether it says so before it is
-/// asked or in answer, and everything that changed meanwhile is on the next frame it
-/// takes: pointer, ribbon and what was typed.
+/// asked or in answer, nor does one whose device is silent, and everything that changed
+/// meanwhile is on the next frame it takes: pointer, ribbon and what was typed.
 #[test]
 fn what_changed_while_the_display_was_busy_is_shown_when_it_is_ready() {
-    for latching in [Latching::Told, Latching::Untold] {
+    for latching in [Latching::Told, Latching::Untold, Latching::Silent] {
         let mut login = ribboned();
         login.set_pointer(arrow());
         login.repaint();
@@ -2600,7 +2628,7 @@ fn what_changed_while_the_display_was_busy_is_shown_when_it_is_ready() {
         assert_eq!(login.frame(), before, "nothing was drawn under the display");
 
         login.panel.latching = Latching::No;
-        assert_ne!(login.draw(), Present::Nothing);
+        assert_ne!(login.draw_at(2 * SEC), Present::Nothing);
         let shown = login.frame().to_vec();
         login.repaint();
         assert!(
@@ -2608,6 +2636,164 @@ fn what_changed_while_the_display_was_busy_is_shown_when_it_is_ready() {
             "something that changed was left out"
         );
     }
+}
+
+/// A frame the display's device did not answer, or that it was too far behind to take, is
+/// asked for again, awake or asleep, though nothing else would wake the screen: a frame
+/// later at first, and less and less often while nothing comes, whatever moves or is typed
+/// meanwhile. Regression: it was forgotten, and what it alone had to show never came up;
+/// then a ribbon had one drawn and asked for at its own pace.
+#[test]
+fn a_frame_the_display_did_not_answer_is_asked_for_again() {
+    let frame = RefreshRate::ASSUMED.frame_ns();
+    for (panel, moves) in [(Panel::fixed(), false), (Panel::dimming(), true)] {
+        let mut login = ready_on(Panel {
+            can_switch: false,
+            ..panel
+        });
+        assert!(!moves || login.raise_ribbon(0));
+        for latching in [Latching::Silent, Latching::Untold] {
+            login.panel.latching = latching;
+            login.panel.asked = 0;
+            let (mut now, mut wait) = (login.now_ns, frame);
+            assert_eq!(login.repaint(), Present::Nothing);
+            for asked in 1..=8 {
+                assert_eq!(login.panel.asked, asked);
+                assert_eq!(login.park_timeout(now, None), wait);
+                input(&mut login, &typed('x'), now + wait / 2);
+                login.refresh(now + wait - 1, None);
+                login.draw_at(now + wait - 1);
+                assert_eq!(login.panel.asked, asked, "not before its time");
+                now += wait;
+                assert_eq!(login.draw_at(now), Present::Nothing);
+                wait = (2 * wait).min(SEC);
+            }
+            assert_eq!(wait, SEC, "once a second at the least");
+            login.panel.latching = Latching::No;
+            assert_eq!(login.draw_at(now + wait), Present::Whole, "it is owed yet");
+            assert!(moves || login.park_timeout(now + wait, None) > SEC);
+        }
+
+        let slept = login.now_ns + SLEPT;
+        login.panel.latching = Latching::Silent;
+        assert_eq!(login.sleep_if_idle(slept), Some(SwitchedOff::Blanked));
+        assert_eq!(
+            login.park_timeout(slept, None),
+            frame,
+            "as soon as the first time"
+        );
+        login.panel.latching = Latching::No;
+        login.panel.seen.clear();
+        login.draw_at(slept + frame);
+        assert_eq!(login.panel.seen, [Seen::Shown { black: true }]);
+        assert_eq!(login.park_timeout(slept + frame, None), NO_TIMEOUT_NS);
+    }
+}
+
+/// A strength the display would not show, the screen back at the one it shows, is asked
+/// for no longer, so nothing due is left to wake for at once and for ever.
+#[test]
+fn nothing_is_asked_for_again_once_the_display_shows_the_screen() {
+    let mut login = ready();
+    login.panel.latching = Latching::Silent;
+    let Login { screen, panel, .. } = &mut login;
+    screen.show_at(200, panel, 0);
+    assert!(login.park_timeout(0, None) < SEC);
+    assert_eq!(login.draw_at(SEC), Present::Nothing);
+    assert_eq!(login.park_timeout(SEC, None), resting(SEC));
+}
+
+/// Regression: the input that owed a dark screen its wake was spent on asking a display
+/// whose device did not answer, and nothing asked it again until more came.
+#[test]
+fn a_display_that_does_not_answer_its_wake_is_asked_for_it_again() {
+    for late in [DriverError::DeviceOffline, DriverError::Busy] {
+        let mut login = ready();
+        assert_eq!(login.sleep_if_idle(SLEPT), Some(SwitchedOff::Off));
+        login.panel.refuse = Some(late);
+        let mut now = SLEPT + SEC;
+        input(&mut login, &key(NamedKey::Enter), now);
+        for _ in 0..3 {
+            assert_eq!(login.wake(now), Err(late));
+            assert_eq!(login.draw_at(now), Present::Nothing, "it shows the black");
+            let wait = login.park_timeout(now, None);
+            assert!(wait <= SEC);
+            assert_eq!(login.wake(now + wait - 1), Ok(Present::Nothing));
+            assert!(login.is_asleep());
+            now += wait;
+        }
+        login.panel.refuse = None;
+        assert!(login
+            .wake(now)
+            .is_ok_and(|opened| opened != Present::Nothing));
+        assert!(!login.is_asleep());
+    }
+}
+
+/// Regression: with no monitor a lockout never ran out, and every password typed after one
+/// refusal was refused unasked.
+#[test]
+fn a_lockout_runs_out_with_no_display_to_show_it() {
+    let mut login = screen(
+        vec![AccountTile::new("Ann Example", "ann")],
+        Authority::accepting("ann", SECRET),
+    );
+    let refused = offer(&mut login, "wrong", 0);
+    assert!(refused.answer.is_some(), "asked about");
+    login.lose_display();
+    let mut now = 0;
+    while login.park_timeout(now, None) <= SEC {
+        assert_eq!(offer(&mut login, "typed while it stands", now).answer, None);
+        now += login.park_timeout(now, None);
+        login.refresh(now, None);
+    }
+    assert_eq!(now, 20 * SEC, "as long as it was given");
+    let heard = offer(&mut login, SECRET, now);
+    assert!(heard.verified, "the next is asked about");
+}
+
+/// With no display nobody would see what the screen draws, so it draws nothing and wakes for
+/// nothing but to let go what was typed, and then not even for that. Regression: it painted
+/// its ribbon on, and half an hour after the last input, its sleep being a display's to take,
+/// spun a core for ever.
+#[test]
+fn a_screen_whose_display_is_gone_paces_nothing_and_goes_to_rest() {
+    let mut login = ribboned();
+    let noon = Time64::from_secs(1_700_000_060);
+    input(&mut login, &key(NamedKey::Enter), 0);
+    input(&mut login, &typed('x'), 0);
+    login.panel.latching = Latching::Silent;
+    login.repaint();
+    login.lose_display();
+
+    assert_eq!(login.park_timeout(0, Some(noon)), SLEPT);
+    let owed = |login: &Login| login.owed.is_clean();
+    login.owed = tairix_controls::damage::Repaint::clean();
+    login.refresh(5 * SEC, Some(noon));
+    assert!(owed(&login), "nothing moves for nobody");
+
+    assert!(login.surface.selected_account().is_some());
+    assert_eq!(
+        login.screen.sleep_if_idle(None, SLEPT),
+        Some(SwitchedOff::Blanked)
+    );
+    assert!(login.is_asleep());
+    assert!(
+        login.surface.selected_account().is_none(),
+        "what was typed went with the prompt it was typed at"
+    );
+    assert_eq!(login.park_timeout(SLEPT, Some(noon)), NO_TIMEOUT_NS);
+
+    let woke = SLEPT + SEC;
+    login.on_input(&key(NamedKey::Enter), woke);
+    assert_eq!(login.screen.wake(None, woke, None), Ok(true));
+    assert!(!login.is_asleep(), "what is typed next is heard");
+
+    login.panel.latching = Latching::No;
+    login.screen.take_display(&mut login.panel);
+    login.refresh(woke, None);
+    assert_eq!(login.draw(), Present::Whole);
+    assert!(login.park_timeout(woke, None) < SLEPT, "and it moves again");
 }
 
 /// Nothing is painted for a display that says it would not take it: the round it is

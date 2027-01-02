@@ -117,15 +117,26 @@ fn passes() -> [Vec<u8>; 3] {
 }
 
 /// The averaged picture by the rules: half floats, each a mean of four of
-/// nought and one.
-fn averaged() -> Vec<u8> {
+/// nought and one. Where its samples are not `kept`, a nearer rectangle hides
+/// what its cells would show.
+fn averaged(kept: bool) -> Vec<u8> {
     let [first, _, part] = SAMPLED_GROUNDS;
     let mut samples = vec![[part; 4]; PIXELS];
-    for at in HALVED..MIXED {
-        let Instance { rect, colour, .. } = instance(at);
+    let mut depths = vec![[1.0f32; 4]; PIXELS];
+    let nearer = (!kept).then_some(FARTHER);
+    for at in nearer.into_iter().chain(HALVED..MIXED) {
+        let Instance {
+            rect,
+            colour,
+            depth,
+        } = instance(at);
         for (sample, into) in STANDARD.into_iter().enumerate() {
             for pixel in covered(rect, into) {
-                samples[place(pixel)][sample] = colour;
+                let held = &mut depths[place(pixel)][sample];
+                if kept || depth < *held {
+                    *held = depth;
+                    samples[place(pixel)][sample] = colour;
+                }
             }
         }
     }
@@ -223,7 +234,8 @@ fn the_wide_work_leaves_what_vulkan_defines_for_its_draws() {
     let left = alone(&mut expected()).clone();
     let [colour, tags, depths] = passes();
     let [ten, eleven, singles] = mixed();
-    let rules = [colour, tags, depths, averaged(), ten, eleven, singles];
+    let [kept, unkept] = [true, false].map(averaged);
+    let rules = [colour, tags, depths, kept, unkept, ten, eleven, singles];
     let names: Vec<_> = left.iter().map(|picture| picture.of).collect();
     assert_eq!(names, PICTURES.map(Subject::Named), "every picture");
     for (left, rules) in left.iter().zip(&rules) {
@@ -254,9 +266,12 @@ fn the_wide_pictures_show_every_rule_they_ask_of() {
     for lone in [FARTHER, PAST_CORNERS, LAST_INDICES] {
         assert!(shown(lone..lone + 1) > 100, "{lone}");
     }
-    let averages = averaged();
+    let [averages, behind] = [true, false].map(averaged);
     let quarter = 0x3400u16.to_le_bytes();
     assert!(averages.chunks(2).filter(|half| **half == quarter).count() > 100);
+    assert!(behind.chunks(2).filter(|half| **half == quarter).count() > 100);
+    let hidden = averages.chunks(8).zip(behind.chunks(8));
+    assert!(hidden.filter(|(shown, hidden)| shown != hidden).count() > 100);
     let added = (0..LAYER).map(|at| instance(MIXED + at).colour[1]);
     assert!(added.filter(|channel| *channel > 1.0).count() > 100);
 }

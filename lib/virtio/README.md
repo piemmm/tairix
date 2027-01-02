@@ -25,8 +25,9 @@ carries its own queue code.
   that cannot hold them is refused (`QueueTooShallow`) before it is given a
   ring.
 - `RequestQueue` — one request at a time over a `SplitQueue`, bounded by a
-  budget measured on the host's clock and against a wake storm by
-  `MAX_COMPLETION_WAKES`, ended by a wait that times out or cannot be made,
+  budget measured on the host's clock and against a wake storm of the
+  device's own by `MAX_COMPLETION_WAKES`, ended by a wait that times out or
+  cannot be made,
   and never published over a completion already in the ring. A request the
   device leaves unanswered keeps its chain and buffers the device's until it
   hands them back; nothing is published before then, and the device is

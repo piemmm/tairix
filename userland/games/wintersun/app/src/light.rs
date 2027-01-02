@@ -7,12 +7,13 @@
 //! air between it and the eye — the fog of distance and the mist that pools
 //! in hollows — before the sky takes whatever no surface covers.
 //!
-//! # Set up once a frame, read per pixel
+//! # Set up once, read per pixel
 //!
 //! Everything the light depends on but the pixel — the sun's direction, how
 //! far the fog reaches, the sky's colour up the screen — is folded into
-//! tables when a frame begins ([`Atmosphere::new`]). A pixel's light is then
-//! a few lookups and a blend, in integers.
+//! tables as a frame begins ([`Atmosphere::fold`], [`SkyRows::fold`]), each only
+//! where what it is folded from has moved since the last. A pixel's light is
+//! then a few lookups and a blend, in integers.
 //!
 //! # Silhouettes are resolved here
 //!
@@ -46,7 +47,7 @@ use crate::raster::{GBuffer, Texel};
 /// Mist pools in hollows, so the term is driven by how far *below* this a
 /// surface sits. Sixty world units is the valley floor of the realm's own
 /// relief rather than a number picked to look right at one seed.
-const MIST_CEILING: i32 = 60 * ELEVATION_SUB_UNITS;
+pub(crate) const MIST_CEILING: i32 = 60 * ELEVATION_SUB_UNITS;
 
 /// How far the fog reaches, in world sub-units: the distance over which it
 /// closes all but a third of the view. [`crate::terrain::VIEW_RANGE`] is set
@@ -178,133 +179,95 @@ impl Sky {
 }
 
 /// Steps per axis the normal table is indexed in.
-const NORMAL_STEPS: usize = 64;
+pub(crate) const NORMAL_STEPS: usize = 64;
 
 /// Octaves of reciprocal depth the fog table spans, and the steps of it per
 /// octave.
 const FOG_OCTAVES: usize = 32;
 const FOG_STEPS: usize = 16;
 
-/// The light and the air for one frame, folded into what each pixel reads.
+/// The light and the air a frame is seen in, folded into what each pixel reads.
 #[derive(Clone, Debug)]
 pub struct Atmosphere {
     /// The gain a surface takes from the sun, by where its normal falls in
     /// the normal table: unshaded throughout where the ground takes no sun.
     tints: Vec<Color>,
+    /// What they are the gains of.
+    lighting: Option<Lighting>,
     /// How far toward the fog a surface is, by its reciprocal depth's octave
     /// and step, out of 255.
     fog: Vec<u8>,
-    /// The sky at each render row.
-    rows: Vec<Color>,
+    /// The reciprocal depth, at a sub-unit's distance, it was folded for.
+    fogged: Option<f64>,
     sky: Sky,
 }
 
+/// What lights a frame's ground: its sun, and whether the ground takes any.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Lighting {
+    sun: Sun,
+    lit: bool,
+}
+
+impl Default for Atmosphere {
+    /// Daylight's sky, with nothing folded yet.
+    fn default() -> Self {
+        Self {
+            tints: Vec::new(),
+            lighting: None,
+            fog: Vec::new(),
+            fogged: None,
+            sky: Sky::daylight(),
+        }
+    }
+}
+
 impl Atmosphere {
-    /// Fold `sun` and `sky`, seen through `camera` onto a render target
-    /// `height` rows tall, into a frame's tables; an unlit frame draws every
-    /// surface in its materials' own colours.
+    /// Fold `sun` and `sky`, seen through `camera`, into a frame's tables; an
+    /// unlit frame draws every surface in its materials' own colours.
     ///
     /// # Errors
     ///
     /// [`ClientError::OutOfMemory`] where the tables do not fit.
-    #[allow(
-        clippy::float_arithmetic,
-        reason = "the sun's direction, the fog's falloff and the sky's colour \
-                  up the screen are trigonometry and exponentials, folded once \
-                  a frame into the tables every pixel reads in integers"
-    )]
-    pub fn new(
+    pub fn fold(
+        &mut self,
         sun: &Sun,
         sky: Sky,
         camera: &Perspective,
-        height: u32,
         lit: bool,
-    ) -> Result<Self, ClientError> {
-        let (dx, dy) = sun.toward;
-        let length = mathf::hypot(f64::from(dx), f64::from(dy));
-        let (east, south) = if length > 0.0 {
-            (f64::from(dx) / length, f64::from(dy) / length)
-        } else {
-            (0.0, 0.0)
-        };
-        let elevation = if length > 0.0 {
-            SUN_ELEVATION
-        } else {
-            FRAC_PI_2
-        };
-        let (flat, high) = (mathf::cos(elevation), mathf::sin(elevation));
-        // Toward the sun: against the way it travels, and up.
-        let toward = [-east * flat, -south * flat, high];
-        // The slope at which the shading saturates is the steepest a body may
-        // step up, the line the terrain itself draws between slope and cliff.
-        let steepest = mathf::atan(
-            f64::from(MAX_STEP_RISE_SUB_UNITS * WORLD_PER_ELEVATION) / f64::from(CELL_SUB_UNITS),
-        );
-        let full = mathf::sin(elevation + steepest) - high;
-        let swing = f64::from(sun.relief) * 0.5;
-
-        let mut tints = Vec::new();
-        tints
-            .try_reserve(NORMAL_STEPS * NORMAL_STEPS)
-            .map_err(|_| ClientError::OutOfMemory)?;
-        for iy in 0..NORMAL_STEPS {
-            for ix in 0..NORMAL_STEPS {
-                let centre =
-                    |step: usize| (mathf::real(step * 4) + 2.0 - 128.0) / f64::from(NORMAL_ONE);
-                let (mut nx, mut ny) = (centre(ix), centre(iy));
-                let rim = nx * nx + ny * ny;
-                if rim > 1.0 {
-                    let shrink = 1.0 / mathf::sqrt(rim);
-                    (nx, ny) = (nx * shrink, ny * shrink);
-                }
-                let nz = mathf::sqrt(mathf::fmax(0.0, 1.0 - nx * nx - ny * ny));
-                let facing = mathf::fmax(0.0, nx * toward[0] + ny * toward[1] + nz * toward[2]);
-                let lean = if full > 0.0 {
-                    mathf::clamp((facing - high) / full, -1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let level = mathf::byte((f64::from(UNSHADED) + lean * swing) / 255.0);
-                tints.push(if lit {
-                    sun.gain(level)
-                } else {
-                    Color::rgb(UNSHADED, UNSHADED, UNSHADED)
-                });
-            }
+    ) -> Result<(), ClientError> {
+        self.sky = sky;
+        let lighting = Lighting { sun: *sun, lit };
+        if self.lighting != Some(lighting) {
+            self.lighting = None;
+            tint(&mut self.tints, &lighting)?;
+            self.lighting = Some(lighting);
         }
-
-        let mut fog = Vec::new();
-        fog.try_reserve(FOG_OCTAVES * FOG_STEPS + 1)
-            .map_err(|_| ClientError::OutOfMemory)?;
-        for slot in 0..=FOG_OCTAVES * FOG_STEPS {
-            let octave = mathf::real(slot / FOG_STEPS);
-            let step = mathf::real(slot % FOG_STEPS) / mathf::real(FOG_STEPS);
-            let reciprocal = mathf::power(2.0, octave) * (1.0 + step);
-            // A reciprocal depth's own reciprocal is the distance it stands at.
-            let distance = camera.depth(reciprocal);
-            fog.push(mathf::byte(1.0 - mathf::exp(-distance / FOG_DEPTH)));
+        // A reciprocal depth is a distance's own times this.
+        let reciprocal = camera.depth(1.0);
+        if self.fogged != Some(reciprocal) {
+            self.fogged = None;
+            fog(&mut self.fog, camera)?;
+            self.fogged = Some(reciprocal);
         }
-
-        let mut rows = Vec::new();
-        rows.try_reserve(height as usize)
-            .map_err(|_| ClientError::OutOfMemory)?;
-        let (middle, _) = camera.centre();
-        for row in 0..height {
-            let ray = camera.ray(middle, f64::from(row) + 0.5);
-            let up = mathf::sqrt(mathf::fmax(0.0, ray[2]));
-            rows.push(palette::lerp(sky.horizon, sky.zenith, mathf::byte(up)));
-        }
-
-        Ok(Self {
-            tints,
-            fog,
-            rows,
-            sky,
-        })
+        Ok(())
     }
 
-    /// Light `band`'s rows of the frame from `buffer`.
-    pub fn composite(&self, buffer: &GBuffer, band: &mut RowBand<'_>) {
+    /// The gains the ground takes from the sun, a row of [`NORMAL_STEPS`] to a step
+    /// south, and what they are the gains of.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn tints(&self) -> (&[Color], Option<Lighting>) {
+        (&self.tints, self.lighting)
+    }
+
+    /// What the ground sits under.
+    pub(crate) const fn sky(&self) -> &Sky {
+        &self.sky
+    }
+
+    /// Light `band`'s rows of the frame from `buffer`, the sky showing as `sky`
+    /// has it.
+    pub fn composite(&self, buffer: &GBuffer, sky: &SkyRows, band: &mut RowBand<'_>) {
         let width = buffer.width();
         for row in band.rows() {
             let (Some((_, pixels)), Some(here)) =
@@ -312,7 +275,7 @@ impl Atmosphere {
             else {
                 continue;
             };
-            let sky = self.sky_at(row);
+            let open = sky.at(row);
             let columns = pixels
                 .iter_mut()
                 .zip(here.depth)
@@ -320,13 +283,13 @@ impl Atmosphere {
                 .zip(here.edges);
             for (x, (((pixel, &depth), (&albedo, &texel)), edge)) in (0u32..).zip(columns) {
                 let own = if depth == Depth::CLEAR {
-                    sky
+                    open
                 } else {
                     self.surface(depth, albedo, texel)
                 };
                 *pixel = match edge.get() {
                     Some(near) if near.0 < EdgeNear::STEPS / 2 => {
-                        self.resolve(buffer, (x, row), depth, own, near)
+                        self.resolve((buffer, sky), (x, row), depth, own, near)
                     }
                     _ => own,
                 };
@@ -339,7 +302,7 @@ impl Atmosphere {
     /// resolved against the surface beyond the edge.
     fn resolve(
         &self,
-        buffer: &GBuffer,
+        (buffer, sky): (&GBuffer, &SkyRows),
         (x, y): (u32, u32),
         depth: Depth,
         own: Pixel,
@@ -360,31 +323,15 @@ impl Atmosphere {
         if !apart(depth, beyond) {
             return own;
         }
-        let other = self.shade(beyond, far_albedo, far_texel, ny.unwrap_or(y));
+        let other = if beyond == Depth::CLEAR {
+            sky.at(ny.unwrap_or(y))
+        } else {
+            self.surface(beyond, far_albedo, far_texel)
+        };
         // The neighbour covers what lies past the edge: half a pixel less the
         // edge's distance from this one's centre.
         let share = u32::from(half - distance) * 255 / u32::from(EdgeNear::STEPS);
         mix(own, other, u8::try_from(share).unwrap_or(0))
-    }
-
-    /// A surface's light: its albedo under the sun, veiled by mist and fog;
-    /// or the sky at row `y` where no surface was drawn.
-    fn shade(&self, depth: Depth, albedo: Pixel, texel: Texel, y: u32) -> Pixel {
-        if depth == Depth::CLEAR {
-            self.sky_at(y)
-        } else {
-            self.surface(depth, albedo, texel)
-        }
-    }
-
-    /// The sky at render row `y`.
-    fn sky_at(&self, y: u32) -> Pixel {
-        opaque(
-            self.rows
-                .get(y as usize)
-                .copied()
-                .unwrap_or(self.sky.horizon),
-        )
     }
 
     /// A drawn surface's light: its albedo under the sun, veiled by mist and
@@ -455,6 +402,168 @@ impl Atmosphere {
     #[must_use]
     pub const fn veil_tone(&self) -> Color {
         self.sky.horizon
+    }
+}
+
+/// Fold what `lighting` lends each normal into `tints`.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "the sun's direction is trigonometry, folded once into the table \
+              every pixel reads in integers"
+)]
+fn tint(tints: &mut Vec<Color>, Lighting { sun, lit }: &Lighting) -> Result<(), ClientError> {
+    let (dx, dy) = sun.toward;
+    let length = mathf::hypot(f64::from(dx), f64::from(dy));
+    let (east, south) = if length > 0.0 {
+        (f64::from(dx) / length, f64::from(dy) / length)
+    } else {
+        (0.0, 0.0)
+    };
+    let elevation = if length > 0.0 {
+        SUN_ELEVATION
+    } else {
+        FRAC_PI_2
+    };
+    let (flat, high) = (mathf::cos(elevation), mathf::sin(elevation));
+    // Toward the sun: against the way it travels, and up.
+    let toward = [-east * flat, -south * flat, high];
+    // The slope at which the shading saturates is the steepest a body may
+    // step up, the line the terrain itself draws between slope and cliff.
+    let steepest = mathf::atan(
+        f64::from(MAX_STEP_RISE_SUB_UNITS * WORLD_PER_ELEVATION) / f64::from(CELL_SUB_UNITS),
+    );
+    let full = mathf::sin(elevation + steepest) - high;
+    let swing = f64::from(sun.relief) * 0.5;
+
+    tints.clear();
+    tints
+        .try_reserve(NORMAL_STEPS * NORMAL_STEPS)
+        .map_err(|_| ClientError::OutOfMemory)?;
+    for iy in 0..NORMAL_STEPS {
+        for ix in 0..NORMAL_STEPS {
+            let centre =
+                |step: usize| (mathf::real(step * 4) + 2.0 - 128.0) / f64::from(NORMAL_ONE);
+            let (mut nx, mut ny) = (centre(ix), centre(iy));
+            let rim = nx * nx + ny * ny;
+            if rim > 1.0 {
+                let shrink = 1.0 / mathf::sqrt(rim);
+                (nx, ny) = (nx * shrink, ny * shrink);
+            }
+            let nz = mathf::sqrt(mathf::fmax(0.0, 1.0 - nx * nx - ny * ny));
+            let facing = mathf::fmax(0.0, nx * toward[0] + ny * toward[1] + nz * toward[2]);
+            let lean = if full > 0.0 {
+                mathf::clamp((facing - high) / full, -1.0, 1.0)
+            } else {
+                0.0
+            };
+            let level = mathf::byte((f64::from(UNSHADED) + lean * swing) / 255.0);
+            tints.push(if *lit {
+                sun.gain(level)
+            } else {
+                Color::rgb(UNSHADED, UNSHADED, UNSHADED)
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Fold how far the fog closes over each reciprocal depth `camera` sees into `fog`.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "the fog's falloff is an exponential, folded once into the table \
+              every pixel reads in integers"
+)]
+fn fog(fog: &mut Vec<u8>, camera: &Perspective) -> Result<(), ClientError> {
+    fog.clear();
+    fog.try_reserve(FOG_OCTAVES * FOG_STEPS + 1)
+        .map_err(|_| ClientError::OutOfMemory)?;
+    for slot in 0..=FOG_OCTAVES * FOG_STEPS {
+        let octave = mathf::real(slot / FOG_STEPS);
+        let step = mathf::real(slot % FOG_STEPS) / mathf::real(FOG_STEPS);
+        let reciprocal = mathf::power(2.0, octave) * (1.0 + step);
+        // A reciprocal depth's own reciprocal is the distance it stands at.
+        let distance = camera.depth(reciprocal);
+        fog.push(mathf::byte(1.0 - mathf::exp(-distance / FOG_DEPTH)));
+    }
+    Ok(())
+}
+
+/// How the screen looks up at the sky.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct Look {
+    /// How far up its middle row looks, and how much further each focal length
+    /// down it.
+    pub(crate) level: f64,
+    pub(crate) steeper: f64,
+    /// The middle row, and the focal length, in pixels.
+    pub(crate) middle: f64,
+    pub(crate) focal: f64,
+}
+
+impl Look {
+    /// How `camera`'s does.
+    pub(crate) fn of(camera: &Perspective) -> Self {
+        let [_, steeper, level] = camera.direction([0.0, 0.0, 1.0]);
+        Self {
+            level,
+            steeper,
+            middle: camera.centre().1,
+            focal: camera.focal(),
+        }
+    }
+}
+
+/// The sky at each render row of a frame.
+#[derive(Clone, Debug, Default)]
+pub struct SkyRows {
+    rows: Vec<Color>,
+    /// What they were folded from: the sky's colours level and overhead, and how
+    /// the screen looks up at them.
+    of: Option<(Color, Color, Look)>,
+}
+
+impl SkyRows {
+    /// Fold `sky`, seen through `camera` onto a render target `height` rows tall.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::OutOfMemory`] where the rows do not fit.
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "the way a row of the screen looks is folded once into its \
+                  colour"
+    )]
+    pub fn fold(
+        &mut self,
+        sky: &Sky,
+        camera: &Perspective,
+        height: u32,
+    ) -> Result<(), ClientError> {
+        let of = (sky.horizon, sky.zenith, Look::of(camera));
+        if self.of == Some(of) && self.rows.len() == height as usize {
+            return Ok(());
+        }
+        self.of = None;
+        let rows = &mut self.rows;
+        rows.clear();
+        rows.try_reserve(height as usize)
+            .map_err(|_| ClientError::OutOfMemory)?;
+        let (middle, _) = camera.centre();
+        for row in 0..height {
+            let ray = camera.ray(middle, f64::from(row) + 0.5);
+            let up = mathf::sqrt(mathf::fmax(0.0, ray[2]));
+            rows.push(palette::lerp(sky.horizon, sky.zenith, mathf::byte(up)));
+        }
+        self.of = Some(of);
+        Ok(())
+    }
+
+    /// The sky at render row `y`.
+    fn at(&self, y: u32) -> Pixel {
+        self.rows
+            .get(y as usize)
+            .copied()
+            .map_or(Pixel::TRANSPARENT, opaque)
     }
 }
 

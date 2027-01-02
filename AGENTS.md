@@ -688,9 +688,11 @@ tairix/
 │   ├── fbcon/           # Shared arch-neutral framebuffer text-console engine.
 │   ├── fdt/             # Shared FDT/DTB reader.
 │   ├── filecore/        # RISC OS FileCore disc format: record, maps, directories, layout.
+│   ├── flowgraph/       # Control-flow graphs and their dominator trees.
 │   ├── font/            # Shared text rasterisation (monospace font + blitter).
 │   ├── fontface/        # Shared glyph-coverage engine: TrueType outlines,
 │   │                    #   grid fitting, and pixel-exact line art.
+│   ├── fourier/         # Discrete Fourier transform: sequences, grids, bit-exact.
 │   ├── fscopy/          # The one file copy: holes, attributes, what was not kept;
 │   │                    #   the tree seam tools walk and change trees through.
 │   ├── fsmeta/          # Shared extended-file-metadata model.
@@ -1745,7 +1747,7 @@ You are not exempt from any rule above. In addition:
     | Menus: who owns a menu's pixels and behaviour, the one-menu-at-a-time rule, the app's request/outcome contract, artwork on rows, the *Info* sheet | `plans/NEW-MENUS.md` |
     | Tooltips: what an app declares (a window-local region and one line) versus what the seat owns (the dwell, the placement, the pixels, the lifetime), and the input-transparent overlay a plate is drawn in | `plans/TOOLTIPS.md` |
     | Display / GPU acceleration: driver-allocated scan-out buffers, hardware layer compositing, the `AcceleratedDisplay`/`AccelLayer` ABI, the cursor plane, virtio-gpu, HVS, flips and their completion, the kernel console a display driver hosts | `plans/FIX-DISPLAY-ACCELERATION.md` |
-    | Reaching a GPU for *render and compute* work: the device-neutral `lib/gpu` seam, the memory/submission/isolation model, the software backend's SPIR-V interpreter and the one software 3D pipeline it drives in `lib/raster`, the virtio-gpu, Venus and V3D backends, presentation, why the object model is Vulkan's rather than OpenGL's, and where the desktop's own 2D work runs — the CPU, the display engine's planes (what a layered present copies, band-free blending, a frosted window as planes, the fade as a layer's opacity, the black screen as no layer) or a GPU | `plans/GPU.md` |
+    | Reaching a GPU for *render and compute* work: the device-neutral `lib/gpu` seam, the memory/submission/isolation model, the software backend's SPIR-V interpreter and the one software 3D pipeline it drives in `lib/raster`, the virtio-gpu, Venus and V3D backends, presentation, the kit a program's own engine is built on and Daymark, the scene a board is measured by, why the object model is Vulkan's rather than OpenGL's, and where the desktop's own 2D work runs — the CPU, the display engine's planes (what a layered present copies, band-free blending, a frosted window as planes, the fade as a layer's opacity, the black screen as no layer) or a GPU | `plans/GPU.md` |
     | Shader programs: the SPIR-V IR, the validator that admits a module, the lowering view and specialization every backend lowers from, the Rust builder and the pinned first-party set, the WGSL front end, and the sandbox the compiling path runs in | `plans/SHADER.md` |
     | Desktop redraw speed without hardware acceleration: compositor occlusion/opaque runs, per-control damage, the frosted-backdrop cache, present batching, frame pacing, and CPU-dispatched raster kernels | `plans/FIX-DESKTOP-SPEEDUP.md` |
     | Civil time zones: the vendored IANA rules and CLDR-derived regions, the zone store compiled with `zic`'s semantics and held to its output, the `lib/tz` engine, which zone and region a reader is in, how a process that may open no file is delegated the store, and the one renderer of a local reading | `plans/TIMEZONES.md` |

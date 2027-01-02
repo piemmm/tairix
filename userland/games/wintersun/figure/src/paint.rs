@@ -14,13 +14,12 @@
 use tairix_inline::ArrayVec;
 use tairix_raster::mesh::{DepthBuffer, DepthPlane, Occlusion};
 use tairix_raster::shape::{fill, fill_occluded, Placed, Scratch};
-use tairix_raster::surface::{Canvas, SUBPIXEL};
-use tairix_raster::CompareOp;
-use tairix_raster::{Color, ScanScratch};
+use tairix_raster::surface::{Canvas, Piece, SUBPIXEL};
+use tairix_raster::{Color, CompareOp, Region, ScanScratch};
 use tairix_util::mathf;
 
-use crate::mesh::MAX_RINGS;
-use crate::rig::{Placement, Strip};
+use crate::mesh::{BANDS, EDGES, MAX_RINGS};
+use crate::rig::{bounds, Placement, Side, Strip};
 
 /// The most outline points one placed figure traces.
 ///
@@ -29,8 +28,9 @@ use crate::rig::{Placement, Strip};
 /// would be paying for it on every frame of every figure on screen.
 pub const MAX_FIGURE_POINTS: u32 = 2048;
 
-/// How many points one strip's closed outline has.
-const OUTLINE: usize = MAX_RINGS * 2;
+/// A closed outline: a strip's or a whole surface's, down one side of it, across its last
+/// ring, up the other side and across its first; or what a surface shows of a ring.
+type Outline = ArrayVec<(i32, i32), { 2 * (MAX_RINGS + EDGES + BANDS - 2) }>;
 
 /// What drawing one placed figure costs.
 ///
@@ -42,19 +42,20 @@ const OUTLINE: usize = MAX_RINGS * 2;
 pub struct Cost {
     /// How many outline points the whole figure traces.
     pub points: u32,
-    /// The area, in surface pixels, filled across every strip.
+    /// The area, in surface pixels, filled across every strip and looked over for the
+    /// beds beneath their seams.
     pub fill_area: f64,
 }
 
-/// The buffers a strip's outline is walked and scan-converted through, and a
-/// shadow's shapes traced through.
+/// The buffers an outline is walked and scan-converted through, and a shadow's
+/// shapes traced through.
 ///
 /// Held by the caller across figures, so drawing a scene of them costs no
 /// allocation at all once the buffers have grown to the largest part.
 #[derive(Debug, Default)]
 pub struct Brush {
-    outline: ArrayVec<(i32, i32), OUTLINE>,
-    scan: ScanScratch,
+    outlines: [Outline; BANDS],
+    scans: [ScanScratch; BANDS],
     shape: Scratch,
 }
 
@@ -108,7 +109,7 @@ impl Veil {
 ///
 /// A canvas is a whole surface or one band of one, so a figure drawn band by
 /// band on several cores is exactly the figure drawn whole.
-pub fn draw<C: Canvas + ?Sized>(
+pub fn draw<C: Canvas>(
     canvas: &mut C,
     shadow: &[Placed],
     placement: &Placement,
@@ -163,17 +164,9 @@ pub fn ground_occluded<C: Canvas + ?Sized>(
     }
 }
 
-/// The second half of [`draw`]: the figure's own strips, far-first.
-pub fn figure<C: Canvas + ?Sized>(
-    canvas: &mut C,
-    placement: &Placement,
-    brush: &mut Brush,
-    veil: Veil,
-) {
-    for strip in placement.strips() {
-        walk(&strip, &mut brush.outline);
-        canvas.fill_polygon_subpixel(&brush.outline, veil.over(strip.color), &mut brush.scan);
-    }
+/// The second half of [`draw`]: the figure's own surfaces, far-first.
+pub fn figure<C: Canvas>(canvas: &mut C, placement: &Placement, brush: &mut Brush, veil: Veil) {
+    surfaces(canvas, placement, None, brush, veil);
 }
 
 /// [`figure`] in a scene: each strip hidden wherever `scene` holds something
@@ -181,26 +174,134 @@ pub fn figure<C: Canvas + ?Sized>(
 ///
 /// The scene's depth is read and never written, so the figure's own parts
 /// still cover one another by the far-first order alone.
-pub fn figure_occluded<C: Canvas + ?Sized>(
+pub fn figure_occluded<C: Canvas>(
     canvas: &mut C,
     placement: &Placement,
     scene: &DepthBuffer,
     brush: &mut Brush,
     veil: Veil,
 ) {
-    for strip in placement.strips() {
-        walk(&strip, &mut brush.outline);
-        let occlusion = Occlusion {
-            depth: scene,
-            plane: strip.plane,
-            compare: CompareOp::Greater,
+    surfaces(canvas, placement, Some(scene), brush, veil);
+}
+
+/// Draw `placement`'s surfaces, far-first, each hidden wherever `scene` holds something
+/// nearer: of each the bed under every seam it shares with one drawn after it, then its
+/// strips.
+fn surfaces<C: Canvas>(
+    canvas: &mut C,
+    placement: &Placement,
+    scene: Option<&DepthBuffer>,
+    brush: &mut Brush,
+    veil: Veil,
+) {
+    let hidden = |depth, plane| Occlusion {
+        depth,
+        plane,
+        compare: CompareOp::Greater,
+    };
+    let Brush {
+        outlines, scans, ..
+    } = brush;
+    for side in placement.sides() {
+        beds(side, outlines, |bed, within, tone, other| {
+            let behind = scene.map(|depth| [side, other].map(|side| hidden(depth, side.beneath())));
+            let behind = behind.as_ref().map_or(&[][..], |behind| behind);
+            let bed = bed.each_ref().map(|outline| &outline[..]);
+            let tone = veil.over(tone);
+            canvas.fill_interior_subpixel(&bed, within, tone, behind, &mut scans[0]);
+        });
+        for (strip, outline) in side.strips().zip(outlines.iter_mut()) {
+            fill_in(outline, walk(&strip));
+        }
+        let pieces = core::array::from_fn(|band| {
+            let strip = side.strip(band);
+            Piece {
+                outline: &outlines[band],
+                color: veil.over(strip.color),
+                occlusion: scene.map(|depth| hidden(depth, strip.plane)),
+            }
+        });
+        canvas.fill_pieces_subpixel(pieces, scans);
+    }
+}
+
+/// The outlines a bed is laid of: two surfaces, and what each shows of the ring they share.
+const BEDDING: usize = 4;
+
+const _: () = assert!(BEDDING == BANDS, "the outlines a brush holds serve both");
+
+/// Walk into `outlines` the bed beneath each seam `side` shares with a surface drawn after
+/// it, and give it to `lay` with the pixels it is wanted in, the tone it is laid in and the
+/// other. Two surfaces that each cover their own part of a pixel would else let what is
+/// behind the figure through it, where an edge of each crosses it: which is only where both
+/// reach. Inside a sharp bend their edges part from the ring itself before they meet, and
+/// what lies within that is the figure's too.
+fn beds<'p>(
+    side: Side<'p>,
+    outlines: &mut [Outline; BEDDING],
+    mut lay: impl FnMut(&[Outline; BEDDING], Region, Color, Side<'p>),
+) {
+    // Of a tone seen through, a bed would show as well as what lies on it.
+    let tone = side.strip(BANDS / 2).color;
+    if tone.a != u8::MAX {
+        return;
+    }
+    for (other, end) in side.meets() {
+        let [own, its, own_cut, its_cut] = &mut *outlines;
+        fill_in(own, round(side));
+        fill_in(its, round(other));
+        let Some(within) = common([own, its]) else {
+            continue;
         };
-        canvas.fill_polygon_subpixel_occluded(
-            &brush.outline,
-            veil.over(strip.color),
-            &occlusion,
-            &mut brush.scan,
-        );
+        fill_in(own_cut, side.across(end));
+        fill_in(its_cut, other.across(1 - end));
+        lay(outlines, within, tone, other);
+    }
+}
+
+/// The pixels both of `outlines` reach.
+fn common(outlines: [&Outline; 2]) -> Option<Region> {
+    let (mut least, mut most) = ((0, 0), (i32::MAX, i32::MAX));
+    for outline in outlines {
+        let (left, top, right, bottom) = bounds(outline.iter().copied())?;
+        let [left, top, right, bottom] =
+            [left, top, right, bottom].map(|at| at.div_euclid(SUBPIXEL));
+        least = (left.max(least.0), top.max(least.1));
+        most = (right.min(most.0), bottom.min(most.1));
+    }
+    let along = |least: i32, most: i32| {
+        let pixels = u32::try_from(most.checked_sub(least)?).ok()? + 1;
+        Some((u32::try_from(least).ok()?, pixels))
+    };
+    let ((x, width), (y, height)) = (along(least.0, most.0)?, along(least.1, most.1)?);
+    Some(Region {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// The points round the whole of `side`.
+fn round(side: Side<'_>) -> impl Iterator<Item = (i32, i32)> + '_ {
+    // Each boundary between the two rings the ends are walked across.
+    let between = |edge| {
+        let down = side.boundary(edge);
+        down.get(1..down.len().saturating_sub(1))
+            .unwrap_or_default()
+    };
+    let down = between(0).iter().copied();
+    let up = between(BANDS).iter().rev().copied();
+    down.chain(side.across(1))
+        .chain(up)
+        .chain(side.across(0).rev())
+}
+
+/// Hold `points` in `out`, and nothing else.
+fn fill_in(out: &mut Outline, points: impl Iterator<Item = (i32, i32)>) {
+    out.clear();
+    for point in points {
+        let _ = out.try_push(point);
     }
 }
 
@@ -211,44 +312,47 @@ pub fn figure_occluded<C: Canvas + ?Sized>(
 /// here.
 #[must_use]
 pub fn cost(placement: &Placement) -> Cost {
-    let mut outline = ArrayVec::<(i32, i32), OUTLINE>::new();
-    let mut points = 0u32;
-    let mut area = 0.0;
-    for strip in placement.strips() {
-        walk(&strip, &mut outline);
-        points = points.saturating_add(u32::try_from(outline.len()).unwrap_or(u32::MAX));
-        area += enclosed(&outline);
+    let mut outlines: [Outline; BANDS] = Default::default();
+    let mut cost = Cost {
+        points: 0,
+        fill_area: 0.0,
+    };
+    let mut add = |points: usize, area: f64| {
+        let points = u32::try_from(points).unwrap_or(u32::MAX);
+        cost.points = cost.points.saturating_add(points);
+        cost.fill_area += area;
+    };
+    for side in placement.sides() {
+        beds(side, &mut outlines, |bed, within, _, _| {
+            add(
+                bed.iter().map(ArrayVec::len).sum(),
+                f64::from(within.width) * f64::from(within.height),
+            );
+        });
+        for strip in side.strips() {
+            fill_in(&mut outlines[0], walk(&strip));
+            add(outlines[0].len(), enclosed(&outlines[0]));
+        }
     }
-    Cost {
-        points,
-        fill_area: area,
-    }
+    cost
 }
 
-/// Walk `strip` into a closed outline in the scan converter's own units:
-/// down one boundary and back up the other.
-fn walk(strip: &Strip<'_>, out: &mut ArrayVec<(i32, i32), OUTLINE>) {
-    out.clear();
-    for point in strip.near {
-        let _ = out.try_push(*point);
-    }
-    for point in strip.far.iter().rev() {
-        let _ = out.try_push(*point);
-    }
+/// The points round `strip`, in the scan converter's own units.
+fn walk<'s>(strip: &Strip<'s>) -> impl Iterator<Item = (i32, i32)> + 's {
+    let [first, last] = strip.corners;
+    let down = strip.near.iter().copied();
+    let up = strip.far.iter().rev().copied();
+    down.chain(last).chain(up).chain(first)
 }
 
 /// The area an outline in sub-pixel units encloses, in whole pixels.
 fn enclosed(outline: &[(i32, i32)]) -> f64 {
-    let count = outline.len();
-    if count < 3 {
-        return 0.0;
-    }
-    let mut twice = 0.0;
-    for index in 0..count {
-        let (x0, y0) = outline[index];
-        let (x1, y1) = outline[(index + 1) % count];
-        twice += f64::from(x0) * f64::from(y1) - f64::from(x1) * f64::from(y0);
-    }
+    let after = outline.iter().cycle().skip(1);
+    let twice: f64 = outline
+        .iter()
+        .zip(after)
+        .map(|(&(x0, y0), &(x1, y1))| f64::from(x0) * f64::from(y1) - f64::from(x1) * f64::from(y0))
+        .sum();
     let unit = f64::from(SUBPIXEL) * f64::from(SUBPIXEL);
     mathf::fabs(twice) * 0.5 / unit
 }

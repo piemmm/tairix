@@ -233,6 +233,23 @@ pub const fn to_half(x: f32) -> u16 {
     u16::from_le_bytes([low, high])
 }
 
+/// [`to_half`] of an `x` within a half's range, with no branch, so a compiler
+/// turns many of them at once. Below a half's least normal it is rounded
+/// twice, so there what lies a hair from a tie between two may be the other.
+#[must_use]
+#[inline]
+pub const fn half_within(x: f32) -> u16 {
+    /// Two to the -112: what a half's exponent is short of a single's.
+    const REBIASED: f32 = f32::from_bits((127 - 112) << 23);
+    let bits = x.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    // The product takes what falls below a half's normals below a single's.
+    let magnitude = (f32::from_bits(bits & 0x7fff_ffff) * REBIASED).to_bits();
+    let odd = (magnitude >> 13) & 1;
+    let [low, high, _, _] = (sign | ((magnitude + 0x0fff + odd) >> 13)).to_le_bytes();
+    u16::from_le_bytes([low, high])
+}
+
 /// `x` as an IEEE 754 half, rounded once to nearest with ties to even. The
 /// single it passes through is rounded to odd, which keeps every bit the
 /// second rounding needs: rounding to nearest twice would round some values
@@ -1722,6 +1739,43 @@ pub fn share(done: usize, total: usize) -> f64 {
 #[must_use]
 pub fn byte(share: f64) -> u8 {
     u8::try_from(round_i32(255.0 * share.clamp(0.0, 1.0))).unwrap_or(u8::MAX)
+}
+
+/// `share`, or nought where it is no number, whose own bits go through a sum on one machine
+/// and not on another.
+#[inline]
+fn numbered(share: f32) -> f32 {
+    if share.is_nan() {
+        0.0
+    } else {
+        share
+    }
+}
+
+/// `share`, held to `0.0..=1.0`, as the nearest of a byte's 255 steps, a tie to the even;
+/// nought for what is no number.
+#[must_use]
+#[inline]
+pub fn unsigned_byte(share: f32) -> u8 {
+    // Past this a number has no fraction: the least bits of a sum with it are the whole part.
+    const WHOLE: f32 = 8_388_608.0;
+    let [least, ..] = (numbered(share).clamp(0.0, 1.0) * 255.0 + WHOLE)
+        .to_bits()
+        .to_le_bytes();
+    least
+}
+
+/// `share`, held to `-1.0..=1.0`, as the nearest of the 127 steps a signed byte has each way,
+/// a tie to the even; nought for what is no number.
+#[must_use]
+#[inline]
+pub fn signed_byte(share: f32) -> i8 {
+    // Past this a number has no fraction: the least bits of a sum with it are the whole part.
+    const WHOLE: f32 = 12_582_912.0;
+    let [least, ..] = (numbered(share).clamp(-1.0, 1.0) * 127.0 + WHOLE)
+        .to_bits()
+        .to_le_bytes();
+    i8::from_le_bytes([least])
 }
 
 /// A double's high 32 bits: its sign, exponent and leading fraction.

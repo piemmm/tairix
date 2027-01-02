@@ -56,6 +56,16 @@ pub enum CompileError {
     OutOfMemory,
 }
 
+impl From<verify::VerifyError> for CompileError {
+    fn from(refusal: verify::VerifyError) -> Self {
+        match refusal {
+            verify::VerifyError::TooLarge => Self::TooLarge,
+            verify::VerifyError::OutOfMemory => Self::OutOfMemory,
+            refused => Self::Verify(refused),
+        }
+    }
+}
+
 impl From<moves::Refusal> for CompileError {
     fn from(refusal: moves::Refusal) -> Self {
         match refusal {
@@ -178,7 +188,7 @@ impl Target {
 ///
 /// Why it could not be.
 pub fn compile(func: &ir::Function, target: Target) -> Result<Vec<u8>, CompileError> {
-    verify::verify(func).map_err(CompileError::Verify)?;
+    verify::verify(func)?;
     match target.isa {
         Isa::X86_64 => x86_64::build(func, target).map(|(_, bytes)| bytes),
         Isa::Aarch64 => aarch64::build(func).map(|(_, bytes)| bytes),

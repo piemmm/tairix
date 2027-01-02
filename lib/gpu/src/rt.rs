@@ -4,17 +4,16 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use tairix_abi::gpu::{
-    encode_stats_reply, GpuUsage, GPU_MAX_REQUEST, GPU_REGION_MAX, GPU_REGION_MIN,
-    GPU_STATS_REQUEST,
-};
+use tairix_abi::gpu::{encode_stats_reply, GpuUsage, GPU_MAX_REQUEST, GPU_STATS_REQUEST};
 use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::{Errno, ProcId, ShareTerms, WaitSetOp, WaitSourceKind};
 use tairix_rt::shm::{MappedGrant, SharedRegion};
-use tairix_rt::sync::{Mutex, WorkerWake};
+use tairix_rt::sync::WorkerWake;
 use tairix_rt::ServedCall;
 
 use crate::device::Device;
+use crate::parts::region_for;
+use crate::pieced::{Pieced, Pieces};
 use crate::remote::{Link, Remote};
 use crate::serve::{Channel, Region, Server};
 use crate::software::Spawn;
@@ -24,9 +23,6 @@ use crate::Error;
 /// The most workers a serve loop runs requests on, whatever the processors:
 /// a containment bound on the threads one driver keeps.
 pub const MAX_SERVE_WORKERS: usize = 8;
-
-// The largest region must carry the largest module, which crosses whole.
-const _: () = assert!(GPU_REGION_MAX >= tairix_spirv::MAX_MODULE_BYTES);
 
 const ENDPOINT_TOKEN: u64 = 1;
 const PEER_EXIT_TOKEN: u64 = 2;
@@ -38,60 +34,6 @@ struct RtChannel {
     endpoint: u64,
     stats: u64,
     wake: WorkerWake,
-}
-
-/// A client's region, mapped from its grant, its length kept beside the
-/// mapping a copy holds.
-struct RtRegion {
-    len: usize,
-    grant: Mutex<MappedGrant>,
-}
-
-impl Region for RtRegion {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn read(&self, at: usize, out: &mut [u8]) {
-        let grant = self.grant.lock();
-        if let Some(bytes) = grant.bytes().get(at..at.saturating_add(out.len())) {
-            out.copy_from_slice(bytes);
-        }
-    }
-
-    fn write(&self, at: usize, data: &[u8]) {
-        let mut grant = self.grant.lock();
-        if let Some(bytes) = grant.bytes_mut().get_mut(at..at.saturating_add(data.len())) {
-            bytes.copy_from_slice(data);
-        }
-    }
-
-    fn lend(
-        &self,
-        at: usize,
-        len: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let grant = self.grant.lock();
-        let end = at.checked_add(len).ok_or(Error::OutOfRange)?;
-        copy(grant.bytes().get(at..end).ok_or(Error::OutOfRange)?)
-    }
-
-    fn lend_mut(
-        &self,
-        at: usize,
-        len: usize,
-        copy: &mut dyn FnMut(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let mut grant = self.grant.lock();
-        let end = at.checked_add(len).ok_or(Error::OutOfRange)?;
-        copy(
-            grant
-                .bytes_mut()
-                .get_mut(at..end)
-                .ok_or(Error::OutOfRange)?,
-        )
-    }
 }
 
 impl Channel for RtChannel {
@@ -112,12 +54,9 @@ impl Channel for RtChannel {
         most: usize,
     ) -> Result<Arc<dyn Region>, Errno> {
         let mapped = MappedGrant::map(client, grant, least, most)?;
-        crate::shared(RtRegion {
-            len: mapped.len(),
-            grant: Mutex::new(mapped),
-        })
-        .map(|region| region as Arc<dyn Region>)
-        .map_err(|_| Errno::OutOfMemory)
+        crate::shared(Pieced::new(mapped, Pieces::ORDINARY))
+            .map(|region| region as Arc<dyn Region>)
+            .map_err(|_| Errno::OutOfMemory)
     }
 
     fn watch(&self, client: ProcId) -> Result<(), Errno> {
@@ -292,8 +231,7 @@ fn run(server: &Server, kernel: &mut impl Kernel, workers: usize) -> Errno {
 /// A client's channel to a served device, and its region.
 struct RtLink {
     endpoint: u64,
-    region: Mutex<SharedRegion>,
-    len: usize,
+    region: Pieced<SharedRegion>,
 }
 
 impl Link for RtLink {
@@ -302,24 +240,15 @@ impl Link for RtLink {
     }
 
     fn region_len(&self) -> usize {
-        self.len
+        self.region.len()
     }
 
-    fn write_region(&self, at: usize, data: &[u8]) {
-        let mut region = self.region.lock();
-        if let Some(bytes) = region
-            .bytes_mut()
-            .get_mut(at..at.saturating_add(data.len()))
-        {
-            bytes.copy_from_slice(data);
-        }
+    fn write_region(&self, at: usize, data: &[u8]) -> Result<(), Error> {
+        self.region.write(at, data)
     }
 
-    fn read_region(&self, at: usize, out: &mut [u8]) {
-        let region = self.region.lock();
-        if let Some(bytes) = region.bytes().get(at..at.saturating_add(out.len())) {
-            out.copy_from_slice(bytes);
-        }
+    fn read_region(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        self.region.read(at, out)
     }
 
     fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno> {
@@ -334,27 +263,23 @@ impl Link for RtLink {
 impl Device {
     /// The device a driver serves on `endpoint`, a channel
     /// [`GPU_DEVICES`](tairix_abi::sysinfo::SysinfoQueryId::GPU_DEVICES)
-    /// lists, reached through a region of `region_bytes` the device copies
-    /// its bytes through: between [`GPU_REGION_MIN`] and [`GPU_REGION_MAX`],
-    /// and as large as the largest module this client makes a pipeline of,
-    /// which crosses whole.
+    /// lists, reached through a region `at_once` bytes cross in at once: from
+    /// [`GPU_REGION_MIN`](tairix_abi::gpu::GPU_REGION_MIN) up, and as many as the
+    /// largest module this client makes a pipeline of, which crosses whole.
     ///
     /// # Errors
     ///
-    /// [`Errno::LengthOutOfRange`] for a region outside those bounds,
+    /// [`Errno::LengthOutOfRange`] for fewer, or more than a region may hold,
     /// [`Errno::PermissionDenied`] for a caller without the capability the
     /// channel demands, and the channel's or the region's refusal otherwise.
-    pub fn connect(endpoint: u64, region_bytes: usize) -> Result<Self, Errno> {
-        if !(GPU_REGION_MIN..=GPU_REGION_MAX).contains(&region_bytes) {
-            return Err(Errno::LengthOutOfRange);
-        }
-        let region = SharedRegion::create(region_bytes).ok_or(Errno::OutOfMemory)?;
+    pub fn connect(endpoint: u64, at_once: usize) -> Result<Self, Errno> {
+        let len = region_for(at_once).ok_or(Errno::LengthOutOfRange)?;
+        let region = SharedRegion::create(len).ok_or(Errno::OutOfMemory)?;
         let grant = tairix_rt::shm_grant(region.id(), endpoint, ShareTerms::Open);
         let grant = u64::try_from(grant).map_err(|_| Errno::from_syscall(grant))?;
         let link = RtLink {
             endpoint,
-            len: region.bytes().len(),
-            region: Mutex::new(region),
+            region: Pieced::new(region, Pieces::ORDINARY),
         };
         let remote = Remote::open(Box::new(link), grant)?;
         Ok(Self {

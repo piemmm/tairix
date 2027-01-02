@@ -4,7 +4,7 @@ wintersun — eine prozedural erzeugte Welt durchwandern
 
 ## SYNOPSIS
 
-`wintersun [--seed SEED | --reference-scene]`
+`wintersun [--seed SEED | --reference-scene | --time]`
 
 ## DESCRIPTION
 
@@ -62,8 +62,10 @@ einzelne Bilder, sodass ein Augenblick anderer Arbeit auf der Maschine nichts
 kostet und ein größeres Fenster ihn nicht auf die schlichteste Stufe schickt,
 und er zeichnet Figuren nie zu klein, um sie zu erkennen.
 
-Ein Fenster, das größer ist, als der Software-Renderer füllen kann, wird mit
-höchstens 2560×1440 gezeichnet und auf die Fenstergröße hochskaliert.
+Hat die Maschine eine GPU, die das Spiel zeichnen kann, so zeichnet es die GPU,
+und zwar in der vollen Auflösung des Fensters. Andernfalls zeichnet es der
+Prozessor, und ein Fenster, das größer als 2560×1440 ist, wird höchstens in
+dieser Größe gezeichnet und dann hochskaliert.
 
 ## OPTIONS
 
@@ -75,9 +77,19 @@ höchstens 2560×1440 gezeichnet und auf die Fenstergröße hochskaliert.
   `--reference-scene`, das eine feste Welt ist.
 - `--reference-scene` — die feste Referenzszene zeichnen und stillhalten: eine
   Welt, dieselben Figuren und derselbe Augenblick, auf jeder Maschine gleich,
-  damit ein Bild des Fensters mit einem anderswo gezeichneten verglichen
-  werden kann. `F11` und `Esc` ändern weiterhin die Fenstergröße; sonst bewegt
-  sich nichts.
+  damit ein Bild des Fensters mit einem anderswo gezeichneten verglichen werden
+  kann. Zwei vom Prozessor gezeichnete Bilder sind identisch; ein von einer GPU
+  gezeichnetes weicht an Kanten geringfügig ab. `F11` und `Esc` ändern weiterhin
+  die Fenstergröße; sonst bewegt sich nichts.
+- `--time` — kein Fenster öffnen, sondern messen, wie lange das Zeichnen eines
+  Bildes der Referenzszene dauert: mit jeder GPU, die sie zeichnen kann, dann
+  mit dem Prozessor, jeweils bei 1280×720 und bei 1920×1080, sowohl in der
+  Ansicht, mit der das Spiel beginnt, als auch mit flachem Blick über den Boden,
+  so weit er zu sehen ist. Für jede Messung gibt das Spiel aus, wie lange ein
+  Bild im Median und wie lange das langsamste brauchte, und schreibt dasselbe in
+  das Systemprotokoll, sodass sich ein Ergebnis von dort kopieren lässt. Keine
+  Zeit ist falsch: Die Zeiten dienen dazu, eine Maschine mit einer anderen zu
+  vergleichen. Nicht zusammen mit `--seed` oder `--reference-scene`.
 
 ## EXIT STATUS
 

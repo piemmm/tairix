@@ -610,6 +610,9 @@ fn a_depth_plane_answers_its_points_and_occludes() {
     assert_eq!(plane.at(0, 0), Depth(100));
     assert_eq!(plane.at(10, 0), Depth(200));
     assert_eq!(plane.at(5, 7), Depth(150));
+    assert_eq!(plane.behind(40.0).at(5, 7), Depth(110));
+    let mean = DepthPlane::mean([plane, DepthPlane::flat(Depth(50))]);
+    assert_eq!((mean.at(0, 0), mean.at(10, 0)), (Depth(75), Depth(125)));
     assert!(DepthPlane::through([(0.0, 0.0, 1.0), (1.0, 1.0, 1.0), (2.0, 2.0, 1.0)]).is_none());
     let mut depth = buffer();
     for mut band in depth.bands_mut(HEIGHT) {
@@ -698,6 +701,248 @@ fn an_occluded_fill_shows_only_in_front_and_is_the_plain_fill_there() {
         whole.pixels(),
         "a band shows what the whole does"
     );
+}
+
+/// The interior of outlines is the pixels wholly inside the shape they make, laid at the
+/// colour's own strength where it is looked for and every occlusion lets it show, and no
+/// part of any other.
+#[test]
+fn an_interior_is_the_pixels_wholly_inside_its_outlines_and_no_others() {
+    use crate::color::Color;
+    use crate::surface::{Canvas, Surface};
+    use crate::Region;
+
+    let mut depth = buffer();
+    for mut band in depth.bands_mut(HEIGHT) {
+        let left = [(0, 0), (40, 0), (0, 40)].map(|(x, y)| vertex(x * 256, y * 256, 900));
+        Triangle::new(left).expect("a triangle").fill(
+            &mut band,
+            DepthTest::OPAQUE,
+            EdgeRecord::Skip,
+            |_| true,
+        );
+    }
+    // Edges on, between and across the pixels.
+    let shape = [(24, 16), (300, 40), (261, 250), (90, 211)];
+    // The same in two that share a side, one going round each way, and a third over both.
+    let cut = |places: [usize; 3]| places.map(|place| shape[place]);
+    let [one, two, over] = [[0, 1, 2], [3, 2, 0], [1, 0, 2]].map(cut);
+    let under = Color::rgb(10, 20, 200);
+    let ink = Color::rgba(200, 30, 40, 190);
+    let ground = || {
+        let mut surface = Surface::new(WIDTH, HEIGHT).expect("a surface");
+        surface.fill(under);
+        surface
+    };
+    // The shape is convex, so a pixel is wholly inside where its corners are.
+    let corner = |x: u32, y: u32| {
+        let [x, y] = [x, y].map(|at| i32::try_from(at * 8).expect("small"));
+        let after = shape.iter().cycle().skip(1);
+        let mut edges = shape.iter().zip(after);
+        edges.all(|(from, to)| (to.0 - from.0) * (y - from.1) >= (to.1 - from.1) * (x - from.0))
+    };
+    let at = |plane| Occlusion {
+        depth: &depth,
+        plane: DepthPlane::flat(Depth(plane)),
+        compare: CompareOp::Greater,
+    };
+    let (before, behind) = (at(950), at(500));
+    let everywhere = Region {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    let inner = Region {
+        x: 9,
+        y: 5,
+        width: 14,
+        height: 11,
+    };
+    for (outlines, within, occlusions) in [
+        (&[&shape[..]][..], everywhere, &[][..]),
+        (&[&shape], everywhere, &[before]),
+        (&[&shape], everywhere, &[before, behind]),
+        (&[&one, &two], everywhere, &[behind, before]),
+        (&[&one, &two, &over], everywhere, &[]),
+        (&[&shape], inner, &[]),
+    ] {
+        let mut whole = ground();
+        whole.fill_interior_subpixel(outlines, within, ink, occlusions, &mut ScanScratch::new());
+        let mut laid = 0;
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let hidden = occlusions.len() == 2 && !behind.shows(x, y);
+                let sought = (within.x..within.x + within.width).contains(&x)
+                    && (within.y..within.y + within.height).contains(&y);
+                let inside = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .into_iter()
+                    .all(|(right, down)| corner(x + right, y + down));
+                let laid_here = inside && sought && !hidden;
+                let expected = if laid_here {
+                    ink.premultiply().over(under.premultiply())
+                } else {
+                    under.premultiply()
+                };
+                assert_eq!(whole.get(x, y), Some(expected), "({x}, {y})");
+                laid += usize::from(laid_here);
+            }
+        }
+        assert!(laid > 100, "{laid} pixels are little to go by");
+        let mut banded = ground();
+        for mut band in banded.row_bands_mut(0..HEIGHT, 6) {
+            band.fill_interior_subpixel(outlines, within, ink, occlusions, &mut ScanScratch::new());
+        }
+        assert_eq!(
+            banded.pixels(),
+            whole.pixels(),
+            "a band lays what the whole does"
+        );
+    }
+}
+
+/// A line down a surface, by its points.
+type Line = [(i32, i32); 3];
+
+/// Five lines down a surface, no wider between them than `width` sub-pixels and in places
+/// narrower than a pixel, and the four pieces they cut it into.
+fn cut(width: i32, across: i32) -> ([Line; 5], [Vec<(i32, i32)>; 4]) {
+    let lines: [Line; 5] = core::array::from_fn(|line| {
+        let line = i32::try_from(line).expect("small");
+        let at = |share: i32| across + 60 + line * width * share / 8;
+        [(at(8), 20), (at(5) + 9, 131), (at(3) + 40, 250 + 3 * line)]
+    });
+    let pieces = core::array::from_fn(|piece| {
+        let (near, far) = (&lines[piece], &lines[piece + 1]);
+        near.iter().chain(far.iter().rev()).copied().collect()
+    });
+    (lines, pieces)
+}
+
+/// A shape filled in pieces covers each pixel as it would whole, by no more and no less, and
+/// gives each piece's colour its own share of it.
+#[test]
+fn pieces_fill_as_the_one_shape_they_make() {
+    use crate::color::{Color, Pixel};
+    use crate::surface::{Canvas, Piece, Surface};
+
+    let empty = || Surface::new(WIDTH, HEIGHT).expect("a surface");
+    let inks = [
+        Color::rgb(255, 0, 0),
+        Color::rgb(0, 255, 0),
+        Color::rgb(0, 0, 255),
+        Color::rgb(0, 0, 0),
+    ];
+    let mut shared = 0;
+    for (width, across) in [(3, 0), (7, 3), (19, 5), (30, 1), (44, 6)] {
+        let (lines, outlines) = cut(width, across);
+        let mut scratch: [ScanScratch; 4] = Default::default();
+        let mut fill = |surface: &mut Surface, inks: [Color; 4]| {
+            let pieces: [Piece<'_>; 4] = core::array::from_fn(|piece| Piece {
+                outline: &outlines[piece],
+                color: inks[piece],
+                occlusion: None,
+            });
+            surface.fill_pieces_subpixel(pieces, &mut scratch);
+        };
+        let outline: Vec<(i32, i32)> = lines[0]
+            .iter()
+            .copied()
+            .chain((1..4).map(|line| lines[line][2]))
+            .chain(lines[4].iter().rev().copied())
+            .chain((1..4).rev().map(|line| lines[line][0]))
+            .collect();
+        let mut whole = empty();
+        whole.fill_polygon_subpixel(&outline, Color::rgb(255, 255, 255));
+        let alone = outlines.each_ref().map(|outline| {
+            let mut alone = empty();
+            alone.fill_polygon_subpixel(outline, Color::rgb(255, 255, 255));
+            alone
+        });
+        let mut coloured = empty();
+        fill(&mut coloured, inks);
+        for (at, (drawn, whole)) in coloured.pixels().iter().zip(whole.pixels()).enumerate() {
+            let parts = alone.each_ref().map(|alone| alone.pixels()[at].a);
+            // Each part is rounded, so their sum is by as much as a code for each.
+            let sharing = u8::try_from(parts.iter().filter(|&&part| part != 0).count());
+            let slack = sharing.expect("four at most");
+            assert!(drawn.a.abs_diff(whole.a) <= slack, "{drawn:?} of {whole:?}");
+            // Rounding leaves none of what is behind in a pixel they fill.
+            assert!(whole.a != u8::MAX || drawn.a == u8::MAX, "{parts:?}");
+            let Pixel { r, g, b, .. } = *drawn;
+            for (channel, part) in [r, g, b].into_iter().zip(parts) {
+                assert!(channel.abs_diff(part) <= slack, "{drawn:?} of {parts:?}");
+            }
+            shared += usize::from(whole.a == u8::MAX && slack > 1);
+        }
+        // Of one colour, seen through, it is that colour once.
+        let mut one = empty();
+        fill(&mut one, [Color::rgba(200, 100, 40, 90); 4]);
+        assert_eq!(one.pixels().iter().map(|pixel| pixel.a).max(), Some(90));
+        let mut banded = empty();
+        for mut band in banded.row_bands_mut(0..HEIGHT, 6) {
+            let pieces: [Piece<'_>; 4] = core::array::from_fn(|piece| Piece {
+                outline: &outlines[piece],
+                color: inks[piece],
+                occlusion: None,
+            });
+            band.fill_pieces_subpixel(pieces, &mut Default::default());
+        }
+        assert_eq!(banded.pixels(), coloured.pixels(), "a band is of the whole");
+    }
+    assert!(
+        shared > 50,
+        "{shared} pixels inside are shared, which proves little"
+    );
+}
+
+/// A piece hidden where it is behind what is drawn leaves its share of a pixel to what is
+/// there, whoever else shares it.
+#[test]
+fn a_hidden_piece_leaves_its_share_to_what_is_behind() {
+    use crate::color::Color;
+    use crate::surface::{Canvas, Piece, Surface};
+
+    let mut depth = buffer();
+    for mut band in depth.bands_mut(HEIGHT) {
+        let all = [(0, 0), (200, 0), (0, 200)].map(|(x, y)| vertex(x * 256, y * 256, 900));
+        Triangle::new(all).expect("a triangle").fill(
+            &mut band,
+            DepthTest::OPAQUE,
+            EdgeRecord::Skip,
+            |_| true,
+        );
+    }
+    let under = Color::rgb(90, 90, 90);
+    let ground = || {
+        let mut surface = Surface::new(WIDTH, HEIGHT).expect("a surface");
+        surface.fill(under);
+        surface
+    };
+    let (_, outlines) = cut(19, 5);
+    let ink = Color::rgb(250, 20, 20);
+    let at = |plane| Occlusion {
+        depth: &depth,
+        plane: DepthPlane::flat(Depth(plane)),
+        compare: CompareOp::Greater,
+    };
+    for hidden in 0..4 {
+        let piece = |piece: usize, outline| Piece {
+            outline,
+            color: ink,
+            occlusion: Some(at(if piece == hidden { 500 } else { 950 })),
+        };
+        let mut drawn = ground();
+        let pieces: [_; 4] = core::array::from_fn(|at| piece(at, &outlines[at][..]));
+        drawn.fill_pieces_subpixel(pieces, &mut Default::default());
+        let mut without = ground();
+        let pieces: [_; 4] = core::array::from_fn(|at| {
+            piece(at, if at == hidden { &[][..] } else { &outlines[at] })
+        });
+        without.fill_pieces_subpixel(pieces, &mut Default::default());
+        assert_eq!(drawn.pixels(), without.pixels(), "piece {hidden}");
+        assert_ne!(drawn.pixels(), ground().pixels());
+    }
 }
 
 #[test]

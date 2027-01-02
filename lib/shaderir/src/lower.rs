@@ -659,6 +659,7 @@ pub fn lower(
     shader.blocks = blocks;
     shader.loops = loops;
     shader.virtuals = lowering.virtuals;
+    shader.settle()?;
     Ok(shader)
 }
 

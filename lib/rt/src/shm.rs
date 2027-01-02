@@ -356,6 +356,12 @@ impl MappedGrant {
     }
 }
 
+impl AsMut<[u8]> for MappedGrant {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.bytes_mut()
+    }
+}
+
 impl Drop for MappedGrant {
     fn drop(&mut self) {
         let _ = crate::shm_unmap(self.mapping.base());

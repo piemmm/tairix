@@ -2,7 +2,7 @@
 
 use tairix_util::mathf;
 
-use super::{chain, solve, span, Leg, Legs};
+use super::{chain, solve, span, Leg, Legs, MOST_LEAN};
 use crate::error::FigureError;
 use crate::frame::Body;
 use crate::humanoid::{self, Bone, DRIVES};
@@ -485,6 +485,42 @@ fn a_slope_past_the_reach_tilts_the_figure_instead_of_tearing_it() {
         mirrored.root().basis.apply(Body::SIDE).up < 0.0,
         "the lean must be handed by which foot is higher"
     );
+}
+
+/// However sheer the ground, a figure across it leans and does not lie on it, and says
+/// how far its feet are from where they were asked to stand.
+#[test]
+fn a_figure_on_a_cliff_leans_no_further_than_a_body_may() {
+    let rig = human();
+    let rigging = Rigging::new(&rig, &DRIVES).expect("the humanoid rigging");
+    let legs = Legs::new(&rigging, humanoid::legs()).expect("two real legs");
+    let pose = Pose::REST;
+    let frames = resolved(&rigging, &pose);
+    let upright = |difference: f64| {
+        let ground = [difference * 0.5, difference * -0.5];
+        let planted = legs
+            .plant(&rigging, &pose, &frames, ground, 0.0)
+            .expect("it plants");
+        (
+            planted.root().basis.apply(Body::UP).up,
+            planted.worst_miss(),
+        )
+    };
+    let past = |lean: f64| legs.reach() + legs.stance() * lean;
+    let most = mathf::cos(MOST_LEAN);
+    let (gentle, _) = upright(past(0.4));
+    assert!(gentle < 1.0 && gentle > most, "it leans as the slope asks");
+    for sheer in [2.0, 10.0, 1_000.0].map(past) {
+        let (stands, missed) = upright(sheer);
+        assert!(
+            mathf::fabs(stands - most) < 1e-9,
+            "{sheer} apart it stands {stands} up"
+        );
+        assert!(
+            missed > 1.0,
+            "{sheer} apart no foot can be where it was asked"
+        );
+    }
 }
 
 /// A place no figure could stand is reported, never fudged: the miss is what

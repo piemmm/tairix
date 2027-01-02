@@ -1,0 +1,62 @@
+[package]
+name = "tairix-daymark"
+description = "Daymark (plans/GPU.md GP12): the desktop's default wallpaper brought to life, a lighthouse over a cove from one evening to the next, drawn by a GPU while every core works out its sea. The scene, its journey, its passes and its engine are the crate's [lib], host-tested; the freestanding `Run` binary is the on-disk daymark.app bundle's entry point composing them over lib/window."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "tairix_daymark"
+path = "src/lib.rs"
+
+# The `Run` entry-point binary of the on-disk `daymark.app` bundle: a freestanding program
+# on the native Tier-1 targets and an inert host stub elsewhere (see `src/run.rs`).
+[[bin]]
+name = "tairix-daymark-run"
+path = "src/run.rs"
+
+[dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
+tairix-colour = { path = "../../../lib/colour", version = "=0.0.0" }
+tairix-font = { path = "../../../lib/font", version = "=0.0.0" }
+tairix-fourier = { path = "../../../lib/fourier", version = "=0.0.0" }
+tairix-geometry = { path = "../../../lib/geometry", version = "=0.0.0" }
+tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0" }
+tairix-inline = { path = "../../../lib/inline", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-mix = { path = "../../../lib/mix", version = "=0.0.0" }
+tairix-noise = { path = "../../../lib/noise", version = "=0.0.0" }
+tairix-parallel = { path = "../../../lib/parallel", version = "=0.0.0", default-features = false }
+tairix-raster = { path = "../../../lib/raster", version = "=0.0.0" }
+tairix-shaders = { path = "../../../lib/shaders", version = "=0.0.0" }
+tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0" }
+tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+# The icon bar's one menu convention, without the runtime half the `Run` binary adds below.
+tairix-window = { path = "../../../lib/window", version = "=0.0.0", default-features = false }
+
+# What the `Run` binary needs beyond the library.
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-help = { path = "../../../lib/help", version = "=0.0.0", features = ["rt"] }
+tairix-parallel = { path = "../../../lib/parallel", version = "=0.0.0", features = ["pool"] }
+tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features = ["program"] }
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
+tairix-theme = { path = "../../../lib/theme", version = "=0.0.0" }
+tairix-window = { path = "../../../lib/window", version = "=0.0.0", features = ["gpu"] }
+
+[dev-dependencies]
+tairix-font = { path = "../../../lib/font", version = "=0.0.0", features = ["test-util"] }
+tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
+tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
+tairix-help = { path = "../../../lib/help", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0", features = ["test-support"] }
+tairix-parallel = { path = "../../../lib/parallel", version = "=0.0.0", features = ["test-util"] }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

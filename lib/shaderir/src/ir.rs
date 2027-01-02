@@ -1011,6 +1011,10 @@ pub struct Image {
     pub operands: ImageOperands,
     /// What the image's texels read as.
     pub component: Component,
+    /// Whether a half float holds as much of each word of the result as is asked for.
+    pub halves: bool,
+    /// Which of the result's words anything reads, a bit each.
+    pub wanted: u8,
     /// The result.
     pub dst: Reg,
 }
@@ -1465,8 +1469,49 @@ pub struct Parts<'a> {
     pub plans: &'a [Plan],
 }
 
+/// The same, read alone.
+#[derive(Copy, Clone, Debug)]
+pub struct Beside<'a> {
+    /// Every access chain's steps.
+    pub steps: &'a [Step],
+    /// Each image instruction's operation.
+    pub images: &'a [Image],
+    /// Each load and store's plan.
+    pub plans: &'a [Plan],
+}
+
+impl Shader {
+    /// The words its virtual registers take, each register's from its own first.
+    #[must_use]
+    pub fn virtual_words(&self) -> u32 {
+        self.virtuals.last().map_or(0, |v| v.first + v.words)
+    }
+
+    /// What its instructions name registers through beside themselves.
+    #[must_use]
+    pub fn beside(&self) -> Beside<'_> {
+        Beside {
+            steps: &self.steps,
+            images: &self.images,
+            plans: &self.plans,
+        }
+    }
+}
+
 /// A walk over the registers an instruction names.
 type Visitor<'v> = &'v mut dyn FnMut(&mut Reg, Named);
+
+impl Step {
+    /// The register it indexes by, and how many words of it.
+    fn index(&mut self) -> Option<(&mut Reg, u32)> {
+        match self {
+            Self::Index { index, num, .. } | Self::Element { index, num } => {
+                Some((index, num.words()))
+            }
+            Self::Bytes(_) => None,
+        }
+    }
+}
 
 fn read(f: Visitor<'_>, reg: &mut Reg, words: u32) {
     f(
@@ -1492,6 +1537,36 @@ fn write(f: Visitor<'_>, reg: &mut Reg, words: u32) {
 pub(crate) const POINTER_WORDS: u32 = 2;
 
 impl Inst {
+    /// Each register it names, as [`Self::visit`] has them, no more than read.
+    pub fn names(mut self, beside: Beside<'_>, f: &mut dyn FnMut(Reg, Named)) {
+        let mut seen = |reg: &mut Reg, named| f(*reg, named);
+        match &mut self {
+            Self::Chain { dst, base, steps } => {
+                read(&mut seen, base, POINTER_WORDS);
+                let taken = beside.steps.get(steps.0 as usize..steps.1 as usize);
+                for &(mut step) in taken.into_iter().flatten() {
+                    if let Some((index, words)) = step.index() {
+                        read(&mut seen, index, words);
+                    }
+                }
+                write(&mut seen, dst, POINTER_WORDS);
+            }
+            Self::Image(at) => {
+                if let Some(&(mut image)) = beside.images.get(*at as usize) {
+                    image.visit(&mut seen);
+                }
+            }
+            other => other.visit(
+                &mut Parts {
+                    steps: &mut [],
+                    images: &mut [],
+                    plans: beside.plans,
+                },
+                &mut seen,
+            ),
+        }
+    }
+
     /// Each register it names, every one it reads before those it writes: an
     /// access chain's step indices, an image operation's operands and what a
     /// load or store moves found through `parts`.
@@ -1711,13 +1786,9 @@ impl Inst {
             Inst::Chain { dst, base, steps } => {
                 read(f, base, POINTER_WORDS);
                 let taken = parts.steps.get_mut(steps.0 as usize..steps.1 as usize);
-                for step in taken.into_iter().flatten() {
-                    match step {
-                        Step::Index { index, num, .. } | Step::Element { index, num } => {
-                            read(f, index, num.words());
-                        }
-                        Step::Bytes(_) => {}
-                    }
+                let taken = taken.into_iter().flatten().filter_map(Step::index);
+                for (index, words) in taken {
+                    read(f, index, words);
                 }
                 write(f, dst, POINTER_WORDS);
             }
@@ -1779,20 +1850,27 @@ impl ImageDim {
 }
 
 impl Image {
+    /// The words of its result.
+    #[must_use]
+    pub const fn answers(&self) -> u8 {
+        match self.op {
+            ImageOp::Write { .. } => 0,
+            ImageOp::Sample { dref: true, .. } | ImageOp::QueryLevels | ImageOp::QuerySamples => 1,
+            ImageOp::QueryLod => 2,
+            // A size is answered as a coordinate of so many components.
+            ImageOp::QuerySizeLod { .. } | ImageOp::QuerySize => self.coords,
+            ImageOp::Sample { .. } | ImageOp::Fetch | ImageOp::Gather { .. } | ImageOp::Read => 4,
+        }
+    }
+
     fn visit(&mut self, f: Visitor<'_>) {
         read(f, &mut self.handle, 1 + u32::from(self.sampler.is_some()));
-        let coords = u32::from(self.coords);
-        let (coord, answers) = match self.op {
-            ImageOp::Sample { dref: true, .. } => (coords, 1),
-            ImageOp::Sample { .. } | ImageOp::Fetch | ImageOp::Gather { .. } | ImageOp::Read => {
-                (coords, 4)
-            }
-            ImageOp::Write { .. } => (coords, 0),
-            // A size is answered as a coordinate of so many components, none
-            // of which it reads.
-            ImageOp::QuerySizeLod { .. } | ImageOp::QuerySize => (0, coords),
-            ImageOp::QueryLevels | ImageOp::QuerySamples => (0, 1),
-            ImageOp::QueryLod => (coords, 2),
+        let coord = match self.op {
+            ImageOp::QuerySizeLod { .. }
+            | ImageOp::QuerySize
+            | ImageOp::QueryLevels
+            | ImageOp::QuerySamples => 0,
+            _ => u32::from(self.coords),
         };
         read(f, &mut self.coord, coord);
         let axes = self.shape.dim.axes();
@@ -1822,6 +1900,7 @@ impl Image {
             ImageOp::QuerySizeLod { lod } => read(f, lod, 1),
             _ => {}
         }
+        let answers = u32::from(self.answers());
         if answers > 0 {
             write(f, &mut self.dst, answers);
         }

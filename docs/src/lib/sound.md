@@ -250,10 +250,10 @@ refused by name.
 
 ## The shared transform
 
-One mixed-radix complex FFT (radices 2, 3, 4 and 5, as KISS FFT decomposes
-them) and the cosine transforms over it: the DCT-IV on a half-length FFT, the
-MDCT pair over the DCT-IV, and the DCT-II on a half-length FFT of its real
-input. Vorbis's inverse MDCT runs on it at every block size, and MPEG audio's
+The one mixed-radix Fourier transform (`tairix_fourier::Mixed`,
+`docs/src/lib/fourier.md`) and the cosine transforms over it: the DCT-IV on a
+half-length FFT, the MDCT pair over the DCT-IV, and the DCT-II on a half-length FFT
+of its real input. Vorbis's inverse MDCT runs on it at every block size, and MPEG audio's
 filterbanks moved onto it — Layer III's 36- and 12-point IMDCTs and the
 synthesis's 32-point matrixing — each held to the direct form it replaced.
 Every constant is worked in double precision and rounded once.

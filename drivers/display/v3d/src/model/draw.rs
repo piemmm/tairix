@@ -220,6 +220,8 @@ impl Thread {
             (AddOp::FDy, Given::Fragments(_)) => core::array::from_fn(|lane| quad(lane, 2)),
             (AddOp::FxCd, Given::Fragments(tile)) => tile.pixels.map(|(x, _)| bits(centre(x))),
             (AddOp::FyCd, Given::Fragments(tile)) => tile.pixels.map(|(_, y)| bits(centre(y))),
+            (AddOp::XCd, Given::Fragments(tile)) => tile.pixels.map(|(x, _)| x),
+            (AddOp::YCd, Given::Fragments(tile)) => tile.pixels.map(|(_, y)| y),
             (AddOp::Revf, Given::Fragments(tile)) => tile.back,
             (AddOp::Msf, Given::Fragments(_)) => self.coverage.map(u32::from),
             // Which flags a vertex or an invocation has, only that it has some.
@@ -265,11 +267,17 @@ impl Thread {
         }))
     }
 
+    /// Whether the thread has read or written the tile buffer.
+    pub(super) fn reached_tile(&self) -> bool {
+        matches!(&self.given, Given::Fragments(tile)
+            if tile.wrote || tile.read != 0 || tile.open.is_some())
+    }
+
     /// The next varying's slope, its constant to land in `r5` an instruction
     /// on.
     pub(super) fn load_varying(&mut self, ip: usize) -> Result<Lanes, Fault> {
         // A load lands no constant in the thread switched to.
-        if self.switch.is_some() || self.ended.is_some() {
+        if self.switch.is_some() || self.closing {
             return Err(Fault::Varying(ip));
         }
         let Given::Fragments(tile) = &mut self.given else {

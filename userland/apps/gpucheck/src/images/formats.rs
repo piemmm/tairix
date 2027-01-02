@@ -20,7 +20,7 @@ use tairix_util::mathf::single;
 
 use super::{
     bound_in_order, compared, flat, global_id, grid_place, image_type, key_words, packed, placed,
-    resource, square, whole_view, words_buffer, CHANNELS, SIDE, TEXELS,
+    square, whole_view, words_buffer, CHANNELS, SIDE, TEXELS,
 };
 use crate::{buffer, in_binding_order, submit};
 
@@ -146,7 +146,7 @@ fn module(component: Component, depth: bool) -> Result<Admitted, BuildError> {
         (Dim::DIM_2D, depth, false),
         ImageFormat::UNKNOWN,
     )?;
-    let image = resource(&mut b, image_t, 0)?;
+    let image = b.resource(image_t, 0)?;
     let (out, word) = words_buffer(&mut b, uint, 1)?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {

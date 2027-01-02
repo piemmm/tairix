@@ -1,6 +1,7 @@
+use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{drop_dead, drop_overwritten};
+use super::{drop_dead, drop_overwritten, MAX_LIVE_BITS, MAX_LIVE_STEPS};
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use crate::program::Uniform;
 use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, Rotation, Update};
@@ -197,7 +198,10 @@ fn overwritten(blocks: &[(&[MInst], Exit)]) -> Vec<Vec<MInst>> {
             exit: Some(exit),
         })
         .collect();
-    drop_overwritten(&mut blocks, 16).expect("dropped");
+    let insts = blocks.iter().flat_map(|block| &block.insts);
+    let named = insts.flat_map(|inst| inst.dst.into_iter().chain(inst.reads()));
+    let temps = named.filter_map(Loc::temp).max().map_or(0, |t| t + 1);
+    drop_overwritten(&mut blocks, temps as usize, (None, true)).expect("dropped");
     blocks.into_iter().map(|block| block.insts).collect()
 }
 
@@ -230,6 +234,53 @@ fn a_write_another_is_always_made_over_goes() {
         overwritten(&[(&insts, Exit::End)]),
         [[&insts[..2], &insts[3..8]].concat()]
     );
+}
+
+/// What the running lanes are given goes where they are given another while they run and
+/// nothing reads it until then; and what tells which those are only once nothing more goes
+/// by it.
+#[test]
+fn what_running_lanes_are_given_again_before_it_is_read_goes() {
+    const EXEC: u32 = 3;
+    let given = |t: u32| kept_if(mov(temp(2), t), Cond::IfA);
+    let stays = [
+        load(0),
+        load(1),
+        mov(temp(2), 0),
+        mov(temp(EXEC), 0),
+        MInst::activity(EXEC),
+        given(1),
+        stored(2),
+        given(0),
+        kept_if(mov(temp(EXEC), 1), Cond::IfA),
+        MInst::activity(EXEC),
+        given(1),
+        stored(2),
+    ];
+    let dropped = |insts: &[MInst], last: bool| {
+        let mut blocks = [MBlock {
+            insts: insts.to_vec(),
+            exit: Some(Exit::End),
+        }];
+        drop_overwritten(&mut blocks, 16, (Some(EXEC), last)).expect("dropped");
+        blocks[0].insts.clone()
+    };
+    assert_eq!(dropped(&stays, true), stays);
+    let twice = [&stays[..5], &[given(0)], &stays[5..]].concat();
+    assert_eq!(dropped(&twice, true), stays);
+    let told = [&stays[..], &[mov(temp(EXEC), 0)]].concat();
+    assert_eq!(dropped(&told, false), told);
+    assert_eq!(dropped(&told, true), stays);
+    // Nor is what a block gives them given again by the one before, whose last it is.
+    let end = [stored(2), mov(temp(EXEC), 1)];
+    let parts = [&stays[..3], &stays[3..6], &[given(0)], &end];
+    let mut blocks = parts.map(|insts| MBlock {
+        insts: insts.to_vec(),
+        exit: Some(Exit::Next),
+    });
+    blocks[3].exit = Some(Exit::End);
+    drop_overwritten(&mut blocks, 16, (Some(EXEC), false)).expect("dropped");
+    assert_eq!(blocks[2].insts, [given(0)]);
 }
 
 /// A value first given where a construct starts goes where every way through
@@ -266,6 +317,35 @@ fn a_loop_s_value_is_read_by_its_next_round() {
     ]);
     assert_eq!(blocks[0], entry);
     assert_eq!(blocks[1], round);
+}
+
+/// Loops within loops have what is live gone over once for each: past the steps that may
+/// take every write is kept, and short of them what is written over goes.
+#[test]
+fn what_is_live_is_told_in_bounded_steps() {
+    const DEPTH: u32 = 1000;
+    const BLOCKS: u32 = 2 * DEPTH + 2;
+    let nested = |temps: u32| -> Vec<Vec<MInst>> {
+        let given: Vec<MInst> = (0..temps).flat_map(|t| [load(t), load(t)]).collect();
+        let read = [stored(0)];
+        let mut blocks: Vec<(&[MInst], Exit)> = vec![(&given, Exit::Next)];
+        for level in 0..DEPTH {
+            // Out to the latch of the loop round it, or from the outermost to the end.
+            let out = BLOCKS - 1 - level;
+            let insts: &[MInst] = if level == 0 { &read } else { &[] };
+            blocks.push((insts, to(BranchCond::AnyA, out, None)));
+        }
+        for level in (0..DEPTH).rev() {
+            blocks.push((&[], to(BranchCond::Always, 1 + level, None)));
+        }
+        blocks.push((&[], Exit::End));
+        overwritten(&blocks)
+    };
+    assert_eq!(nested(64)[0], [load(0)]);
+    let round = u32::try_from(MAX_LIVE_STEPS).expect("steps") / DEPTH;
+    let temps = 64 * (round / BLOCKS + 1);
+    assert!((temps * BLOCKS) as usize <= MAX_LIVE_BITS);
+    assert_eq!(nested(temps)[0].len(), 2 * temps as usize);
 }
 
 /// A write that does more than write keeps doing it.

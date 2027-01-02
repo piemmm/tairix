@@ -176,6 +176,12 @@ impl Blend {
         alpha: BlendOp::Add,
     };
 
+    /// *Over* for a source whose colour its alpha has yet to scale.
+    pub const STRAIGHT_OVER: Self = Self {
+        source_color: BlendFactor::SourceAlpha,
+        ..Self::OVER
+    };
+
     /// Whether either equation reads the second source.
     #[must_use]
     pub const fn reads_second_source(&self) -> bool {

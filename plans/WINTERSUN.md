@@ -5,6 +5,11 @@ procedurally generated world, server-authoritative multiplayer, and a
 self-balancing economy. This plan owns the game: what it simulates, what it
 draws, how a client and a realm server speak, and where each piece lives.
 
+**Work on the game has stopped (User ruling, 2027-01-01): it may be removed.**
+Until that is decided it is kept building, its tests passing and its pieces
+following the shared interfaces they use. Nothing below that is not done is taken
+up, here or in `plans/FIGURE.md`, and no other plan waits on it.
+
 These companion plans own the cross-cutting pieces the game is a consumer of,
 because each has consumers beyond it and a single definition is the charter's
 rule (§2.2, §6). The GPU and shader plans are no longer driven by this game —
@@ -46,9 +51,10 @@ realm unattended).
 | WS6 | Figures on screen: presets, clips, the animation state machine, the locomotion join, and the art harness measuring every shipped preset | done |
 | WS22 | The shared float maths made faster with every target still agreeing to the bit: the correctly rounded hardware square root and rounding, fdlibm's transcendentals, the `round` fix, exact axis headings | done |
 | WS23 | The client vertical: the bundle launched by name on its reference scene, its window read back as it opened, fullscreen, restored and maximised, and held pixel for pixel to the host's drawing and to the session's witness of how each frame reached the display | done |
-| WS24 | The same vertical on virtio-gpu, where the fullscreen frame must be promoted to a single layer | blocked: the live session presents through the layer path only after `plans/FIX-DISPLAY-ACCELERATION.md` Stages A–E (P9) |
+| WS24 | The same vertical where a GPU draws the game, on a virtio GPU taking Venus work: its fullscreen frame promoted, and every state held to the software engine's picture (`plans/GPU.md` GP7.6) | done |
 | WS25 | Climate, geology and biomes from ice sheet to rainforest: the latitude span and its circulation belts, seasonality, rock provinces and soils, biomes apart from the ground they cover, a synthesised material for every ground, the parameter document on the wire, and `--seed` | done |
 | WS32 | The world in 3D: a perspective view across the real relief, terrain uneven after its biome and mostly flattened where villagers settled, and every pass drawn in depth, built as the stages a GPU runs so `lib/gpu` accelerates it with no redesign | done |
+| WS19 | WS32's 3D view drawn by a GPU (`plans/GPU.md` GP7): one frame description, and beside the software engine a second that draws the whole of it as pinned pipelines | done |
 | WS33 | The camera the player positions: hold the right mouse button and move the mouse to swing the camera around the character and tilt it | planned |
 | WS37 | SIMD kernels for the software 3D path, selected through `lib/cpuops`: the scan converter's span, the splat's fragment read and blend, and the light composite, each measured against WS32's baseline | planned |
 | WS26 | Flora, rocks and clutter as objects: the object vocabulary and its identity, species per biome, forest stands, edges, glades and riparian belts, deadwood, rocks by geology, wild clutter, ground cover, and the district scale | planned |
@@ -74,7 +80,6 @@ realm unattended).
 | WS17 | The character designer | planned |
 | WS18 | Accessibility, localisation, and the settings pane, including the detail-level control | in progress: the settings window and the detail control are built; accessibility and localisation remain |
 | WS21 | NPC conversation: understanding typed speech, what an NPC knows, the rule base that answers, and voiced lines per locale | planned |
-| WS19 | GPU offload behind `lib/gpu`: WS32's 3D view — terrain, figure, scenery, particle and light passes — run as pinned pipelines | planned |
 | WS34 | Cross-target agreement, the condition of the game being complete: the world and the rules to the bit on all four Tier-1 targets, and the software frame within tolerance of one reference | planned |
 
 Items are built in row order. An id names an item and does not place it: an
@@ -93,12 +98,17 @@ milestone whose exit criterion is unmet.
 |---|---|---|
 | **M0 — the ground** *(met)* | WS1 | The `userland/games/` subtree exists, `deps-check` enforces `Layer::UserGame`, and the wire protocol round-trips and fuzzes clean. |
 | **M1 — a world you can walk in** *(the vertical slice)* | WS2, WS3, WS4, WS5, WS6 | One character walks over generated terrain, in a window and in exclusive fullscreen, inside the §3 frame budget, with the state hash identical on all four Tier-1 targets. This is the milestone that proves or kills the software renderer. |
+| **M6 — acceleration** | WS19 | The accelerated path draws the same picture as the software path within tolerance and holds the §3 frame budget, with the gain measured rather than claimed. |
 | **M2 — a world worth exploring** | WS25, WS32, WS33, WS37, WS26, WS27, WS28, WS29, WS35, WS30, WS31, WS38 | One seed gives the same world every time, and it is varied: every biome the realm's latitude span reaches is present with its flora, landforms, rivers, roads and settlements. One character walks from a harbour city through farmland and forest, along roads and paths that bend with the land and across a meandering river at its ford, into the mountains and down into a cave, seen in 3D from wherever the player puts the camera, blocked by everything exactly where it is drawn, with the software path's frame time measured and made as fast as the CPU allows (§3), and the world digest identical run to run on each target (decision 4). |
 | **M3 — a world you share** | WS7, WS8, WS36 | The realm runs as a program of its own, watched and commanded from its console in a terminal and in a desktop window. Two clients on one realm see each other move, characters persist across a restart, a zone handover works, and an uncleanly disconnected client leaves the realm intact at the last committed state. |
 | **M4 — a game** | WS9, WS10, WS11 | The core loop is playable end to end — fight, win, level, equip, spend — and the §5 game-feel budget is met at a simulated 100 ms round trip. |
 | **M5 — a world worth being in** | WS20, WS12, WS13, WS14, WS15, WS16, WS17, WS18, WS21 | Settlements inhabited and keeping their day; economy stable over the shock set; weather, audio, chat, admin, designer and accessibility all live; an inhabitant answers a typed question truthfully and in character. |
-| **M6 — acceleration** | WS19 | The accelerated path draws the same picture as the software path within tolerance and holds the §3 frame budget, with the gain measured rather than claimed. |
 | **M7 — complete** | WS34 | The world and the rules produce one digest on all four Tier-1 targets, a realm and its clients agree whatever CPU each runs on, and the software frame is held to one reference within the tolerance the GPU is held to. |
+
+M6 comes before M2 because the frame budget is the GPU's to hold (§3): what M2
+adds is measured against a frame that can hold it, and each item that draws
+something new lands its stage in both engines, rather than every GPU stage
+being written at the end.
 
 M2 comes before the realm server because everything after it stands on the
 world: the simulation's obstacles, the zone's interest by level, and the
@@ -119,12 +129,12 @@ discovered late.
 | P1 | The audio stack exists at all: the PCM vocabulary, `audio_ring`, `audio-v1`, `audiochan-v1`, the engine, one driver, `audiod` | `plans/SOUND.md` SND2–SND4 | WS14 |
 | P2 | `lib/sound`'s decoder registry and the sandboxed decode seam | `plans/SOUND.md` SND9 | WS14 |
 | P3 | Window **size states** — `Restored` / `Maximized` / `Fullscreen` — on the window channel | `plans/COMPOSITOR-WORK.md` Stage J | WS5 — **done** |
-| P9 | The live session presenting through the layer path, so a covering fullscreen surface is actually promoted to a single layer | `plans/FIX-DISPLAY-ACCELERATION.md` Stages A–E | WS24 |
+| P9 | The live session presenting through the layer path, so a covering fullscreen surface is actually promoted to a single layer | `plans/FIX-DISPLAY-ACCELERATION.md` Stages A–E | WS24 — **done** |
 | P4 | `lib/crypto` gains X25519 key agreement (`lib/crypto::agree`, over the audited `x25519-dalek`, which shares the `curve25519-dalek` arithmetic already beneath `ed25519-dalek`) | `lib/crypto` | WS1 — **done** |
 | P5 | Durable storage: `lib/recdb` through its transactional and recovery items | `plans/RECDB.md` RD1–RD6 | WS7 |
 | P6 | The figure engine: shapes, rig, clips, blending, the art harness, and the character record a preset is | `plans/FIGURE.md` FG1–FG6 | WS6 — **done** |
 | P8 | The designer engine: the parameter model, the live preview, presets and plausible generation | `plans/FIGURE.md` FG7 | WS17 — **done** |
-| P7 | The GPU seam with a live backend | `plans/GPU.md` GP1–GP6 | WS19 |
+| P7 | The GPU seam with a live backend | `plans/GPU.md` GP1–GP6 | WS19 — **done** |
 | P10 | A bundle spawns its own `Code/` binaries — resolved, like `@self`, against the spawner's own attested bundle, so no other program can start them, and attested as that bundle — each with capabilities its spawner narrows to a subset of its own. Today the kernel spawns only a bundle's `Run`, and the attach block narrows only to the capability-empty sandbox | `plans/SPAWN.md` | WS8 |
 | P11 | Delivery to the machine's own addresses in the network stack, so a client reaches a realm served on its own machine. The stack routes only out of managed interfaces today | `plans/NETWORK.md` | WS8 |
 | P12 | A user's own application supervised as a service by the user-scope manager, including while that user is logged out | `plans/NEW-SERVICEMANAGER.md` | WS16 |
@@ -148,12 +158,10 @@ the second blend path §2.2 forbids. The promotion is
 `Compositor::fullscreen_cover`, which waits for a frame that genuinely covers
 the scanout, because a promoted layer has nothing beneath it to show through.
 
-**Promotion is not reached in production yet.** It lives on the layer path,
-`Compositor::present_accelerated`, and the live session presents every frame
-through the software composite: no display service carries a layer stack
-across the process boundary (P9). The session's `WINDOW_SIZED` witness names
-the path each frame took, so on today's boards it says `composited`, and WS24
-holds the same vertical to `promoted` once P9 lands.
+**Which path a frame took is stated.** The session's `WINDOW_SIZED` witness
+names it: `composited` on a display with no layers, which is where WS23 holds
+the game's fullscreen, and `promoted` on one with them, which is where WS24
+does.
 
 ## 0. Binding decisions
 
@@ -229,16 +237,20 @@ These are settled. A change that contradicts one stops and asks (§15.7).
    (§2.2 — no second rasteriser), parallelises over `lib/parallel`'s
    `JobRunner`, and selects SIMD kernels through `lib/cpuops`. It is the
    mandatory always-available path, exactly as the software `Display` path is
-   for the desktop (§17.3). GPU offload (WS19, P7) accelerates it behind one seam;
-   it never becomes a second renderer, and the game is fully playable without
-   it. From WS32's 3D view on, the frame budget is the GPU path's to hold, and
-   the software path is held to being as fast as the CPU allows (§3).
+   for the desktop (§17.3), and the game is fully playable on it alone. Where a
+   GPU is served it draws the game instead (WS19): an engine of its own over
+   `lib/gpu`, reading the same description of a frame and the same constants,
+   and held to this one's picture within a stated tolerance. A window has one
+   engine, chosen as it opens, and this one from the moment the device refuses a
+   frame. From WS32's 3D view on, the frame budget is the GPU path's to hold,
+   and the software path is held to being as fast as the CPU allows (§3).
    `lib/raster`'s mesh and view are evolved in place into the one software 3D
    pipeline `lib/gpu`'s software backend drives (`plans/GPU.md` GP3.4, user
-   ruling 2026-10-29): the game's renderer is a configuration of those stages,
-   its pictures unchanged, until WS19 routes it through `lib/gpu`.
+   ruling 2026-10-29): the game's software engine is a configuration of those
+   stages, its pictures unchanged.
 7. **The game is an ordinary app with an ordinary manifest.** It holds only
-   what it asks for and is granted: `CAP_SHM` for its window surface, `CAP_NET`
+   what it asks for and is granted: `CAP_SHM` for its window surface, `CAP_GPU`
+   to draw it on a GPU, `CAP_LOG_EMIT` to record which engine does, `CAP_NET`
    to reach a realm, `CAP_FS_ACCESS` for its own bundle reads,
    `CAP_SANDBOX_SPAWN` for the decode workers, and `CAP_PROC_SPAWN` to start
    the server on a private realm, as the file manager starts the bundle it
@@ -1590,6 +1602,29 @@ runs over the data a GPU holds. What a later item needs to know:
   character, so a low tilt behind a ridge can hide the character until WS33
   lands that.
 
+### What WS19 settled
+
+The engine, its passes and what it is held to are `plans/GPU.md` §5.2. What an
+item after it inherits:
+
+- **Two engines draw one `Frame`.** `Describer` makes it; `frame::execute` draws
+  it in software and `gpu::Engine` on a device. An item that draws something new
+  (WS13, WS27, WS29) describes it in the frame and lands its stage in both, and
+  `gpu_tests` holds the two pictures to each other. A rule or a constant both
+  draw by is defined once, on the software engine's side.
+- **The game's passes are Rust.** Each is written with `tairix_spirv::write`,
+  built and committed under `app/spv/` by `cargo xtask shaders --write`, and held
+  to its source by `ci`; the engine round them is `tairix_gpu::kit`'s.
+- **A GPU draws every pixel of its window.** The software engine's cap of
+  2560×1440 is that engine's (`view::Reach`), so the ladder's ceiling and the
+  render scale's pixels are the engine's that draws the window.
+- **What takes longer than a frame has is made beside the frames.** Ground
+  lies in its material's flat tone until its tile is made, and a window keeps
+  the frame it has until the images of another size are.
+- **The governor is told the longer** of what a frame took the CPU to describe
+  and hand over and what the device took to draw it, since the two run side by
+  side.
+
 ### WS33 — the camera the player positions
 
 - **Hold the right mouse button and move the mouse.** Moving across swings
@@ -1903,7 +1938,7 @@ the frame's third pass). What a later item needs to know:
   maximised, each compared pixel for pixel with the scene drawn on the host at
   the extent the window manager gives it. What M1 still lacks is its budget:
   the light pass is over its allocation (§3), and fullscreen's single-layer
-  promotion is reached only once P9 lands (WS24).
+  promotion is where a GPU draws the game (WS24).
 
 ### What WS22 settled
 
@@ -2716,11 +2751,12 @@ ducking, reverb zones, distance filtering — is the game's.
 
 Three size states over P3's window channel. Windowed and maximised are
 ordinary. Fullscreen asks the compositor for a scanout-sized surface, which the
-layer path promotes to a single layer — no composition pass, a tear-free flip —
-once the live session presents through it (P9); a resolution change goes
-through the existing `DISPLAY_ENDPOINT` `Configure` where the player chose one. Losing the seat (a fast user switch) is an event, not a crash: the
-game pauses the simulation clock it owns, releases the sink lease, and resumes
-at the exact position when the seat returns (`plans/DISPLAY.md`).
+layer path promotes to a single layer, with no composition pass and a tear-free
+flip; a resolution change goes through the existing `DISPLAY_ENDPOINT`
+`Configure` where the player chose one. Losing the seat (a fast user switch) is
+an event, not a crash: the game pauses the simulation clock it owns, releases
+the sink lease, and resumes at the exact position when the seat returns
+(`plans/DISPLAY.md`).
 
 All UI lengths are authored in logical pixels and converted through
 `tairix_geometry::Scale`, so the game is correct at any DPI and UI scale (`AGENTS.md` §10).
@@ -3098,8 +3134,9 @@ Every item lands with its tests; these are the claims the plan is judged on.
   back and compared with the same scene drawn on the host (WS23). The three
   size states transition, each at the extent the window manager gives it, and
   the session's witness names how each frame reached the display: composited
-  in software on ramfb, and promoted to a single layer in fullscreen on
-  virtio-gpu (WS24). A seat switch pauses and resumes exactly, once
+  in software on ramfb, and promoted in fullscreen where a virtio GPU draws the
+  game (WS24), whose picture is held to the host's within the tolerance the two
+  engines are held to. A seat switch pauses and resumes exactly, once
   `plans/NEW-DESKTOP-LOGIN.md` G5 decides who tells an application its seat has
   gone.
 - **§28 compliance.** No frame-loop store read, file read, or IPC round trip; a

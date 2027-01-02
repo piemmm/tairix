@@ -42,6 +42,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP4 | The pinned first-party chrome past the desktop's passes (GD6): the compositor's per-frame chrome and the furniture painter's draws as build-time SPIR-V, each with its conformance case | done |
 | GP4.1 | The compositor's per-frame chrome as pinned passes: a window's body cut to its shape and laid with the dithered over, its drop shadow at either level and easing between them, and the scaled desktop's resample — the body's rule and the shadow defined once in `lib/raster` for the compositor and the passes | done |
 | GP4.2 | The furniture painter's draws as pinned passes: plates and rounded rectangles, gradients, rings, polygons and strokes, glyph runs and icons, each `lib/raster`'s own primitive | done |
+| GP4.3 | The desktop's passes and the texel moves written in `tairix_spirv::write`, over which `lib/shaders`' kit keeps its pixels' arithmetic alone: one shader language in the tree, as the game's and Daymark's are | planned |
 | GP11 | The device channel: `gpu-v1`, a driver hosting GP2's model for every client process, the context-creation capability, per-context bounds on queued work, the watchdog's one-shot timer, and the IOMMU requirement — landing with the first hardware backend | done |
 | GP11.1 | The backend seam: `lib/gpu`'s model over a backend, the software device the first; overlap decided by the model, independent of any backend's texel layout | done |
 | GP5 | The Venus backend: a guest Vulkan ICD over virtio-gpu's Venus capset — arbitrary shaders on real host hardware | done |
@@ -53,13 +54,20 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP5.4 | Compute through Venus: modules, layouts, bind sets, compute pipelines, dispatches; the pinned set held to the software device, in `gpucheck` | done |
 | GP5.5 | Images, views, samplers, image copies, clears and bindings through Venus; typed sampling in the seam (`plans/SHADER.md` SH9); the image work held to the software device, in `gpucheck` | done |
 | GP5.6 | Render pipelines, passes and draws through Venus; the render work held to the software device, in `gpucheck` | done |
+| GP5.8 | Work that never ends: a lost context ended though its work is out, what that leaves with the device counted, and no new context past half the room (D2425) | planned |
 | GP6 | Presentation: the swapchain, the accelerated layer path, fullscreen promotion, and the vsync flip | done |
 | GP6.1 | The flip's moment and each frame's fate: the display service's latch time on its replies and events, a serial on every window present, and the session finishing each with `FramePresented` | done |
 | GP6.2 | Transfers into a client's own memory: `Device::attach`, `read_into` and `write_from` with one copy, and the served `Read`/`Write` lending the client's region | done |
 | GP6.3 | The swapchain: `tairix_window::swapchain::Swapchain`, a window a device draws, its frames filled off the loop and paced `Fifo` or `Mailbox` | done |
 | GP6.4 | Promotion in one copy, on every engine: a promoted window laid straight from its client's frame into the buffer the display scans | done |
 | GP6.5 | Shown end to end: `gpucheck --present` through the swapchain, promoted on virtio-gpu in a desktop vertical | done |
-| GP7 | `plans/WINTERSUN.md` WS19: the game's 3D view (WS32) — its terrain, entity, particle and light passes — as pinned SPIR-V, offloaded | blocked: `plans/WINTERSUN.md` builds WS19 in its row order, after its M2–M5 items |
+| GP7 | `plans/WINTERSUN.md` WS19: the game's 3D view (WS32) drawn by a GPU — its ground, light, sky and figures as pinned SPIR-V, in one pass — beside the software engine that draws the same frame | done |
+| GP7.1 | Attachments a pass holds and nothing keeps: an image of no use but a pass's, cleared by each and never stored where the pass can hold it in tiles | done |
+| GP7.2 | The game's passes, pinned: its ground splatted and lit as it is drawn, its sky, its figures and a frame stretched over its window, each held to the software engine's arithmetic | done |
+| GP7.3 | The game's GPU engine: a frame drawn from the one description, its meshes and materials kept in the device's memory, held to the software engine's picture | done |
+| GP7.4 | Many small draws: a V3D draw's records after the first written for a few words each, not as draws of their own | done |
+| GP7.5 | The client on a GPU: its device found and its engine made off the loop, its window a swapchain, a loss answered by the software engine, its detail governed by what the device takes | done |
+| GP7.6 | Shown and measured: the client vertical on Venus, its full-screen frame promoted (WS24), and the game's own timing of both engines on a PC | done |
 | GP8 | Untrusted-shader admission: `plans/SHADER.md`'s runtime path wired into pipeline creation | done |
 | GP9 | `drivers/display/v3d`: the Pi 4's V3D 4.2 backend, its instruction set, compiler and memory model TAIRiX's own | done |
 | GP9.1 | The QPU instruction set: every V3D 4.2 instruction modelled, encoded and decoded totally — each 64-bit word one instruction or refused — and shown in Mesa's notation, held to Mesa's disassembler vectors | done |
@@ -104,6 +112,8 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.17 | A presented picture written where the desktop reads it: a window's own frames mapped by the kernel into its client's GPU context, so the frame's copy out lands in them and no CPU reads the GPU's memory | done |
 | GP9.18 | A promoted window's frame scanned as it lies: frames the display's driver allocated lent to the window's client while it covers the screen, written by the GPU and read by the display engine with no CPU between | done |
 | GP9.19 | `gpucheck --time`: how long each served GPU takes over stated work, printed and recorded, so a board's GPU is timed by the image it runs | done |
+| GP9.20 | Shorter programs: what a pipeline's constants decide settled before anything is selected, work done once, comparisons and choices made where they are wanted, each run ordered before registers are given, lookups waited for together and asked for no more words, or wider, than are read, and an `if` no lane takes skipped | done |
+| GP12 | Daymark: the desktop's own wallpaper brought to life, a scene a GPU and every core are kept at together, and `--time` to measure a board by it | in progress: a Pi 4's times on GP9.20's compiler are still to be taken |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | blocked: no program can load a system library at run time yet (`plans/RUST.md` R2), and §9's first amendment is unsigned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -623,10 +633,9 @@ device has not stated.
   memory — bins meet where every attachment's texels start on a word, so they
   never share one — cleared on the first flush and resolved on the last. A
   pass's loads keep or clear; it has no discard loads or store operations,
-  whose contents a device may choose and which on a device drawing in place
-  would save nothing: a tiling backend that gains by them adds them with their
-  meaning fixed. WinterSun's renderer is a configuration of
-  the same stages until WS19 routes it through `lib/gpu`.
+  whose contents a device may choose. What a pass need not store it holds in an
+  image made for passes alone (GP7.1), which no one can find holding anything.
+  WinterSun's software engine is a configuration of the same stages.
 - **The rules a picture depends on are stated.**
   - A point is the square of side `PointSize`, clamped to `1..=max_point_size`
     (one where the vertex stage writes none), centred on its vertex, discarded
@@ -786,7 +795,7 @@ a hardware backend is its driver's own (§2.22).
   the client creates and grants at `Open`, of a size the channel bounds. The
   runtime copies a request's bytes out of the region before decoding them, so
   a client changing them under it is reading nothing back. A command buffer
-  uploads in region-sized parts to a submission the runtime stages for its
+  uploads in parts of a megabyte at most to a submission the runtime stages for its
   context, charged to the context, so a submission is bounded by the seam's
   bounds and the context's limit alone, never by the region: the smallest
   region holds any one command but a pass, and a pass longer than the region
@@ -803,17 +812,23 @@ a hardware backend is its driver's own (§2.22).
   else, and the model's tables check every key, so no forged name reaches
   another client's context. A module is admitted again where it arrives
   (§1.2). A client's `Close`, or its exit watched from its `Open`, ends its
-  session: its calls are refused from then on, and once the requests it has in
-  service are answered every context it held is destroyed, so a `Close`
+  session: its calls are refused from then on, those no worker has begun with them,
+  and once the rest are answered every context it held is destroyed, so a `Close`
   answered finds nothing of the session left. An export is a random token the runtime answers, naming the memory
   until the export is let go, so one client imports another's memory only
   through a token that client handed it.
 - **The serve loop never waits on a backend.** A request whose backend work
   may wait — a context made, memory made, a module lowered, a pipeline made —
-  runs on one of a bounded set of workers, as many as the processors to a fixed
-  most; waits, exits, completions and the watchdog stay on the loop, a
-  client's contexts destroyed by a worker as it exits or closes, so one
-  client's slow request holds back no other client. The loop takes one call
+  runs on one of eight workers; waits, exits, completions and the watchdog stay on
+  the loop, a client's contexts destroyed by a worker as it exits or closes. Clients
+  have their turns at the workers (`requests`): a worker begins the oldest request of the
+  client longest without one; no client is on more than three quarters of them, nor what a
+  client can make take long — memory and images zeroed, modules checked, pipelines made,
+  and all a device makes whose host makes a context's things one at a time
+  (`Hardware::IN_TURN`) — and each client on half of those, so eight pipelines
+  asked for at once hold back no one; no request copies or carries more than a megabyte; and a
+  client's requests each hold their own bytes' part of its region, so its drawing waits
+  for none it is having made. The loop takes one call
   a turn from a wait set that hands out its ready sources in turn, so no
   stream of calls holds back an exit, a completion or the watchdog.
 - **A wait is a deferred reply**: the runtime keeps the ticket and answers when
@@ -942,12 +957,14 @@ GP5's pieces, in the order they land:
   destroyed, mapped or unmapped, a `SUBMIT_3D` — is published and returns;
   its answer is a `Completion` carrying its sender's tag, in the order sent
   among those answered together. An object is named only once its making is
-  answered; a refusal leaves nothing behind; an answer without its fence
-  leaves the object unusable and its id never reused. Control commands are
-  fenced on the device's own timeline and a submission on its context's ring
-  (`0`–`63`, ring `0` the CPU timeline). The host never answers a ring fence
-  on a context that is gone, so a context's destruction is fenced on the
-  device's timeline and refused while a submission to it is out. A blob is
+  answered; a refusal leaves nothing behind; an answer saying neither leaves
+  the object unusable and its id never reused. Only a submission is fenced, on
+  its context's ring (`0`–`63`, ring `0` the CPU timeline): a control command
+  is answered as the device has carried it out, and QEMU answers a fenced
+  unmap only as a later command's fence is reached, which unmaps filling the
+  queue leave no room to send. The host never answers a ring fence on a
+  context that is gone, so a context's destruction is refused while a
+  submission to it is out. A blob is
   host memory placed at a page offset of the host-visible region, and its
   map's answer states the caching its part is mapped with. QEMU's device is
   `virtio-gpu-gl-pci` with Venus, blobs and the 64 MiB host-visible region
@@ -981,8 +998,9 @@ GP5's pieces, in the order they land:
     shared memory holding the reply stream the renderer writes each reply
     into, an exchange area, a release area the commands letting objects go
     cross on ring `0`, never behind a job, since whatever used those objects
-    has finished, and the stream a job's commands travel through, executed in
-    place and in parts, so a job is not bounded by what one request carries;
+    has finished, an area for a device-local zero-fill, which waits behind its
+    queue's work alone, and the stream a job's commands travel through, executed
+    in place and in parts, so a job is not bounded by what one request carries;
     and
     the feedback memory, host-visible and coherent, into which each job's
     last command writes its number, in a slot the job holds until that number
@@ -1003,11 +1021,17 @@ GP5's pieces, in the order they land:
     engine knows the device maps nothing into it, and memory a blob may still
     name is never freed: a map or unmap refused, or answered without saying
     what it did, leaves the part and the memory kept rather than risk one
-    context's memory showing through another's.
+    context's memory showing through another's. An allocation with no room
+    waits for every part on its way back when it asked, and no other, before it
+    is refused (`Region`).
   - **Memory** is one allocation the host's buffer requirements size, with
     one buffer over all of it, made for every use the seam names; a seam
     buffer is a range of it. A host-visible memory type is stated only where
-    it is coherent, since the renderer maps nothing and flushes nothing. Memory
+    it is coherent, since the renderer maps nothing and flushes nothing. A host
+    whose every device-local type is host-visible — a GPU sharing the CPU's
+    memory, a software renderer — has the first stated again as one that is not,
+    since each host-visible allocation takes room of the region, which holds far
+    less than the device does. Memory
     is answered only once it is zeroed — host-visible memory through the
     driver's mapping, device-local memory by a fill — so no context reads what
     another left.
@@ -1028,10 +1052,36 @@ GP5's pieces, in the order they land:
     it waited for, since such a wait takes the interrupt a 3D answer raised —
     rousing it on a port only the driver's own process may send to
     (`desk_endpoint_for`), and an answer thread hands each answer to the work
-    waiting on it, so no GPU request holds the display path back and no fence
-    holds a display request. That thread also sends a context's waiting work,
-    so nothing waiting on the desk holds a lock it takes: an exchange holds
-    the shared memory only while copying.
+    waiting on it, so the display path waits for no GPU request. One unmap
+    alone is with the device at a time, the
+    contexts with any waiting taking turns (`Unmaps`), and what is ordered
+    behind it passes those waiting: QEMU takes up nothing it is asked after an
+    unmap, the display's commands among it, until no processor can reach the
+    memory. An order keeps one place from
+    its queueing until its answer is acted on, and what makes a context or a
+    blob leaves its place to what lets it go (`Place`), so an end is never
+    refused for want of memory. That thread also sends a context's
+    waiting work, so nothing waiting on the desk holds a lock it takes: an
+    exchange holds the shared memory only while copying.
+  - **What a host would not do.** A host says no more of a blob or a mapping it
+    has no memory for than that it would not, so that is told as want of memory,
+    and only an answer that says nothing the driver can read loses the context.
+    A device of the host's holds only so many memories and samplers at a time,
+    which Vulkan has its user keep to: each context counts its own (`Few`). At
+    that limit, as in a full region, what was on its way out when more was asked
+    for is waited for before more is refused, and nothing let go after
+    (`Departures`).
+- **GP5.8 — work that never ends**: a context the watchdog loses is ended once
+  the device has answered all it had, since QEMU answers nothing of a context
+  already ended, and what is never answered keeps its slots and descriptors
+  until the device is reset. A real GPU's driver ends such work itself; one
+  drawing in software never does.
+  - A lost context whose work is still out a minute on is ended all the same,
+    so the host stops it. The thread answering the desk waits no longer than
+    the next such minute.
+  - What a context ended so still had out is counted (`Core`) as gone for good.
+    Past half of what 3D work may have with the device no context is made, so
+    the programs that run keep the other half.
 - **GP5.4 — compute**: bind sets of buffers, compute pipelines and dispatches,
   direct and indirect. The seam carries their forms (`Hardware::set`,
   `Hardware::compute`, `JobCommand::Dispatch`, `Counts`); a description
@@ -1075,9 +1125,9 @@ GP5's pieces, in the order they land:
     `Loss::Fault`, losing the context, as the software device judges it.
   - **Exchanges.** One whose commands or replies outrun the shared blob's
     areas — a host's extension list, a long module — crosses a blob made for
-    it. Every refusal but the device's comes before anything is sent, so what
-    was made before it is let go; a release that cannot be queued loses its
-    context, whose end frees everything on the host.
+    it. Every refusal but the device's, or for its context's loss, comes before
+    anything is sent, so what was made before it is let go; a release that
+    cannot be queued loses its context, whose end frees everything on the host.
   - **`gpucheck`** runs, besides the transfers, every pass of the pinned set
     on its sample (`Pinned::sample`) and an indirect dispatch past the
     device's counts on each served GPU and on the software device, and holds
@@ -1096,7 +1146,7 @@ GP5's pieces, in the order they land:
   - **What it states** of each format: a shader's use of an image only where
     the host's robust image access reads past an image's edges as zeros, and
     any use of an image only where the host copies the format both ways, as
-    every image is cleared once placed. A float depth format only where the
+    an image is cleared once placed. A float depth format only where the
     host's unrestricted depth range keeps a depth copied in outside
     `0.0..=1.0`, as the software device keeps it. `Depth24PlusStencil8` is
     the host's 24-bit depth where it renders one, else its float depth and
@@ -1126,10 +1176,11 @@ GP5's pieces, in the order they land:
     whole runs of the host's buffer-image granularity — from Vulkan 1.3 of its
     description, in the exchange that makes it, and before then of the image
     once made, since a query naming an image whose making failed ends the
-    context. **An image reads zero once placed**:
-    bound, then in the context's utility turn taken from the undefined layout
-    to the general one it is kept in for every use and cleared, answered only
-    once the device has. Every command follows a full memory barrier, so the
+    context. **An image reads zero once placed**, but for
+    one no pass keeps, which nothing reads uncleared: bound, then in the
+    context's utility turn taken from the undefined layout to the general one
+    it is kept in for every use and cleared, answered only once the device
+    has. Every command follows a full memory barrier, so the
     general layout needs no transition.
   - **Views** are made for the uses of their image that their format offers,
     so a storage image seen as its sRGB twin is a sampled view.
@@ -1204,8 +1255,9 @@ GP5's pieces, in the order they land:
     on.
   - **Passes.** A pass is one rendering instance in the general layout every
     image is kept in. Each colour target is loaded or cleared as the pass
-    says and stored, and averaged into its resolve view as the pass ends; the
-    depth and stencil of its one view are each loaded or cleared. Each draw's
+    says and stored, where a pass keeps it at all, and averaged into its
+    resolve view as the pass ends; the depth and stencil of its one view are
+    each loaded or cleared. Each draw's
     scissor, within the pass's area, is narrowed to the pixels its viewport
     covers: the software device holds every sample to the viewport, and a
     host clips a triangle there but draws a point's square or a line's
@@ -1401,8 +1453,7 @@ sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
 1. **What the V3D does not run is refused by name**: 64-bit scalars, and a write
    of an image declaring no format (GP9.7 decision 15).
 2. **Every value is the IR's.** Arithmetic wraps, division by zero gives
-   zero, a shift past the width gives zero, GLSL's minimum, maximum and clamp
-   are a comparison and a selection, a float converted to an integer
+   zero, a shift past the width gives zero, a float converted to an integer
    saturates with `NaN` as zero, and an access past what its pointer reaches
    reads zero and writes nothing, a binding's range and a variable's words
    checked scalar by scalar. Integer and bit operations, conversions,
@@ -1410,16 +1461,19 @@ sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
    software device to the bit, every `NaN` alike, as does a float sum,
    difference or product. A float operation reads a subnormal operand as a
    zero of its sign and may flush a subnormal result, as the V3D's arithmetic
-   does: a minimum, maximum or clamp answers its selection flushed as its
-   comparison read it, and `ldexp`, `frexp` and the square root of a
-   subnormal answer as of that zero. A quotient, a square root, an inverse square
+   does: `ldexp`, `frexp` and the square root of a subnormal answer as of that
+   zero. A minimum, maximum or clamp of singles is the hardware's `fmin` and
+   `fmax`, one instruction each where a comparison and a selection of a stated
+   answer beside a `NaN` take three; one of halves, and GLSL's numeric ones, are
+   those three. A quotient, a square root, an inverse square
    root, an exponential, a logarithm, a sine, a cosine and an arctangent agree
    within the precision Vulkan states for each, the SFU's reciprocal and
-   inverse-square-root estimates refined by a Newton step, so they hold with
-   estimates 2<sup>-13</sup> out; every function whose precision Vulkan
+   inverse square root taken as it answers them (GP9.20 decision 6); every
+   function whose precision Vulkan
    inherits from a formula is built on that formula. Where GLSL or Vulkan
    leaves a value open — a root of a negative, the sign of a zero, a divisor
-   past 2<sup>126</sup> — the V3D's need not be the software device's.
+   past 2<sup>126</sup>, which operand a minimum, maximum or clamp answers where
+   one is a `NaN` — the V3D's need not be the software device's.
 3. **A uniform branch is a branch; a divergent one is predicated.** Each lane
    holds the block it waits for in an execute register; blocks run in
    structured order, each enabling the lanes waiting for it, one no lane
@@ -1959,10 +2013,11 @@ decisions:
    dispatch writes the stream under. A set holds no device memory, and a
    record exists only where a program reads it. A cube array's view has two:
    its cubes for sampling, its layers for a texel access.
-6. **Every return is 32 bits.** The TMU returns a channel a word where
-   asked, which holds each format's channels as the software device converts
-   them; how its 16-bit return rounds one no reference states, so a module
-   asking for halves has them rounded from the word.
+6. **A return is 32 bits, or a half where the module takes one.** The TMU
+   returns a channel a word, which holds each format's channels as the software
+   device converts them; or two a word, each a half, of a float lookup the
+   module marks relaxed in precision, since which way it rounds one no
+   reference states.
 7. **Past a view, the shader answers.** Each texel access's coordinates,
    level, layer and sample are checked against the view's sizes, which the
    stream carries, before the TMU is asked. A read past the view reads a
@@ -2020,11 +2075,15 @@ decisions:
     gather returns the swizzled channel of its footprint in raster order. The
     TMU finds each level where `layout::Chain` lays it from the state's first,
     and texels are picked by `tairix_gpu::addressing`, as the software device
-    picks them. Where Mesa's reading is silent the model faults: a level left
-    to its quad outside a fragment stage, a 16-bit return, a sampler for a
-    fetch, a coordinate written twice or not by every issuing lane, a fetch or
-    write past its texture, a state whose levels lie elsewhere, a lookup left
-    unissued at a thread switch. A thread's writes toward one access, the
+    picks them. Where Mesa's reading is silent the model faults
+    (`Fault::Lookup`): a level left to its quad outside a fragment stage, a
+    third word of halves, a sampler for a fetch, a coordinate written twice or
+    not by every issuing lane, a lookup left unissued at a thread switch. What
+    those rules are is stated once (`lookup::Lookup::shape`), and admission
+    refuses a program breaking one. A lookup of what its texture or sampler
+    does not hold is another fault (`Fault::Texel`), which admission leaves to
+    the context's own memory: a fetch or write past it, a state whose levels
+    lie elsewhere. A thread's writes toward one access, the
     issuing write included, fit its share of the TMU's sixteen input slots,
     which a compiled lookup's thread count leaves room for. The model filters
     exactly; the V3D states Mesa's eight bits of a texel and of a level for
@@ -2043,10 +2102,14 @@ decisions:
     more writes than a thread's share of the TMU's input queue — four on four
     threads — runs on two, whose share of eight holds every lookup the
     compiler emits. Configuration words are read from the stream by
-    `wrtmuc`: a record's texture state with the channels returned, a
-    record's sampler state with the per-pixel mask, 32-bit returns and the
+    `wrtmuc`: a record's texture state with the words returned, a record's
+    sampler state with the per-pixel mask, the width of a return and the
     bound sampler's texel coordinates, or those flags alone for a texel's
-    access, and a constant third.
+    access, and a constant third. Admission wants the second of every lookup:
+    unasked, the TMU answers a quad's covered lanes alone, and the rest would
+    hold what another context left. It wants a texel written as the words its
+    format takes too, which the pipeline's layout says (`Layout::stores`): of
+    fewer, the TMU would take what it was given last.
 
 17. **A move is a side read, a side written and a texel's size.**
     `lib/shaders`' `texels` set is 45 programs, each reading a row, a 2D
@@ -2338,8 +2401,9 @@ Its settled decisions:
     memory.
 15. **A record is read before its pass runs.** An indirect draw's records are
     read by the CPU once the jobs before are cleaned; one whose draw the V3D
-    does not make loses the context as a fault. Each record has vertex and
-    coordinate streams of its own, and the draw one fragment stream.
+    does not make loses the context as a fault. Records numbering their
+    vertices and instances alike share vertex and coordinate streams, and the
+    draw has one fragment stream.
 16. **State is packed once.** A pipeline's fixed-function packets are packed
     as it is made and appended where a draw changes pipeline; a draw appends
     the viewport, scissor, reference and blend constant that differ from the
@@ -2467,9 +2531,13 @@ settled decisions:
    never started holds may be another context's, so a rotation, a spread and the
    first lane of a flag are admitted only of what every path is proved to have
    made in every lane, or to have written over in each whose flags say it was
-   given nothing. None is where workgroups share a batch, or once a lane has
-   read the tile. No ALU writes `r5` by its own name, which gives each quad's
-   others what its first lane holds.
+   given nothing. Those flags tell of the lanes' coverage until it is narrowed: the
+   TMU answers the lanes covering something as it is asked, so one discarded since
+   holds what it last held for another. The compiler therefore chooses by them
+   before it narrows. None is where workgroups share a batch, or once a lane has
+   read the tile; and once the tile is reached at all nothing goes by the coverage,
+   which a depth written there narrows unsaid. No ALU writes `r5` by its own name,
+   which gives each quad's others what its first lane holds.
 6. **A device is held to its own width.** What a subgroup answers depends on how
    many it holds, so `gpucheck` runs its reference as wide as each GPU. Which
    vertices or fragments one holds is the device's choice, so a picture asks
@@ -2803,6 +2871,61 @@ Each job is held on the software device to what it says it does, and the V3D's m
 runs them all. The MG3 vertical runs the command itself on a Venus GPU, and passes
 only where it tells a time for every job.
 
+**GP9.20 — shorter programs.** A scene's shading on the 4.2 is bound by how many
+instructions its fragments run: eight QPUs at 500 MHz work out some twelve thousand
+million lanes a second, and a pass whose programs are cut by a tenth is drawn in a
+tenth less. Its settled decisions (`docs/src/drivers/v3d.md`, *The compiler*):
+
+1. **What a constant decides is settled in the shared front end.** One module
+   serves many pipelines by specialization, and what each leaves out must cost it
+   nothing on any back end, so `lib/shaderir` settles it as it lowers.
+2. **Passes are between selection and allocation, each of one thing.** Selection
+   reads an IR instruction by itself and knows nothing of its neighbours; copies
+   read through, work done twice, flags, choices and halves each have a pass over
+   the machine code it leaves, held on random runs to giving away what it was
+   given. What a shader's own flow and memory ask of them is worked out once,
+   before any.
+3. **A run is ordered while every value has a place of its own.** Registers given
+   over the order of the source tie what has nothing to do with each other
+   together. Order is by what most waits on first, until as many values are held
+   as the threads share registers for, and by what lets go of them past that. The
+   scheduler after allocation still pairs and fills.
+4. **A program is as short as its registers allow, and threads are worth little
+   beyond that.** What a thread waits for of the TMU the others fill. Daymark's
+   rocks, timed on a Pi 4 at two threads, took 56 ms where their instructions alone
+   are 47 to 62, so two all but fill it, and four are worth a sixteenth. A program
+   that outgrows four threads' registers reads its uniforms again before anything
+   else gives way; then it is tried at four with its lookups asked for apart, and at
+   two with them together, and the sooner done of the two is taken. What then must
+   spill has none of the passes that lengthen values' lives.
+5. **A lookup is asked for what is read.** The words nothing reads are not
+   returned, and where the module says a half will do, two come to a register.
+   Lookups that want nothing of one another are issued together, so one switch of
+   threads waits for them all.
+6. **The SFU's reciprocal and root are taken as they are**, but where an integer's
+   quotient must be exact. Vulkan's bounds for what is made of them allow it,
+   Mesa's compiler for the same hardware does it, and `gpucheck`'s corpus holds the
+   board to it. Refined, each took four instructions more.
+7. **A condition pays where whole batches agree.** An `if` takes about six
+   instructions, so a few are worth skipping only where sixteen lanes beside one
+   another seldom differ: Daymark's are where a count of the quads that ran says so.
+8. **A variable is read as what it was last given**, by the lanes it was given for
+   and for as long as they are the ones running: nothing else says so of a shader
+   that gathers a sum in one, as most front ends write them, and its copies in and
+   out were a quarter of it.
+9. **A discarded fragment runs on, covering nothing**, as one beside a primitive does.
+   Waiting for the end instead had all after it made for some lanes alone: a cut-out
+   of one lookup takes 25 instructions where it took 31. It waits still before a loop
+   every lane goes round together, which a batch discarded whole has no vote to leave.
+10. **Measured and left out**: packing operations as registers are chosen, always two
+    threads, several orders tried, reading a copy of a variable as the variable,
+    and work alike in every lane done once a draw. Each made the programs of the
+    three sets longer, or shorter by less than it cost to compile.
+
+The desktop's passes went from 14,069 instructions to 12,248, which the skips they
+gained are in, and WinterSun's from 1,683 to 1,434. A shader holding forty words
+over thirty loads takes 544, nothing spilled, where it took 1,135.
+
 ## 4. GP6 — presentation
 
 A rendered surface is presented through the **one** existing display path: a
@@ -3108,6 +3231,141 @@ are GP7's (User ruling, 2026-11-20).
     pixels a side, a piece runs at most that far across its row, and a row
     holds at most `MAX_ROW_PIECES` pieces, which keep the walk's products and
     its summed cover in a signed word.
+
+### 5.2 GP7 — the game's 3D view
+
+WinterSun describes a frame once — its camera, meshes, grounds, light and
+figures — and an engine draws the whole of it: the software one every machine
+has, or this one on a device that states what it needs, chosen once by the
+device the window is given (§8). Both take their constants and rules from one
+place, and this one's picture is held to the software engine's within a stated
+tolerance (`plans/WINTERSUN.md` §3).
+
+1. **One pass, lit as it is shaded.** The software engine fills a geometry
+   buffer, lights it and resolves its silhouettes in turn. Here a fragment is
+   lit as it is shaded, the four samples a pixel holds resolve its silhouette,
+   and the sky and the figures are drawn into the same pass. A model of the
+   game's frame drawn in three passes over a stored geometry buffer took a
+   Pi 4 59 ms at 1280×720, most of it storing pictures and reading them back.
+2. **What a pass alone needs, it alone holds (GP7.1).** An image made
+   `ImageUsage::TRANSIENT` is an attachment every pass clears and nothing else
+   names (`docs/src/lib/gpu.md`), so no one can find it holding anything and
+   its meaning is fixed with no store operation to state. The V3D clears one in
+   its tiles whatever the pass's area, and stores it only where a later frame of
+   the same pass reads it: one whose draws' tests are kept apart (GP9.8 decision
+   8), and a resolve over part of a supertile (decision 12). It keeps its place
+   in memory for those, unzeroed. Venus makes the host's a transient attachment,
+   stored only between the rendering instances of one pass.
+3. **A quad is drawn by the least program that draws it whole (GP7.2).** Ground
+   of one material and no steep corner, ground of several, and ground that is
+   steep or hangs, which reads its materials in the plane it most nearly faces,
+   each have stages of their own, and none of them branches: a material too
+   light to show takes no share of its pixel however it is read. What changes
+   evenly over a triangle — how much ground a pixel spans, which picks the level
+   a material is read at, and how far the mist and the fog close over it — is
+   found at its corners. A tile is wrapped, and its level clamped, by its
+   sampler, and the sun's gain is read from a table by the normal. On the V3D
+   the three take 54, 128 and 146 instructions a fragment, at four threads.
+4. **The device keeps what the next frame draws again (GP7.3).** A mesh is
+   carried to its memory once, the first frame it is drawn, into a slab holding
+   the meshes of its side; each names its vertices where its slab has them, its
+   quads' indices are sorted by the stages that draw them, and a run of them
+   takes one five-word record of an indirect draw. A slab's meshes stand about
+   as far off as one another, so the slab with the nearest is drawn first and
+   hides the most of what is behind it before that is shaded. A mesh the view
+   has left is let go before memory is asked for, and its slot is another's once
+   the frames that read it are drawn, so what one frame carries never waits for
+   one under way. A frame hands over its figures, its records and what it is the
+   first to draw, in one write. An emptied slab and a drawn frame's staging
+   memory are kept for the next until a frame finds none: it is asked for once
+   more after they are given back, and refused only then.
+5. **No frame waits for what is made (GP7.3).** Each ground lies in its
+   material's flat tone until its tiles are made, the coarsest level first, and
+   a window keeps the frame it has until the images of another size are made:
+   one worker makes both, lets go of the images a window has outgrown, and makes
+   the engine before any of them (`gpu::desk`).
+6. **The pictures are held to each other over squares (GP7.3).** Two engines put
+   an edge on other samples and read a material at another level here and there,
+   so an eight-pixel square's mean is what is compared: half of a picture's lie
+   within one code of the software engine's, all but a hundredth within 4½ and
+   all but a thousandth within 8 — 6 and 16 where the frame is stretched over a
+   larger window — and none past 16, which is what a crest thinner than a pixel
+   may leave: this engine draws it by the samples it covers, and the other by
+   whichever pixel's middle it lies on (`likeness`). Every view, light, size and
+   shortage the tests draw is held to it, and what the engine keeps from one
+   frame to the next is held to what an engine that drew nothing before draws.
+7. **Small draws share a record on the V3D (GP7.4).** Records of an indirect
+   draw that number their vertices and instances alike take one shader record
+   and a few words each, and are read from memory hundreds of bytes at a time.
+8. **A window has one engine (GP7.5).** The client looks for a GPU and makes the
+   engine on a worker while the realm is generated, and opens the window as a
+   first-in, first-out swapchain, whose returned images pace its frames. A
+   refusal — no memory, a lost device, a frame the session would not take —
+   closes that window and opens one the software engine draws, stated on
+   `stderr` and recorded (45 002); a machine with no GPU records nothing. The
+   governor is told the longer of what the CPU and the device took over a frame.
+9. **It draws on what a device has (GP7.2).** Depths are a surface's reciprocal
+   held by singles, or by `Depth24PlusStencil8` where a device states no float
+   depth, as Intel's Vulkan does not; every image but what the CPU writes lies in
+   the memory the device reaches fastest, which the Venus driver states apart
+   from what the CPU reaches (GP5.3), since the region that reaches it holds
+   sixty-four megabytes on QEMU and two sizes of a window's images do not fit.
+10. **Measured (GP7.6).** `wintersun --time` times the reference scene on every
+    engine a machine has. On an i7-13700HX the software engine takes four cores
+    22 ms a frame at 1280×720 and 44 at 1920×1080. Through the Venus back end on
+    that PC's own Vulkan drivers, its Intel graphics take 3.3 ms a megapixel — 3
+    and 7 ms a frame — and an RTX 3090 too little to tell from an empty
+    submission; the CPU describes and hands over each frame in 0.7 ms.
+
+### 5.3 GP12 — Daymark
+
+`daymark.app` is the desktop's default wallpaper as a place: a headland with its
+lighthouse over a cove, flown round for two minutes from one evening to the next,
+every frame drawn as it is watched (`docs/src/userland/daymark.md`). It is there to
+show what a Pi 4's GPU and four cores do between them, and to measure a board by.
+
+1. **A frame is its moment's alone.** Where the eye is, the light, the sea and every
+   bird are worked out of the second the journey is at and of nothing drawn before,
+   so a moment is held, sought, timed and compared as it stands, and the journey
+   comes round to where it began without a seam. What grading leaves of an earlier
+   exposure is worked out, not remembered, and so is how far the eye has come since a
+   frame before it: waves that pass a pixel by between two frames are told by how
+   rough they leave the sea, as those too small for it are, and would else flicker.
+2. **The cores work out what changes, the GPU what is seen.** Each frame's waves are
+   summed by Fourier transforms of three squares of sea and its sky laid out, in
+   bands over every core, and its blades, rocks and patches of land picked, while the
+   GPU draws the frame before.
+3. **One pass at four samples draws the scene**, nearest first, with the depths of
+   what hides most laid ahead. Two squares of shadow before it and a mirrored scene,
+   three eighths as large each way, are all it reads; its glow, the sun's shafts and
+   its grading are over its own resolved light.
+4. **What is not there costs nothing.** Night, near, varied ground and the mirror are
+   switches of a pipeline, not branches, and a frame has the pipelines its moment
+   wants.
+5. **Nothing in it is a picture of itself.** The land, its rocks, its turf and its
+   tower are made as the program starts, on every core, in a few seconds under a
+   bar. Three surfaces alone are learnt from the wallpaper, as squares of one measure
+   that tile (`cargo xtask surfaces`).
+6. **Full size is the default, and *Upscaling* a choice.** Frames come as often as
+   the GPU keeps up with at the window's size. Turned on, they are drawn smaller, to
+   five eighths of each side at the least, as the display is to have a new one every
+   turn, every other or every third, and at half only where nothing else fits; a
+   journey held is drawn whole.
+7. **It is measured as it is watched.** `--time` draws six stretches of the journey at
+   1280×720 and 1920×1080 and tells how many came a second, what the middle one and
+   the longest took the GPU, and what the cores took to work it out and to hand it
+   over, each recorded (46 001 to 46 006), so a board's serial line says what its
+   screen would.
+8. **It goes on through what it is refused.** An image larger than the GPU has, or than
+   there is memory for, leaves it drawing at the size it had; frames the desktop will
+   not map, and a frame there is no memory for, are asked for again each second and as
+   memory comes back; and a picture held still is drawn again where the last of it went
+   to nobody. The swapchain tells all of it (`supplied`, `coming`, `unseen`,
+   `refused`), so a program has only to answer.
+
+**On a Pi 4**, before GP9.20 and the passes' own shortening, a frame at 1280×720 took
+the GPU 84 ms by day and 125 past the rocks. By the GPU's model the shading of the
+same two now takes about half and about a third of what it did.
 
 ## 6. Layering and what stays true
 
@@ -3672,17 +3930,19 @@ Each needs sign-off before the item that depends on it; none is assumed.
     driver whole. The region holds memory only once a blob is mapped into it,
     so reading it back on QEMU is GP5.2's.
   - **GP5.2**: requests answered out of order each reach their own waiter; a
-    long fence holds no display request back; contexts, blobs and their
-    mappings are made and let go against QEMU's Venus device, and what one
-    mapping of a host-visible blob writes another reads.
+    long fence holds no display request back, nor do unmaps waiting; contexts,
+    blobs and their mappings are made and let go against QEMU's Venus device,
+    more at once than its queue holds and then a memory needing the room of
+    them all, and what one mapping of a host-visible blob writes another reads.
   - **GP5.3**: the encoder's output matches the protocol byte for byte for
     every command it writes; a served device's copies, fills and updates
     through Venus equal the software device's; a lost context's virtio-gpu
     context is destroyed and every other context goes on, held until its end
     is answered. A memory stays charged until the host has carried out its
     free, which crosses while a job waits for room in the job area; memory a
-    lost context lets go stays charged until the context goes; and a
-    pipeline refused before anything was made holds up no release.
+    lost context lets go stays charged until the context goes; a pipeline
+    refused before anything was made holds up no release; and all that was made
+    is let go with no memory to be had.
   - **GP5.4**: every compute command and reply held to the renderer's
     grammar; a host's statement narrowed to the capabilities it runs and
     refused short of either robustness level or zero-initialized workgroup
@@ -3764,6 +4024,33 @@ Each needs sign-off before the item that depends on it; none is assumed.
   - **GP6.5**: launched from a terminal on virtio-gpu, `gpucheck --present`'s
     window is promoted, the screen is the host's rendering of its scene, and it
     reports every present shown.
+- **GP7**: the game's frame drawn on the software device is the software
+  engine's picture within the stated tolerance (§5.2 decision 6), and
+  `cargo xtask shaders` holds its committed passes to their sources.
+  - **GP7.1**: a transient image is refused every use but a pass's, any aspect
+    another names it by and a pass that loads it; the V3D stores one only where
+    a later frame of its pass reads it, and Venus's is made a transient
+    attachment. `gpucheck` draws passes over them, and each fuzz harness makes
+    them among its others.
+  - **GP7.2, GP7.3**: each view, each light, ground with no tile yet and a frame
+    stretched over its window are held to the software engine's; an engine that
+    drew other views, lights and qualities, frames queued behind one another and
+    frames refused for want of memory draws what one that drew nothing else
+    does; and tiles made beside the frames are asked for once each, the coarsest
+    first, behind the images of another size.
+  - **GP7.4**: records numbering their vertices and instances alike share one
+    shader record in the driver's lists, and every one draws what its own draw
+    does; the driver's model of the GPU runs the game's whole frame, four
+    pixels in five the software device's to the bit and all but one in thirty
+    within two codes (`v3d_check`).
+  - **GP7.5, GP7.6**: `wintersun_client_qemu_aarch64`'s second binary runs the
+    game on a board whose only display is a Venus GPU: opened, full screen and
+    promoted, restored to the very pixels it opened with, and maximised, each
+    read from the screen and held to the scene the host's software engine draws.
+    QEMU's monitor finds no surface of a screen OpenGL draws, so `tools/qemu`
+    reads that one through its VNC server. `timing` draws the scene over and
+    over on either engine, a frame at a time, and refuses one it has no memory
+    to draw as it is to look.
 - **GP8**: a hostile module is refused or contained; a compromised compiler
   sandbox can reach nothing; the fuzz corpus is clean (`plans/SHADER.md`).
   `gpucheck --shader` answers a refused module's refusal, agrees with the
@@ -4120,6 +4407,25 @@ Each needs sign-off before the item that depends on it; none is assumed.
     words, parts read inside other destinations among them, refuses each
     overlap its rules forbid, and sequences a cycle of 2<sup>16</sup> moves
     with its chains in one save.
+  - **GP9.20**: random straight runs, halves among them, give away after each pass
+    what they gave before it, and `fuzz_qpu_compile`'s programs leave what the
+    software device does in the way the compiler answers and in any other it tries.
+    What only moves words is cut to those read, so a lookup partly read may be kept
+    in a list. A program carrying more than
+    sixty-four values out of one `if` is compiled and spills them. WinterSun's and
+    Daymark's frames on the GPU's model are the software device's within what the
+    chip's logarithm and half-width lookups are out by.
+  - **GP12**: each part of the scene is held to what it is to be: the sea comes
+    round, its halvings are its means and its last is level, the sky's light is what the air leaves of
+    it, the land lies as its plan has it and its road is one a cart could take, a
+    rock's every side is among those drawn of it, blades are laid once where they
+    grow, nothing in the journey leaps and its end is its beginning, and a frame is
+    its moment's alone. On the GPU's model its frames are the software device's: two
+    pixels in three to the bit, and all but one in fifty within two codes. The
+    Daymark vertical opens
+    it on a Venus GPU in the desktop, and photographs it being made, then a moment
+    held in its window and filling the screen, each of which it holds to the demo's
+    own engine drawing that moment on the host.
 - **Differential**: a frame through the seam matches the direct software path
   within tolerance, so the seam itself is proven not to change the picture.
 - **`miri`**: `lib/gpu` and each driver here are enrolled from the first item

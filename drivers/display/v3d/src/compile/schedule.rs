@@ -17,6 +17,9 @@ use core::cmp::Reverse;
 use tairix_inline::ArrayVec;
 use tairix_spirv::Interpolation;
 
+use super::graph::{
+    self, feeds_lookup, peripheral, reads_uniform, sfu, starts_work, Graph, Places,
+};
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::regs::Allocated;
 use super::{filled, push, Refusal};
@@ -30,7 +33,7 @@ use crate::qpu::{
 };
 
 /// The instructions a branch's delay slots take.
-const BRANCH_SLOTS: usize = 3;
+const BRANCH_SLOTS: usize = graph::BRANCH_SLOTS as usize;
 
 /// The instructions a thread switch's delay slots take.
 const SWITCH_SLOTS: usize = 2;
@@ -43,10 +46,6 @@ const WORD_INSTS: usize = 4;
 /// [`WORD_INSTS`], so past a few refusals the rest wait for the next word
 /// rather than cost a trial each.
 const TRIALS: u32 = 16;
-
-/// The places the dependence tables follow: the accumulators, the register
-/// file, then the magic addresses.
-const PLACES: usize = 6 + 64 + 64;
 
 /// An instruction being built: its machine instructions.
 #[derive(Clone, Default)]
@@ -86,70 +85,6 @@ impl Word {
         }
         self.insts.pop();
         false
-    }
-}
-
-/// Whether `inst` hands the TMU or the barrier work.
-fn starts_work(inst: &MInst) -> bool {
-    matches!(
-        inst.dst,
-        Some(Loc::Magic(m)) if m.reaches_tmu()
-            || matches!(m, Magic::Syncb | Magic::Sync | Magic::Syncu)
-    ) || matches!(inst.sig, Sig::WrTmuc(_))
-}
-
-/// Whether `inst` reaches a peripheral: the TMU, the SFU, the VPM, the tile
-/// buffer or a sync.
-fn peripheral(inst: &MInst) -> bool {
-    let tile = matches!(inst.dst, Some(Loc::Magic(Magic::Tlb | Magic::Tlbu)));
-    let op = matches!(
-        inst.op,
-        Op::Add(
-            AddOp::Recip
-                | AddOp::Rsqrt
-                | AddOp::Exp
-                | AddOp::Log
-                | AddOp::Sin
-                | AddOp::Rsqrt2
-                | AddOp::TmuWt
-                | AddOp::LdVpmVIn
-                | AddOp::StVpmV
-                | AddOp::VpmWt
-        )
-    );
-    starts_work(inst) || tile || op || matches!(inst.sig, Sig::LdTmu | Sig::LdTile(_))
-}
-
-/// Whether `inst` gives the TMU a lookup's data, coordinate or parameter,
-/// issuing nothing.
-fn feeds_lookup(inst: &MInst) -> bool {
-    matches!(
-        inst.dst,
-        Some(Loc::Magic(
-            Magic::Tmud
-                | Magic::Tmut
-                | Magic::Tmur
-                | Magic::Tmui
-                | Magic::Tmub
-                | Magic::Tmudref
-                | Magic::Tmuoff
-        ))
-    )
-}
-
-fn sfu(inst: &MInst) -> bool {
-    matches!(
-        inst.op,
-        Op::Add(AddOp::Recip | AddOp::Rsqrt | AddOp::Exp | AddOp::Log | AddOp::Sin | AddOp::Rsqrt2)
-    )
-}
-
-/// The uniform it reads, if any.
-fn reads_uniform(inst: &MInst) -> Option<Uniform> {
-    match inst.sig {
-        Sig::LdUnif(uniform) | Sig::WrTmuc(uniform) => Some(uniform),
-        Sig::LdTile(opening) => opening,
-        _ => inst.uniform,
     }
 }
 
@@ -339,189 +274,21 @@ fn build(word: &[MInst], thrsw: bool) -> Option<Alu> {
     Instruction::Alu(alu).encode().ok().map(|_| alu)
 }
 
-/// The table slot of a place an instruction writes or reads, where it is one
-/// the tables follow: nothing writes `-`, and no temporary is left.
-fn place(loc: Loc) -> Option<usize> {
-    match loc {
-        Loc::Magic(Magic::R5rep) => place(Loc::Acc(5)),
-        Loc::Acc(k) => Some(usize::from(k)),
-        Loc::Rf(r) => Some(6 + usize::from(r)),
-        Loc::Magic(Magic::Nop) | Loc::Temp(_) => None,
-        Loc::Magic(m) => Some(6 + 64 + usize::from(m as u8)),
-    }
-}
-
-/// Whether an instruction keeps its order with every other such: a
-/// peripheral's; rtop's, which a `multop` sets for its `umul24`; or the
-/// lanes' coverage's, which an access and the tile buffer take as it stands.
-fn ordered(inst: &MInst) -> bool {
-    peripheral(inst)
-        || matches!(
-            inst.op,
-            Op::Mul(MulOp::MultOp | MulOp::UMul24) | Op::Add(AddOp::Msf | AddOp::SetMsf)
-        )
-}
-
-/// The words a rotation waits after what wrote its operand, however it did: an
-/// instruction writes its lanes four a clock, so the next would take the last
-/// of them as they were into the first.
-const ROTATED: u32 = 2;
-
-/// A run's dependences: each instruction's successors with the words they wait
-/// after it, how many it waits on itself, and the first word it may run in
-/// after what ran before the run.
-struct Graph {
-    /// Each instruction's successors, from `first[i]` to `first[i + 1]`.
-    first: Vec<u32>,
-    successors: Vec<(u32, u32)>,
-    waits: Vec<u32>,
-    earliest: Vec<u32>,
-}
-
-impl Graph {
-    /// The dependences of `run`, each on the last instruction that orders
-    /// it: the last writer of each place it reads or writes, the readers
-    /// since of each place it writes, and the last of the flag writers,
-    /// ordered instructions and uniform reads before it. The rest follow by
-    /// transitivity, so the edges are linear in the run.
-    fn of(run: &[MInst]) -> Result<Self, Refusal> {
-        let len = u32::try_from(run.len()).map_err(|_| Refusal::Budget)?;
-        let mut edges: Vec<(u32, u32, u32)> = Vec::new();
-        let mut writer: [Option<(u32, bool)>; PLACES] = [None; PLACES];
-        // Each place's readers since its last write, newest first: a chain
-        // through `reads`, each link a reader and the link before it.
-        let mut newest: [Option<u32>; PLACES] = [None; PLACES];
-        let mut reads: Vec<(u32, Option<u32>)> = Vec::new();
-        let mut flag_writer: Option<u32> = None;
-        let mut flag_readers: Vec<u32> = Vec::new();
-        // The last ordered instruction, and whether it configures a lookup.
-        let mut last_ordered: Option<(u32, bool)> = None;
-        let mut last_uniform = None;
-        let mut earliest = filled(run.len(), 0u32)?;
-        for ((i, inst), soonest) in (0..len).zip(run).zip(&mut earliest) {
-            let kept = inst.dst.filter(|_| inst.writes_partly());
-            let write = inst.dst.and_then(place);
-            let written = |loc| place(loc).is_none_or(|p| matches!(writer.get(p), Some(Some(_))));
-            if inst.rotates() && !inst.reads().all(written) {
-                // The word before the run may have written it.
-                *soonest = ROTATED - 1;
-            }
-            // An SFU's result lands two instructions on: what reads or
-            // overwrites it waits that long.
-            let after = |(at, sfu): (u32, bool)| (at, if sfu { 2 } else { 1 });
-            for loc in inst.reads().chain(kept) {
-                if let Some(w) = place(loc).and_then(|p| writer.get(p).copied().flatten()) {
-                    let (at, latency) = after(w);
-                    let latency = if inst.rotates() { ROTATED } else { latency };
-                    push(&mut edges, (at, i, latency))?;
-                }
-            }
-            if let Some(p) = write {
-                if let Some(w) = writer.get(p).copied().flatten() {
-                    let (at, latency) = after(w);
-                    push(&mut edges, (at, i, latency))?;
-                }
-                let mut link = newest.get(p).copied().flatten();
-                while let Some(at) = link {
-                    let &(r, before) = reads.get(at as usize).ok_or(Refusal::Malformed)?;
-                    push(&mut edges, (r, i, 0))?;
-                    link = before;
-                }
-            }
-            if inst.reads_flags() || inst.writes_flags() {
-                if let Some(w) = flag_writer {
-                    push(&mut edges, (w, i, 1))?;
-                }
-            }
-            if inst.writes_flags() {
-                for &r in &flag_readers {
-                    push(&mut edges, (r, i, 0))?;
-                }
-            }
-            if ordered(inst) {
-                let configures = matches!(inst.sig, Sig::WrTmuc(_));
-                if let Some((o, configured)) = last_ordered.replace((i, configures)) {
-                    let latency = u32::from(!(configured && feeds_lookup(inst)));
-                    push(&mut edges, (o, i, latency))?;
-                }
-            }
-            if reads_uniform(inst).is_some() {
-                if let Some(u) = last_uniform.replace(i) {
-                    push(&mut edges, (u, i, 1))?;
-                }
-            }
-            for p in inst.reads().chain(kept).filter_map(place) {
-                let link = u32::try_from(reads.len()).map_err(|_| Refusal::Budget)?;
-                let last = newest.get_mut(p).ok_or(Refusal::Malformed)?;
-                push(&mut reads, (i, last.replace(link)))?;
-            }
-            if let Some(p) = write {
-                *writer.get_mut(p).ok_or(Refusal::Malformed)? = Some((i, sfu(inst)));
-                *newest.get_mut(p).ok_or(Refusal::Malformed)? = None;
-            }
-            if inst.reads_flags() {
-                push(&mut flag_readers, i)?;
-            }
-            if inst.writes_flags() {
-                flag_writer = Some(i);
-                flag_readers.clear();
-            }
-        }
-        Self::laid(earliest, &edges)
-    }
-
-    /// The dependences of instructions each `earliest` in its word, each of
-    /// `edges` one's, another's that waits on it, and how long.
-    fn laid(earliest: Vec<u32>, edges: &[(u32, u32, u32)]) -> Result<Self, Refusal> {
-        let mut first = filled(earliest.len() + 1, 0u32)?;
-        let mut waits = filled(earliest.len(), 0u32)?;
-        for &(from, to, _) in edges {
-            *first.get_mut(from as usize + 1).ok_or(Refusal::Malformed)? += 1;
-            *waits.get_mut(to as usize).ok_or(Refusal::Malformed)? += 1;
-        }
-        for at in 1..first.len() {
-            let before = first.get(at - 1).copied().unwrap_or(0);
-            if let Some(slot) = first.get_mut(at) {
-                *slot += before;
-            }
-        }
-        let mut fill = first.clone();
-        let mut successors = filled(edges.len(), (0u32, 0u32))?;
-        for &(from, to, latency) in edges {
-            let slot = fill.get_mut(from as usize).ok_or(Refusal::Malformed)?;
-            *successors
-                .get_mut(*slot as usize)
-                .ok_or(Refusal::Malformed)? = (to, latency);
-            *slot += 1;
-        }
-        Ok(Self {
-            first,
-            successors,
-            waits,
-            earliest,
-        })
-    }
-
-    fn successors(&self, i: u32) -> &[(u32, u32)] {
-        let from = self.first.get(i as usize).copied().unwrap_or(0) as usize;
-        let to = self.first.get(i as usize + 1).copied().unwrap_or(0) as usize;
-        self.successors.get(from..to).unwrap_or(&[])
-    }
-}
-
 /// A straight run without thread switches, list-scheduled into words: each
-/// word takes, in the run's order, every instruction ready by then that
-/// fits, an instruction ready once all it waits on are placed far enough
-/// before.
-fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
-    let mut graph = Graph::of(run)?;
+/// word takes what fits of every instruction ready by then, that with most
+/// yet to follow it first and else in the run's order, an instruction ready
+/// once all it waits on are placed far enough before.
+fn schedule_run(run: &[MInst], places: &mut Places<'_>) -> Result<Vec<Word>, Refusal> {
+    let mut graph = Graph::of(run, places)?;
     let mut waits = core::mem::take(&mut graph.waits);
     let mut earliest = core::mem::take(&mut graph.earliest);
     // Ready by this word, by place in the run; and ready only at a later
     // word, by that word.
-    let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+    let mut ready: BinaryHeap<(u32, Reverse<u32>)> = BinaryHeap::new();
     let mut later: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
     let mut refused: Vec<u32> = Vec::new();
+    let heights = graph.heights()?;
+    let height = |i: u32| heights.get(i as usize).copied().unwrap_or(0);
     for heap_room in [ready.try_reserve(run.len()), later.try_reserve(run.len())] {
         heap_room.map_err(|_| Refusal::OutOfMemory)?;
     }
@@ -542,14 +309,14 @@ fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
                 break;
             }
             later.pop();
-            ready.push(Reverse(i));
+            ready.push((height(i), Reverse(i)));
         }
         let mut word = Word::default();
         let mut used_uniform = false;
         // A peripheral reached, and whether only by a configuration word.
         let mut used_peripheral = None;
         let mut trials = 0;
-        while let Some(Reverse(i)) = ready.pop() {
+        while let Some((_, Reverse(i))) = ready.pop() {
             let inst = *run.get(i as usize).ok_or(Refusal::Malformed)?;
             let joins = used_peripheral == Some(true) && feeds_lookup(&inst);
             let busy = (reads_uniform(&inst).is_some() && used_uniform)
@@ -580,14 +347,14 @@ fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
                     // Every successor lies after `i`, so one ready by this
                     // word is still to come in it.
                     if *at <= cycle {
-                        ready.push(Reverse(next));
+                        ready.push((height(next), Reverse(next)));
                     } else {
                         later.push(Reverse((*at, next)));
                     }
                 }
             }
         }
-        ready.extend(refused.drain(..).map(Reverse));
+        ready.extend(refused.drain(..).map(|i| (height(i), Reverse(i))));
         push(&mut words, word)?;
     }
     Ok(words)
@@ -662,12 +429,12 @@ fn enters_last(words: &[Word]) -> bool {
             .is_none_or(|second| build(&second.insts, true).is_some())
 }
 
-/// Whether the switch ending the thread may be raised in the first of
-/// `words`: none of them writes the register file or reads what the thread's
-/// successor is started with, waits for the VPM, starts work or leaves an
-/// SFU's result to land; the first alone reads the stream, and the last waits
-/// for no store.
-fn ends(words: &[Word]) -> bool {
+/// Whether the switch ending the thread may be raised in the first of `words`, which
+/// follow `before`: none of them writes the register file, as an SFU's result of the
+/// one before would, or reads what the thread's successor is started with, waits for
+/// the VPM, starts work or leaves an SFU's result to land; the first alone reads the
+/// stream, and the last waits for no store.
+fn ends(before: Option<&Word>, words: &[Word]) -> bool {
     let barred = |slot: usize, inst: &MInst| {
         let entry = |loc: Loc| matches!(loc, Loc::Rf(r) if r < ENTRY_REGISTERS);
         matches!(inst.dst, Some(Loc::Rf(_)))
@@ -680,6 +447,7 @@ fn ends(words: &[Word]) -> bool {
             || sfu(inst)
     };
     switches(words)
+        && !before.is_some_and(|word| holds(word, sfu))
         && !words
             .iter()
             .enumerate()
@@ -695,6 +463,8 @@ struct Laying<'p> {
     base: usize,
     /// The last switch's place in the program, this block's or one before.
     last_switch: &'p mut Option<usize>,
+    /// Every place its runs read and write.
+    places: &'p mut Places<'static>,
     /// How many of its first words nothing may be moved among: a varying's
     /// constant lasts one.
     fixed: usize,
@@ -703,7 +473,7 @@ struct Laying<'p> {
 impl Laying<'_> {
     /// `run`, which it empties, scheduled into further words.
     fn schedule(&mut self, run: &mut Vec<MInst>) -> Result<(), Refusal> {
-        self.words.extend(schedule_run(run)?);
+        self.words.extend(schedule_run(run, self.places)?);
         run.clear();
         Ok(())
     }
@@ -722,15 +492,27 @@ impl Laying<'_> {
         Ok(())
     }
 
+    /// A word more where the last starts an SFU, whose result lands in it.
+    fn land(&mut self) -> Result<(), Refusal> {
+        if self.words.last().is_some_and(|word| holds(word, sfu)) {
+            self.pad(self.words.len() + 1)?;
+        }
+        Ok(())
+    }
+
     /// A switch raised in the furthest back of the last words `may` answers
-    /// for, given those from it on, so its delay slots are as full as they
-    /// may be; else in a word of its own. Answers which.
-    fn raise(&mut self, may: impl Fn(&[Word]) -> bool) -> Result<usize, Refusal> {
+    /// for, given the one before it and those from it on, so its delay slots are
+    /// as full as they may be; else in a word of its own. Answers which.
+    fn raise(&mut self, may: impl Fn(Option<&Word>, &[Word]) -> bool) -> Result<usize, Refusal> {
         let (len, settled) = (self.words.len(), self.settled());
+        let fits = |&at: &usize| {
+            let (before, from) = self.words.split_at_checked(at).unwrap_or_default();
+            at >= settled && may(before.last(), from)
+        };
         let at = (1..=SWITCH_SLOTS + 1)
             .rev()
             .filter_map(|back| len.checked_sub(back))
-            .find(|&at| at >= settled && self.words.get(at..).is_some_and(&may))
+            .find(fits)
             .unwrap_or(len.max(settled));
         self.pad(at + SWITCH_SLOTS + 1)?;
         push(&mut self.switches, at)?;
@@ -816,7 +598,7 @@ enum Emitted {
 fn lay_block(
     block: &MBlock,
     base: usize,
-    last_switch: &mut Option<usize>,
+    (last_switch, places): (&mut Option<usize>, &mut Places<'static>),
     enters: bool,
 ) -> Result<Laid, Refusal> {
     let mut laying = Laying {
@@ -824,6 +606,7 @@ fn lay_block(
         switches: Vec::new(),
         base,
         last_switch,
+        places,
         fixed: 0,
     };
     let mut run: Vec<MInst> = Vec::new();
@@ -832,12 +615,12 @@ fn lay_block(
         match inst.sig {
             Sig::Thrsw => {
                 laying.schedule(&mut run)?;
-                laying.raise(switches)?;
+                laying.raise(|_, words| switches(words))?;
             }
             Sig::LastThrsw => {
                 laying.schedule(&mut run)?;
                 if enters {
-                    let first = laying.raise(enters_last)?;
+                    let first = laying.raise(|_, words| enters_last(words))?;
                     push(&mut laying.switches, first + 1)?;
                 }
             }
@@ -858,12 +641,7 @@ fn lay_block(
     let mut branches = ArrayVec::new();
     let mut riding = 0;
     match block.exit {
-        Some(Exit::Next) | None => {
-            // An SFU's result lands before the next block's first instruction.
-            if laying.words.last().is_some_and(|word| holds(word, sfu)) {
-                laying.pad(laying.words.len() + 1)?;
-            }
-        }
+        Some(Exit::Next) | None => laying.land()?,
         Some(Exit::Branch {
             cond,
             ignore,
@@ -877,6 +655,7 @@ fn lay_block(
             }
         }
         Some(Exit::End) => {
+            laying.land()?;
             laying.raise(ends)?;
         }
     }
@@ -895,8 +674,9 @@ fn lay_out(blocks: &[MBlock], enters: bool) -> Result<(Vec<Laid>, Vec<usize>), R
     let mut starts = Vec::new();
     let mut ip = 0usize;
     let mut last_switch: Option<usize> = None;
+    let mut places = Places::new(&[])?;
     for block in blocks {
-        let block = lay_block(block, ip, &mut last_switch, enters)?;
+        let block = lay_block(block, ip, (&mut last_switch, &mut places), enters)?;
         push(&mut starts, ip)?;
         ip += block.len();
         if ip > MAX_INSTRUCTIONS {

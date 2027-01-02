@@ -4,8 +4,9 @@
 //! types; no edge enters the entry block, whose parameters are the
 //! function's arguments.
 
-use alloc::vec;
 use alloc::vec::Vec;
+
+use tairix_flowgraph::{Dominators, Fault, Graph};
 
 use crate::ir::{Block, Function, Inst, Terminator, Type, Value, MAX_ARGS};
 
@@ -31,6 +32,19 @@ pub enum VerifyError {
     /// An instruction's result and the value it defines disagree: one
     /// without the other.
     Result(Block),
+    /// It has more blocks or edges than are numbered.
+    TooLarge,
+    /// The memory checking it takes could not be had.
+    OutOfMemory,
+}
+
+impl From<Fault> for VerifyError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Stray => Self::TooLarge,
+            Fault::OutOfMemory => Self::OutOfMemory,
+        }
+    }
 }
 
 /// Check `func`.
@@ -41,36 +55,44 @@ pub enum VerifyError {
 pub fn verify(func: &Function) -> Result<(), VerifyError> {
     let defined = definitions(func)?;
     check_types(func)?;
-    let idom = dominators(func);
-    for (n, block) in func.blocks.iter().enumerate() {
-        if idom[n].is_none() {
-            // Unreachable: never run, never compiled past its own checks.
+    let order = order(func)?;
+    for (at, block) in (0u32..).zip(&func.blocks) {
+        if !order.reaches(at) {
+            // Never run, never compiled past its own checks.
             continue;
         }
-        let def = |used: Value| {
-            defined
-                .get(used.index())
-                .copied()
-                .ok_or(VerifyError::Definition(used))
+        let made_before = |used: Value, position: usize| {
+            let made = defined.get(used.index()).copied().flatten();
+            let (block, place) = made.ok_or(VerifyError::Definition(used))?;
+            let before = if block == at {
+                place <= position
+            } else {
+                order.dominates(block, at)
+            };
+            before.then_some(()).ok_or(VerifyError::Dominance(used))
         };
         for (position, (_, inst)) in block.insts.iter().enumerate() {
             for used in inst.uses() {
-                dominates(&idom, def(used)?, (n, position), used)?;
+                made_before(used, position)?;
             }
         }
-        let end = block.insts.len();
         for used in block.term.uses() {
-            dominates(&idom, def(used)?, (n, end), used)?;
+            made_before(used, block.insts.len())?;
         }
     }
     Ok(())
 }
 
-/// Where each value is defined: its block, and its place in it — a block's
+/// Where each value is defined, as each is: its block, and its place in it — a block's
 /// parameters before its first instruction.
-fn definitions(func: &Function) -> Result<Vec<(usize, usize)>, VerifyError> {
-    let mut defined: Vec<Option<(usize, usize)>> = vec![None; func.types.len()];
-    let mut define = |value: Value, at: (usize, usize)| {
+fn definitions(func: &Function) -> Result<Vec<Option<(u32, usize)>>, VerifyError> {
+    let count = func.types.len();
+    let mut defined = Vec::new();
+    defined
+        .try_reserve_exact(count)
+        .map_err(|_| VerifyError::OutOfMemory)?;
+    defined.resize(count, None);
+    let mut define = |value: Value, at: (u32, usize)| {
         let slot = defined
             .get_mut(value.index())
             .ok_or(VerifyError::Definition(value))?;
@@ -79,7 +101,7 @@ fn definitions(func: &Function) -> Result<Vec<(usize, usize)>, VerifyError> {
         }
         Ok(())
     };
-    for (n, block) in func.blocks.iter().enumerate() {
+    for (n, block) in (0u32..).zip(&func.blocks) {
         for &param in &block.params {
             define(param, (n, 0))?;
         }
@@ -90,128 +112,21 @@ fn definitions(func: &Function) -> Result<Vec<(usize, usize)>, VerifyError> {
             }
         }
     }
-    defined
-        .into_iter()
-        .enumerate()
-        .map(|(n, at)| {
-            at.ok_or(VerifyError::Definition(Value(
-                u32::try_from(n).unwrap_or(u32::MAX),
-            )))
-        })
-        .collect()
+    match (0u32..).zip(&defined).find(|(_, at)| at.is_none()) {
+        Some((value, _)) => Err(VerifyError::Definition(Value(value))),
+        None => Ok(defined),
+    }
 }
 
-/// Whether the definition at `def` dominates a use at `at` of `value`.
-fn dominates(
-    idom: &[Option<usize>],
-    (def_block, def_at): (usize, usize),
-    (use_block, use_at): (usize, usize),
-    value: Value,
-) -> Result<(), VerifyError> {
-    if def_block == use_block {
-        return if def_at <= use_at {
-            Ok(())
-        } else {
-            Err(VerifyError::Dominance(value))
-        };
-    }
-    let mut block = use_block;
-    // Up the dominator tree; each step is to a block earlier in the order
-    // the tree was built in, so the walk ends.
-    for _ in 0..idom.len() {
-        match idom[block] {
-            Some(up) if up == block => return Err(VerifyError::Dominance(value)),
-            Some(up) if up == def_block => return Ok(()),
-            Some(up) => block = up,
-            None => return Err(VerifyError::Dominance(value)),
-        }
-    }
-    Err(VerifyError::Dominance(value))
-}
-
-/// Each block's immediate dominator, the entry its own; `None` for a block
-/// the entry does not reach (Cooper, Harvey and Kennedy, "A Simple, Fast
-/// Dominance Algorithm").
-pub(crate) fn dominators(func: &Function) -> Vec<Option<usize>> {
-    let order = reverse_postorder(func);
-    let mut rank = vec![usize::MAX; func.blocks.len()];
-    for (n, &block) in order.iter().enumerate() {
-        rank[block] = n;
-    }
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
-    for &block in &order {
-        for (succ, _) in func.blocks[block].term.successors() {
-            preds[succ.index()].push(block);
-        }
-    }
-    let mut idom: Vec<Option<usize>> = vec![None; func.blocks.len()];
-    let Some(&entry) = order.first() else {
-        return idom;
-    };
-    idom[entry] = Some(entry);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &block in order.iter().skip(1) {
-            let mut new = None;
-            for &pred in &preds[block] {
-                if idom[pred].is_none() {
-                    continue;
-                }
-                new = Some(match new {
-                    None => pred,
-                    Some(other) => intersect(&idom, &rank, pred, other),
-                });
-            }
-            if new.is_some() && idom[block] != new {
-                idom[block] = new;
-                changed = true;
-            }
-        }
-    }
-    idom
-}
-
-fn intersect(idom: &[Option<usize>], rank: &[usize], mut a: usize, mut b: usize) -> usize {
-    while a != b {
-        while rank[a] > rank[b] {
-            a = idom[a].unwrap_or(a);
-        }
-        while rank[b] > rank[a] {
-            b = idom[b].unwrap_or(b);
-        }
-    }
-    a
-}
-
-/// The blocks the entry reaches, each after every block that dominates it.
-pub(crate) fn reverse_postorder(func: &Function) -> Vec<usize> {
-    let count = func.blocks.len();
-    if count == 0 {
-        return Vec::new();
-    }
-    let mut seen = vec![false; count];
-    let mut post = Vec::with_capacity(count);
-    // An explicit stack of (block, next successor to visit).
-    let mut stack = vec![(0usize, 0usize)];
-    seen[0] = true;
-    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
-        let succ = func.blocks[block].term.successors().nth(*next);
-        *next += 1;
-        match succ {
-            Some((to, _)) if to.index() < count && !seen[to.index()] => {
-                seen[to.index()] = true;
-                stack.push((to.index(), 0));
-            }
-            Some(_) => {}
-            None => {
-                post.push(block);
-                stack.pop();
-            }
-        }
-    }
-    post.reverse();
-    post
+/// Which of `func`'s blocks run before which however it goes. Its edges lead to blocks it
+/// has.
+fn order(func: &Function) -> Result<Dominators, VerifyError> {
+    let edges = (0u32..).zip(&func.blocks).flat_map(|(from, block)| {
+        let to = block.term.successors().map(|(to, _)| to.0);
+        to.map(move |to| (from, to))
+    });
+    let graph = Graph::of(func.blocks.len(), edges)?;
+    Ok(Dominators::of(&graph, &graph.reversed()?, Block::ENTRY.0)?)
 }
 
 /// Every instruction's operands of the types it reads, every edge matching

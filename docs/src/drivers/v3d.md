@@ -171,8 +171,8 @@ and a rendering job, each running a list `lists` writes:
 - the **rendering list** configures the targets and what each is cleared to,
   stores nothing from its first two tiles (Broadcom's GFXH-1742, as Mesa's
   driver opens every frame), and runs one generic tile list per tile — each
-  target kept loaded, the tile's binned list branched to, and each target
-  stored — over the supertiles the frame's area meets.
+  target kept loaded, the tile's binned list branched to, and each target a
+  later pass or frame reads stored — over the supertiles the frame's area meets.
 
 An update's bytes, at most 64 KiB, are staged in the context's arena and
 landed as a copy. The arena holds, at offsets fixed at compile time, the
@@ -330,9 +330,13 @@ through a kilobyte of the writer's own at a time, since the GPU's memory is
 mapped uncached. A draw states only what differs from the one before it. Each
 stream is written for its draw, so a pipeline drawn by many passes at once holds
 nothing of any. An indirect draw's records are read by the CPU as the pass is
-written, once whatever wrote them has ended and been cleaned, each its own
-vertex and coordinate streams; one of more vertices than the V3D draws at once
-loses its context (`Loss::Fault`).
+written, once whatever wrote them has ended and been cleaned, many at a read
+(`Counting`), since a word of memory mapped uncached costs as much to reach as a
+line of it; one of more vertices than the V3D draws at once loses its context
+(`Loss::Fault`). A shader record draws every primitive after it until another is
+named, so records numbering their vertices and instances alike share one, with its
+vertex and coordinate streams, and each but the first of them is its primitive's
+packet alone.
 
 A program fetches its own attributes, through the TMU as a buffer's words are,
 from the element its lane names, held to the last its buffer holds whole: one
@@ -481,7 +485,8 @@ depth is held to it.
 
 `image` is what `lib/gpu` makes of them. An image is laid out as `layout`
 derives it, its requirements its size, its alignment and the one memory type;
-placing it zeroes every byte it spans and records its address, once. A view
+placing it records its address, once, and zeroes every byte it spans, but for one
+no pass keeps, which nothing reads uncleared. A view
 packs its texture state as it is made: a cube array's twice, its cubes for a
 sample and its layers for a texel access. A texel buffer packs its state, and
 a sampler its state and whether its coordinates count texels, which a lookup's
@@ -707,23 +712,33 @@ is its vertex stage cut to a vertex's place, and a fragment stage computes no
 channel its targets have none of.
 
 - **Values are the IR's.** Arithmetic wraps, division by zero gives zero, a
-  shift past the width gives zero, GLSL's minimum, maximum and clamp are a
-  comparison and a selection, a float converted to an integer saturates with
+  shift past the width gives zero, a float converted to an integer saturates with
   `NaN` as zero, and an access past what its pointer reaches reads zero and
   writes nothing, each scalar by itself. Integer and bit operations,
   conversions, comparisons, rounding, sign, minimum, maximum and clamp agree
-  with the software device to the bit, every `NaN` alike, as does a float sum,
-  difference or product. A float operation reads a subnormal operand as a zero
+  with the software device to the bit, every `NaN` alike but beside a float's
+  minimum, maximum or clamp (below), as does a float sum,
+  difference or product, but where a constant settles it: a product with nought
+  is nought and a sum with nought what it is added to, whatever `NaN`, infinity
+  or sign of a nought the other is, none of which a shader may ask to be kept.
+  A float operation reads a subnormal operand as a zero
   of its sign and may flush a subnormal result, as the V3D's arithmetic does:
-  a minimum, maximum or clamp answers its selection flushed as its comparison
-  read it, and `ldexp`, `frexp` and the square root of a subnormal answer as
-  of that zero. A quotient, a square root, an inverse square root, an
+  `ldexp`, `frexp` and the square root of a subnormal answer as of that zero. A
+  minimum, maximum or clamp of singles is the hardware's own `fmin` and `fmax`,
+  which nothing states the answer of beside a `NaN`; one of halves, and GLSL's
+  numeric ones, are a comparison and a selection, flushed as the comparison read
+  it. A quotient, a square root, an inverse square root, an
   exponential, a logarithm, a sine, a cosine and an arctangent agree within
   the precision Vulkan states for each, a reciprocal and an inverse square
-  root refined by a Newton step from the SFU's estimate; every function whose
-  precision Vulkan inherits from a formula is built on that formula. Where
+  root being the SFU's as it answers them, which Mesa's compiler for the same
+  hardware takes them to be good enough for and `gpucheck`'s corpus holds them
+  to; every function whose precision Vulkan inherits from a formula is built on
+  that formula. Where
   GLSL or Vulkan leaves a value open — a root of a negative, the sign of a
-  zero — the V3D's need not be the software device's. A comparison's answer is
+  zero, which operand a minimum, maximum or clamp answers where one is a `NaN` —
+  the V3D's need not be the software device's. A fragment's place converted to an
+  integer is the column or row the hardware counts (`xcd`, `ycd`), whatever copied
+  it. A comparison's answer is
   a `Sense` every user must take, so no selection reads a flag in the wrong
   polarity.
 - **16-bit scalars** (`compile::{narrow, halves}`, `plans/GPU.md` GP9.9) lie in
@@ -740,20 +755,36 @@ channel its targets have none of.
   interpolated, and a 16-bit integer as its word; a colour target takes a half's
   single and an integer's word, a signed one's sign carried up it.
 - **Divergence.** Each lane's execute register holds the block it waits for;
-  blocks run in structured order, each enabling its waiting lanes, a block no
-  lane waits for is skipped where enough work follows, and a loop repeats
-  while any lane waits for its header. Stores, atomics and an edge's copies
+  blocks run in structured order, each falling into the next and enabling its
+  waiting lanes. Every block laid between one whose lanes part, or that runs
+  predicated, and the farthest it leads on to is predicated too, so a lane that
+  left early — by a `break`, a `return` or a case of its own — runs none of what
+  it is carried past, and a block that is not predicated is only ever come to by
+  lanes that all wait for it. A block no
+  lane waits for is skipped where enough work follows — an `if` of one block
+  among them, and not where that way the batch may have ended already — and a
+  loop repeats while any lane waits for its header. A block every lane comes to
+  from the one before it enables none. A choice that only discards fragments, the
+  rest going on past that, parts nobody (`Flow::drops`): those discarded run on beside
+  them and cover nothing, as a lane beside a primitive does, which every access, every
+  operation across the lanes and every vote leaves out, so what follows is predicated
+  no more than without it. It parts them where a loop its lanes go round together comes
+  after, since a batch discarded whole has no vote to leave one by. Stores, atomics and
+  an edge's copies
   are predicated on the lanes taking them. Every lane issues each TMU access:
   one that must not — out of bounds, or not running the block — sends it to
   its context's discard region (`program::Uniform::Discard`,
   `program::DISCARD_BYTES`), so no lane reads back what the TMU last held for
-  another. A skip never passes a loop's latch or crosses a barrier; one
+  another. No skip crosses a barrier, and none but one to the program's end,
+  where every lane has ended, passes a loop's latch; one
   stopped at a latch lands in blocks the skipped block still dominates, so
   every value they read that the skip passed is zeroed first, at the entry of
   the first block skipping there, but for a phi made whole before the loop,
-  which lanes that left it still hold. Every machine block is numbered before
-  any is selected, so a branch aims at its block, and a block selected into
-  other than the blocks numbered for it is refused.
+  which lanes that left it still hold. What is read past a loop its lanes leave
+  apart is kept for each as it goes, on the ways out that lead where the value
+  has been made, since the turns that follow write over it. Every machine block
+  is numbered before any is selected, so a branch aims at its block, and a block
+  selected into other than the blocks numbered for it is refused.
 - **Subgroups** (`compile::group`, `plans/GPU.md` GP9.10). A subgroup is a
   batch. The 4.2 computes across its lanes by nothing but a rotation of one
   accumulator, so every operation is made of those: a fold no order changes
@@ -809,10 +840,13 @@ channel its targets have none of.
   sample of each such target, before it writes any depth or colour, and writes
   what the equations leave for the hardware to clamp. From its first read a
   thread holds up others sharing its pixels: a premultiplied blend for
-  thirteen instructions. The draw's record asks for one primitive to a batch
+  nine instructions. The draw's record asks for one primitive to a batch
   (`Asked::ONE_PRIMITIVE`), so no batch holds two fragments of one pixel.
 - **Memory.** Loads queue until something needs their words, the TMU's queues
-  would overflow, or the block ends; one thread switch then collects them all. A
+  would overflow, or the block ends; one thread switch then collects them all. So
+  that several do, each run of a block that writes no memory but a lane's own goes
+  by how deep its instructions lie in lookups (`compile::lookups`): what the first
+  lookups are worked out of, then they, then what the next are. A
   queued word is collected before anything computes on it, and an instruction
   reading or writing a word still queued is refused rather than emitted, since
   allocation could hide that read from admission behind an earlier occupant's
@@ -857,28 +891,71 @@ channel its targets have none of.
   format, as the software device encodes it. A descriptor element that varies
   issues the operation for each descriptor of its binding, each lane keeping
   its own. A lookup queuing more writes than a thread's share of the TMU's
-  input queue runs the program on two threads.
+  input queue runs the program on two threads. A lookup is asked for the words
+  something reads and no others, and where the module asks no more of them than a
+  half holds it returns halves, two to a word (`Uniform::Sampler`), which admission
+  holds to the words the program collects.
 - **What is left twice, or for nothing, is not run.** Blocks a structured
   construct alone kept apart are joined, a write every path makes another over
   before anything reads it is dropped, a copy of one value is read where it
-  was copied from and an unpacked half where it lies, and what then has no
-  reader goes (`compile::{join, dead, copies}`).
+  was copied from, a variable as what it was last given, and an
+  unpacked half where it lies, and what then has no
+  reader goes (`compile::{join, dead, copies}`). A variable's is known in the
+  block that gives it and those only fallen into from there; given to the running
+  lanes alone, it is known for them until which those are may change
+  (`compile::turns`). Read so, an operation is made
+  what it comes to where that is known (`folds`): a product by one what it is of,
+  a sum of constants or the reciprocal of one a constant, a sum reading a negation the difference, a
+  negation carried through a product to what reads it, and a magnitude a
+  multiplication's own operand form.
+- **What is worked out twice is worked out once** (`compile::again`). Two
+  instructions doing the same to the same values leave the same, so where one runs
+  before the other however the program goes, what reads the second reads the
+  first.
+- **Flags are pushed no more often than they change** (`compile::flags`). Where
+  all that reads a Boolean tests it, the comparison it was made of is made where
+  the test was, and a push of what flag A has held for a few instructions is
+  dropped: one held longer would keep back the switch of threads that all its
+  readers must run before. Of the two a
+  choice is between, one that nothing else reads is made where the choice goes, so
+  only the other is copied (`compile::picks`).
+- **Each straight run is ordered before registers are given**
+  (`compile::{graph, order}`): what most waits on first, each instruction beside
+  one for the other ALU, and sooner where it is the last to read what it does; and
+  past as many values as the threads share registers for, by what lets go of them.
+  A run goes on past the thread switches that wait for the TMU, so what has nothing
+  to do with a lookup fills the words it is issued and collected in. What waits on
+  other threads, a read of the pixel, comes after all that does without it, and so
+  after all that crosses the lanes: one covering nothing then holds another's pixel.
 - **Registers** are allocated by linear scan over the program's order, each
   interval widened over the loops it crosses. A copy takes what it copies and a
   result what its operand leaves, where they are free. Accumulators hold
   intervals no thread switch or varying's load crosses; the register file is 32
-  registers at four threads and 64 at two. Four threads are tried without
-  spilling, then two, which spill to scratch through the TMU, also where four
-  run out with nothing they may spill, and last two whose stores are waited for
-  before anything but another access, since nothing computed while one is under
-  way may be spilled (`compile::ATTEMPTS`); a uniform is read again rather than
-  spilled. A value's spill code — a fill before each use, a store after each
+  registers at four threads and 64 at two. Where it runs out, a uniform is read
+  again where it is next wanted, uses close together sharing a read, before any
+  other value has to give way. A program is tried up to five ways
+  (`compile::ATTEMPTS`). At four threads with all of the above it is taken as it
+  is. Else it is tried at four with its lookups asked for as they are come to,
+  which holds fewer places and answers at once, and at two threads with all of
+  it; and the one of four threads is taken where it is no more than a sixteenth
+  the longer, since two threads all but fill what each waits for of the TMU
+  (`plans/GPU.md` GP9.20 decision 4). Past those it runs at two threads without
+  what may hold more values at once — lookups gathered, what is worked out again,
+  flags and choices settled, runs ordered — spilling to scratch through the TMU,
+  since what is spilled comes back only to the lanes that ask for it; and last so
+  with its stores waited for before anything but another access, since nothing
+  computed while one is under way may be spilled. What a shader has worked out of
+  it, whichever way it is then tried, is worked out once (`compile::survey`).
+  One selected into more than four programs' worth of instructions, or whose own
+  values take as many temporaries, is refused as it passes them; and one way
+  coming to more than a program may be is only that way the less. A value's spill code — a fill before each use, a store after each
   definition — goes round every window it would fall in: an access of the TMU,
   what crosses the lanes, and a write of flag A or rtop with what reads it,
   since its thread switch loses both. A value read or written inside that last
-  is held over it all the same, so is spilled once nothing else may be. Flag A
-  holding each lane's activity needs no window: it is pushed again from the
-  execute register, which is never spilled. A word the next instruction
+  is held over it all the same, so is spilled once nothing else may be. A flag A
+  pushed from registers or immediates, with what updates it, needs no window: it is
+  pushed again after the switch, what it is made of filled first, and the execute
+  register, which most of them are of, is never spilled. A word the next instruction
   completes — one a flag chooses between two values, or a half rounded over
   another — is stored once, after both. A store writes its data before its
   guard, whose flag lives to the address. A round spills every value its scan
@@ -906,7 +983,10 @@ channel its targets have none of.
   of whose slots the words before it fill where they may. Its dependences are
   linear in the run, each instruction's on the last that orders it — the last
   writer of each place it reads or writes, the readers since of each place it
-  writes, the last flag writer, peripheral access and uniform read — an SFU's
+  writes, the last flag writer, and the last of those that keep their turns: what
+  a peripheral is given or gives back in order, a thread switch, and what sets or
+  reads rtop or the lanes' coverage. A uniform's place in the stream is where the
+  schedule puts its read. An SFU's
   result is neither read nor overwritten before it lands, and what is written,
   in the run or just before it, is rotated no sooner than two words on: an
   instruction writes its lanes four a clock, and the next would rotate some of
@@ -927,20 +1007,28 @@ runs it, each instruction by itself and then along every path:
   every path before it is read — the payload alone written at entry, a thread
   switch losing the accumulators, flags and rtop, a half written into a word
   nothing else wrote leaving it unwritten — so no context reads another's
-  leftovers;
+  leftovers; and no place is written twice at once, nor where an SFU's result is
+  yet to land, as nothing says which of the two is left there. Every lane runs an
+  SFU's operation, a `multop`, a wait and a read of the VPM;
 - the TMU's data and addresses and a sync are written whole, so every lane
   that computes issues each access and reads back what it asked for — each
   covered lane, or each of its quad where a fragment stage's lanes read their
-  quads' others — and the TMU's queues stay within their depth;
-- a lookup's configuration words are its record's texture state, its sampler's
-  or flags alone, and a third of only a lookup's fields, its parameters
-  written after them and whole, a reference given exactly where its record's
-  state compares, a level found from a quad only where lanes read quads, its
-  issue predicated only for a write, its writes within a thread's share of the
-  input queue, and nothing of it left across a switch or beside a general
-  access;
+  quads' others — and the TMU's queues stay within a thread's share of them, a
+  store's data and its address among what it has waiting;
+- a lookup is one the TMU is known to run (`lookup::Lookup::shape`): its first
+  configuration word its record's texture state, its second, which none goes
+  without, its sampler's for a sample and flags alone for a texel's access, and a
+  third of only a lookup's fields, its parameters written after them, whole and
+  once each. A reference is given exactly where its record's state compares, a
+  level found from a quad only where lanes read quads, a texel written as the
+  words its format takes, its issue predicated only for a write, its writes
+  within a thread's share of the input queue, and nothing of it left across a
+  switch or beside a general access: what the TMU answers of any other is not
+  known, and of one that never says whom it is for it is known to leave a quad's
+  uncovered lanes what another context did;
 - the uniform stream is read at one position on every path and never past its
-  end, each entry one a dispatch or draw of its stage supplies;
+  end, nor moved past it by a branch, as the QPU fetches ahead, each entry one a
+  dispatch or draw of its stage supplies;
 - a vertex stage reads of the VPM the rows the hardware fills for it alone,
   and none once it has written one, and writes every row it gives, waited for,
   on every path, since the VPM holds what another context's vertices left;
@@ -955,11 +1043,17 @@ runs it, each instruction by itself and then along every path:
   before it writes any, and once it has takes nothing from one lane to
   another, branches on nothing and hands the TMU nothing: a lane beside no
   fragment may have read what another context left there;
+- from the instruction that first reaches the tile buffer on, to read or to write,
+  nothing goes by the lanes' coverage: none of it is read, narrowed or voted over, and the TMU, which
+  answers the covered lanes, is given nothing. A depth written there takes from
+  it the samples it hides;
 - nothing crosses the lanes — a rotation, a spread through `r5rep`, the first
   lane of a flag — but what the program is proved to have made in every one of
   them, or to have written over in each its coverage says was given nothing: a
   lane never started holds whatever its slot's last thread did, which may be
-  another context's. None does where workgroups share a batch; an accumulator is
+  another context's. What the coverage says is so until it is narrowed, as a lane
+  narrowed to nothing is given none of what the TMU is asked after. None does where
+  workgroups share a batch; an accumulator is
   never rotated by the instruction after one that writes it, which would take
   some lanes of it as they were, another context's among them; and an ALU writes
   no `r5`, which gives each quad's others what its first lane holds;
@@ -1003,7 +1097,8 @@ unsupported.
 `model` (feature `test-support`) runs a program over a dispatch: batches of
 sixteen lanes with their payload, the register file divided among threads,
 accumulators and flags, the uniform stream, the TMU's general memory operations
-and their queue, the SFU's latency, a thread switch losing what it loses and a
+and their queue, an SFU's result landing as the next instruction runs, a thread
+switch losing what it loses and a
 barrier across a workgroup's batches. Its QPUs run one after another, each its
 threads in turn at their thread switches, so a batch reading what a later QPU's
 batch writes, with no barrier between, reads it unwritten. It runs a draw's
@@ -1019,9 +1114,13 @@ A half is rounded to the nearest, a tie to even, and leaves its word's other
 half as it was; an access of two bytes reads them into a word's low half, the
 high half clear, and writes a word's low half alone. It faults on what admission
 rules out — a read of what nothing wrote, a register past the thread's part, a
-uniform past the stream, the TMU's queue overflowed or read empty, a row of the
-VPM, a varying, a coverage or a tile write out of turn, an accumulator rotated
-the instruction after it was written, a workgroup of no invocations or past
+uniform past the stream or a branch to past it, the TMU's queue overflowed, read
+empty or left holding words, a row of the VPM, a varying, a coverage or a tile
+write out of turn, the coverage gone by once the tile is reached or voted over as
+it is narrowed, a place written twice at once or as an SFU's result lands there,
+an accumulator rotated the instruction after it was written, and, of the three
+instructions a thread ends in, a register written, one its successor is given read
+or work begun; a workgroup of no invocations or past
 `program::MAX_WORKGROUP_INVOCATIONS` — on a program or stream with nothing past
 it for the QPU to fetch, and on a memory access past its memory and a runaway.
 Its reading of the 4.2 is Mesa's (MIT) and, of what crosses the lanes, that of
@@ -1031,8 +1130,8 @@ showed; so the Pi, not the model, is the oracle (`plans/GPU.md` GP9.6).
 
 Its TMU (`model::tmu`) runs a texture lookup as Mesa reads one (GP9.7 decision
 13). Up to three configuration words come by `wrtmuc` — the texture state's
-address and the channels returned, the sampler state's and the 32-bit return,
-offsets and a gather — and the coordinate registers in any order before the
+address and the words returned, the sampler state's and whether each word is a
+channel's or two halves, offsets and a gather — and the coordinate registers in any order before the
 write that issues it: `tmusf` a fetch, or a texel written of its own words of
 data; `tmuslod` a sample at the level `tmub` holds, a level of zero where its
 coordinates count texels of a one-level texture; `tmus` a sample at the level
@@ -1051,9 +1150,10 @@ A texel narrower than a word is read and written through its own bytes alone,
 as the TMU writes through a byte mask and reads whole lines of mapped pages,
 so a texel buffer ending mid-word is reached to its last texel and no
 neighbour is rewritten. It faults where Mesa's reading is silent — a level
-found from a quad by covered lanes alone, a 16-bit return, a sampler for a
-fetch, a coordinate written twice or not by every issuing lane, a fetch or
-write past its texture, a state whose levels lie elsewhere — and on writes
+found from a quad by covered lanes alone, a third word of halves, a sampler for a
+fetch, a coordinate written twice or not by every issuing lane
+(`lookup::Lookup::shape`) — on what its texture does not hold — a fetch or
+write past it, a state whose levels lie elsewhere — and on writes
 toward one access past a thread's share of the TMU's input queue or left
 unissued at a thread switch.
 
@@ -1078,9 +1178,9 @@ steps it, parks on the nudge the backend gives the model (`Model::await_nudge`)
 while the GPU has neither work nor an answer for it.
 
 It holds the driver to the rules the hardware and the kernel set, recording a
-`Breach` rather than hanging: the caches flushed before a start since memory was
-last written, by the CPU or by work whose answer was taken, and cleaned before a
-switch away; every packet in its place, everything a draw reads
+`Breach` rather than hanging: the caches flushed since the CPU last wrote a line
+the work started reads, and since work whose answer was taken wrote any, and
+cleaned before a switch away; every packet in its place, everything a draw reads
 stated for it, no index read past its buffer, and what the executor fetches past
 a list reached; a rendering list only over the frame its binning wrote; the
 binner given the tile memory its frame needs and holding no overflow pool an
@@ -1157,10 +1257,12 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   in scratch, push-constant loops, small workgroups, early returns, spills,
   and a loop whose latch reads what a skip passed. Each divergence defect
   found has a test of its own: a lane leaving a loop for the next block, a
-  value a lane leaves a loop with, a return in one arm of a uniform choice and
-  before a barrier, lanes never dispatched keeping a loop going, an inner
-  loop's latch, a switch of one edge, a latch's phis when no lane enters the
-  body, and a swap on a divergent back edge.
+  value a lane leaves a loop with, one that other lanes left before it was made,
+  a return in one arm of a uniform choice and before a barrier, lanes never
+  dispatched keeping a loop going, an inner loop's latch, a switch of one edge, a
+  latch's phis when no lane enters the body, a swap on a divergent back edge, and lanes leaving a switch, a loop or
+  the stage from within other blocks while the rest stay, which are to run none
+  of what lies between.
 - A workgroup of 256, its batches on several QPUs whatever threads it runs as,
   shares its workgroup memory across a barrier as the software device does;
   with a memory barrier alone, its first invocation reads its mirror
@@ -1187,23 +1289,34 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   whose operands ends there.
 - Every float operation lies within its bound of the software device over
   operands drawn for its domain and the special values, subnormals among them,
-  on an exact SFU and on one whose estimates are 2<sup>-13</sup> out: on its
-  operands, or on them with each subnormal flushed. An integer or truth result
+  on an exact SFU and on one whose reciprocal and root are a step of a single
+  out: on its operands, or on them with each subnormal flushed. An integer or
+  truth result
   agrees to the bit, a packing's among them.
 - A copy is read through only while what it copied still holds, and only where
   an instruction can name it; what nothing reads goes with what only it read,
   but nothing with an effect does, nor a first value some path still reads;
   and blocks a straight run makes one are joined, every branch following what
   it lands on.
+- Random straight runs of every kind of instruction — sums, products, halves,
+  flags, lookups, magnitudes and negations — give away after each pass what they
+  gave before it, and each pass does what it is for: work done twice is done once
+  and work on one way alone is not, a comparison is made where its Boolean is
+  tested and a flag held is not pushed again, a choice is made where one of its two
+  is, loads that want nothing of one another share a wait and keep their side of a
+  write, and an order holds no more at once than there are registers.
 - The allocator's spill code never splits a flag from its reader, even two
   blocks on, and a value defined inside a TMU window is stored past it; where
-  flag A holds each lane's activity, inside a block or carried in from one that
-  pushed it, the spill code pushes it again after its thread switch, and nowhere
-  the execute register changed since or a way in held another flag. What stands
+  flag A was pushed from registers or immediates, inside a block or carried in
+  from one that pushed it, the spill code pushes it again after its thread switch,
+  with what updated it, and nowhere what it was made of changed since or a way in
+  held another flag. What stands
   in for a spilled value lies where that value had to: an SFU's result in the
   register file, and what a thread's end reads off the registers its successor
-  is given. Four threads with nothing they may spill leave two to try. More
-  values than two hold come back from scratch as they were, whole words, halves,
+  is given. A uniform is read again before any value gives way to it, and where
+  four threads hold no more nothing is spilled at two that fits there. Loads past
+  what the registers hold together are asked for apart, and every way a program
+  is tried in leaves the same. More values than two threads hold come back from scratch as they were, whole words, halves,
   functions' results and values a flag chose, which no spill code parts from
   their flag. A divergent block's values, held at two threads or spilled under
   its lanes' activity, stored or carried out through phis, leave its buffers as
@@ -1212,7 +1325,7 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
 - The scheduler keeps an SFU's result from being read or overwritten before it
   lands, lets an overwrite join its reader in a word, never lets a read join
   the write it reads, interpolates one varying a word, and ends a thread among
-  words its successor does not meet.
+  words its successor does not meet, whichever of the SFU's results it ends on.
 - Compiled image operations on the QPU model answer as the software device
   does: storage reads and writes, fetches at a level and offset, samples
   through every filter and address mode, cubes, arrays and volumes, a depth's
@@ -1236,9 +1349,12 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   held to what a point may be and a stage placing nothing noughts.
 - A fragment stage's varyings are interpolated as declared, halves and 16-bit
   integers among them, the most of them spilled and still loaded in turn; its
-  derivatives are its quad's; a lane beside a covered one reads what its quad
-  needs and writes nothing; and its discards, coverage, depth and each target's
-  texel are written as its shader and pipeline have them. A sample of every
+  derivatives are its quad's, and made before it reads a pixel back; a lane beside a
+  covered one reads what its quad needs and writes nothing; and its discards,
+  what it looked up deciding them or not, coverage, depth and each target's texel
+  are written as its shader and pipeline have them. A discard takes its test and its
+  narrowing and parts no lanes, and a batch discarded whole still leaves the loops past
+  it. A sample of every
   view's shape, a comparison and a query given no level read the one their quad
   gives, in a branch or not, as the software device drawing the same fragments
   does. What the V3D shades no fragment by is refused.
@@ -1266,8 +1382,8 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   their worker exactly when they cannot be believed.
 - `tests/fuzz_qpu_compile.rs` compiles random modules of every stage
   (`tairix_fuzzseed::shader`, the part the V3D runs — selections, switches,
-  loops with breaks and continues, bottom-tested loops, early returns, uniform
-  choices on push constants, every atomic on each invocation's own words, a
+  loops with breaks and continues, bottom-tested loops, early returns, switches
+  and loops left from within other blocks, uniform choices on push constants, every atomic on each invocation's own words, a
   private array only ever indexed by constants, operands loaded just before
   their use, every subgroup operation wherever lanes are, and 16-bit numbers
   computed, kept in memory and passed between stages) and their admitted
@@ -1276,7 +1392,11 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   workgroup memory, scratch and discard region; a module of neither floats nor
   shared writes, whose output every device computes alike, leaves it as the
   software device does, and gives of each vertex or writes of each pixel what
-  the software device draws, to the bit.
+  the software device draws, to the bit. Half of a draw's stages end on what they
+  give alone, worked out last. A fragment stage is compiled too giving its colour
+  as floats, for a pipeline of any kind of pixel, blended by the program over what
+  the tile holds or not, of one sample or four, and is admitted and contained as
+  the rest.
 
 ### Images
 
@@ -1295,7 +1415,8 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   was packed. A field past its width, an address off its alignment, a stray
   bit and a code no field holds are refused. A view's state names its first
   layer's first level where its image was placed, a cube array's its cubes or
-  its layers, and placing an image zeroes what it spans and no other byte.
+  its layers, and placing an image zeroes what it spans and no other byte, or
+  none of one no pass keeps.
   Every 16- and 24-bit code's depth, carried as a reference, meets the code
   exactly as the depth type reads it, and a depth view gives its reference's
   three words where a colour or stencil view gives zeros.
@@ -1402,8 +1523,10 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   with no `Breach` recorded, and the model's rules each record theirs: a
   compute job configured otherwise or queued over one not yet run, a store to
   read-only memory, an L2T cleared holding the TMU's writes, those writes
-  reached before a clean, and work reaching what other work in hand, or the CPU
-  beside it, writes.
+  reached before a clean, a job reading what the CPU wrote after the caches it
+  started on were invalidated, and work reaching what other work in hand, or the
+  CPU beside it, writes. What a client writes of another job's memory as this one
+  starts is none of them.
 
 ### Drawing
 

@@ -216,6 +216,10 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   width (`Unsigned`), so a resampler's rate ratio, a density in lowest terms
   and a seeded sweep's stride reduce by one definition. A signed value
   passes its magnitude: its divisor has no one sign.
+* `earth` — the Earth's air, as whatever works a sky out has it: its radius,
+  what its molecules scatter of red, green and blue light and how fast they
+  thin with height, and how much ozone takes at a height (Hillaire's figures).
+  The ray tracer's atmosphere and Daymark's sky are both worked out from it.
 * `endian` — `le_u16`, `le_u32` and `le_i32` read a little-endian field at
   an offset, `None` where the slice ends before it, so each format of that
   byte order names its own refusal with no copy of the read. Consumers:
@@ -275,7 +279,10 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   every consumer ramps with; `smoothstepf` is its `f32` twin. `to_half` and
   `from_half` convert between a single and an IEEE 754 half, rounding to
   nearest even one way and exactly the other (`lib/gpu`'s 16-bit texels and
-  arithmetic); `to_small_float` and `from_small_float` do so for the unsigned
+  arithmetic); `half_within`, `signed_byte` and `unsigned_byte` round a number
+  that lies within a half's reach, or a share of one, without a branch, for a
+  texture that is worked out again each frame (Daymark's sea, sky and light);
+  `to_small_float` and `from_small_float` do so for the unsigned
   11- and 10-bit floats of a packed texel, and `to_shared_exponent` and
   `from_shared_exponent` for three channels sharing an exponent (`lib/gpu`'s
   texels and the V3D model's TMU). `float_of` reads a half, single or double from its bits as a

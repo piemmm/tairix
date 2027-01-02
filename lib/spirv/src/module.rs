@@ -40,6 +40,9 @@ impl fmt::Debug for Op {
 pub struct Id(NonZeroU32);
 
 impl Id {
+    /// The id numbered one.
+    pub(crate) const FIRST: Self = Self(NonZeroU32::MIN);
+
     /// The id numbered `value`, unless it is zero.
     #[must_use]
     pub const fn new(value: u32) -> Option<Self> {

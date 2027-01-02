@@ -4,7 +4,7 @@ wintersun — recorrer un mundo generado proceduralmente
 
 ## SYNOPSIS
 
-`wintersun [--seed SEED | --reference-scene]`
+`wintersun [--seed SEED | --reference-scene | --time]`
 
 ## DESCRIPTION
 
@@ -59,8 +59,9 @@ no de fotogramas sueltos, así que un momento de otro trabajo en la máquina no
 cuesta nada y una ventana mayor no lo lleva a su nivel más sencillo, y nunca
 dibuja las figuras demasiado pequeñas para leerlas.
 
-Una ventana mayor de lo que el renderizador por software puede llenar se
-dibuja a 2560×1440 como máximo y se escala hasta el tamaño de la ventana.
+Si la máquina tiene una GPU que puede dibujar el juego, lo dibuja la GPU, a la
+resolución completa de la ventana. Si no, lo dibuja el procesador, y una ventana
+mayor que 2560×1440 se dibuja a ese tamaño como máximo y luego se amplía.
 
 ## OPTIONS
 
@@ -71,10 +72,19 @@ dibuja a 2560×1440 como máximo y se escala hasta el tamaño de la ventana.
   que el mismo mundo pueda volver a abrirse. No se admite con
   `--reference-scene`, que es un único mundo fijo.
 - `--reference-scene` — dibujar la escena de referencia fija y mantenerla
-  quieta: un mismo mundo, los mismos personajes y el mismo instante, idénticos
-  en todas las máquinas, para que una imagen de la ventana pueda compararse
-  con otra dibujada en otro lugar. `F11` y `Esc` siguen cambiando el tamaño de
-  la ventana; nada más se mueve.
+  quieta: un mismo mundo, los mismos personajes y el mismo instante en todas las
+  máquinas, para que una imagen de la ventana pueda compararse con otra dibujada
+  en otro lugar. Dos imágenes dibujadas por el procesador son idénticas; una
+  dibujada por una GPU difiere levemente a lo largo de los contornos. `F11` y
+  `Esc` siguen cambiando el tamaño de la ventana; nada más se mueve.
+- `--time` — sin abrir ninguna ventana, medir cuánto tarda en dibujarse un
+  fotograma de la escena de referencia: con cada GPU que pueda dibujarla y
+  después con el procesador, a 1280×720 y a 1920×1080, tal como la muestra el
+  juego al abrirse y también a ras de suelo, hasta donde alcanza la vista. De
+  cada medición el juego imprime la mediana de los tiempos por fotograma y el
+  más largo, y los escribe también en el registro del sistema, desde donde se
+  puede copiar el resultado. Ningún tiempo es incorrecto: sirven para comparar
+  una máquina con otra. No se admite con `--seed` ni con `--reference-scene`.
 
 ## EXIT STATUS
 

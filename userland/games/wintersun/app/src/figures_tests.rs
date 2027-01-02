@@ -66,8 +66,9 @@ impl Shot {
         let camera = Camera::new(WorldPoint { x: 0, y: 0 }, zoom, OPEN)
             .perspective(&view, 0, |_| Some(0))
             .expect("a camera");
-        let (_, height) = view.render();
-        let atmosphere = Atmosphere::new(&Sun::daylight(), Sky::daylight(), &camera, height, true)
+        let mut atmosphere = Atmosphere::default();
+        atmosphere
+            .fold(&Sun::daylight(), Sky::daylight(), &camera, true)
             .expect("room");
         Self {
             view,

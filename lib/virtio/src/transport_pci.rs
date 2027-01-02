@@ -345,12 +345,10 @@ impl Transport for PciTransport {
         )
     }
 
-    fn ack_interrupt(&mut self) {
+    fn ack_interrupt(&mut self) -> bool {
         // Reading the ISR status clears it, which lowers the INTx line
         // (virtio 1.1 §4.1.4.5); a message leaves nothing raised.
-        if self.msix_entry.is_none() {
-            let _ = self.windows.isr.read_u8(0);
-        }
+        self.msix_entry.is_some() || self.windows.isr.read_u8(0).is_ok_and(|isr| isr != 0)
     }
 }
 
@@ -395,12 +393,15 @@ mod tests {
         fn dev_device(&self) -> RegisterWindow {
             unsafe { self.device.window(0xC002_0000) }
         }
+        fn dev_isr(&self) -> RegisterWindow {
+            unsafe { self.isr.window(0xC003_0000) }
+        }
 
         fn windows(&self) -> PciTransportWindows {
             PciTransportWindows {
                 common: unsafe { self.common.window(0xC000_0000) },
                 notify: unsafe { self.notify.window(0xC001_0000) },
-                isr: unsafe { self.isr.window(0xC003_0000) },
+                isr: self.dev_isr(),
                 device: unsafe { self.device.window(0xC002_0000) },
                 notify_off_multiplier: self.notify_off_multiplier,
             }
@@ -515,8 +516,18 @@ mod tests {
             VIRTIO_MSI_NO_VECTOR,
             "an INTx function programs no vector"
         );
-        wired.ack_interrupt();
+        let isr = dev.dev_isr();
+        for raised in [1, 0, 2] {
+            isr.write_u8(0, raised).unwrap();
+            assert_eq!(
+                wired.ack_interrupt(),
+                raised != 0,
+                "the line is another device's while the status reads zero"
+            );
+        }
         let mut message = PciTransport::map(&granted(&dev, Some(3)), &mapper).expect("map");
+        isr.write_u8(0, 0).unwrap();
+        assert!(message.ack_interrupt(), "a message is the device's own");
         message.queue_select(0).unwrap();
         message.queue_set(8, 1, 2, 3).unwrap();
         assert_eq!(c.read_u16(common::QUEUE_MSIX_VECTOR).unwrap(), 3);

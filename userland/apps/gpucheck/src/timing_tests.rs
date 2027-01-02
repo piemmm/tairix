@@ -9,8 +9,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_abi::gpu::{GpuOp, GpuRequest};
-use tairix_gpu::testing::{software_limited, Loopback};
-use tairix_gpu::Limits;
+use tairix_gpu::testing::{software_stating, Loopback};
 
 use super::*;
 use crate::tests::transfers;
@@ -213,11 +212,9 @@ fn a_device_is_timed_at_all_it_states_it_runs() {
 
 #[test]
 fn a_device_with_no_room_for_the_pictures_is_said_to_refuse_them() {
-    let limits = Limits {
-        max_image_dimension_2d: 32,
-        ..device().info().limits
-    };
-    let small = software_limited(1 << 24, Arc::new(tairix_parallel::Serial), limits);
+    let small = software_stating(1 << 24, Arc::new(tairix_parallel::Serial), |info| {
+        info.limits.max_image_dimension_2d = 32;
+    });
     let refused = time(&small.expect("made"), &Still, SMALL, |_| {});
     let refused = refused
         .expect_err("a picture wider than any image")
@@ -263,7 +260,7 @@ fn a_time_is_told_with_what_it_is_of_and_the_rate_that_is() {
     let screen = Size::SCREEN;
     for (task, ns, wanted) in [
         (Task::Least, 612_499, "the least work there is: 0.612 ms"),
-        (Task::Fill, 1_000_000, "memory filled, 8 MiB: 1.000 ms, 8.3 GB/s"),
+        (Task::Fill, 1_000_000, "memory filled, 8 MiB: 1.000 ms, 8.4 GB/s"),
         (
             Task::Out,
             3_024_500,
@@ -272,7 +269,7 @@ fn a_time_is_told_with_what_it_is_of_and_the_rate_that_is() {
         (
             Task::Clear,
             44_400_000,
-            "a picture cleared, 1920x1080: 44.400 ms, 0.1 GB/s",
+            "a picture cleared, 1920x1080: 44.400 ms, 0.2 GB/s",
         ),
         (
             Task::Lay,

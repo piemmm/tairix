@@ -393,7 +393,7 @@ impl Terminator {
     }
 
     /// The blocks it may go to, each with the arguments it gives.
-    pub fn successors(&self) -> impl Iterator<Item = (Block, &[Value])> + '_ {
+    pub fn successors(&self) -> impl Iterator<Item = (Block, &[Value])> + Clone + '_ {
         let (first, second) = match self {
             Self::Jump { to, args } => (Some((*to, args.as_slice())), None),
             Self::Branch {

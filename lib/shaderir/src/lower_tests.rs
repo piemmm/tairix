@@ -58,7 +58,7 @@ fn edge_copies(shader: &Shader) -> usize {
 
 /// A compute shader `main` whose types and constants are `decls` and whose
 /// entry block's body is `body`.
-fn compute(decls: &str, body: &str) -> String {
+pub(crate) fn compute(decls: &str, body: &str) -> String {
     format!(
         r#"OpCapability Shader
 OpMemoryModel Logical GLSL450
@@ -83,11 +83,16 @@ OpFunctionEnd
 fn a_switch_whose_labels_all_name_one_block_makes_that_edge_once() {
     const LABELS: usize = 1000;
     const PHIS: usize = 20;
-    let mut decls = String::new();
+    let mut decls = String::from("%slot = OpTypePointer Function %uint\n");
     for k in 0..PHIS {
         let _ = writeln!(decls, "%v{k} = OpConstant %uint {}", k + 2);
     }
-    let mut body = String::from("OpSelectionMerge %m None\nOpSwitch %zero %m");
+    let mut body = String::from(
+        "%var = OpVariable %slot Function
+%which = OpLoad %uint %var
+OpSelectionMerge %m None
+OpSwitch %which %m",
+    );
     for label in 0..LABELS {
         let _ = write!(body, " {} %x", label + 1);
     }
@@ -1100,8 +1105,10 @@ OpReturn";
 
 #[test]
 fn a_switch_s_cases_are_sorted_by_their_literals() {
-    let body = "OpSelectionMerge %m None
-OpSwitch %one %m 5 %a 1 %b 3 %c
+    let body = "%var = OpVariable %slot Function
+%which = OpLoad %uint %var
+OpSelectionMerge %m None
+OpSwitch %which %m 5 %a 1 %b 3 %c
 %a = OpLabel
 OpBranch %m
 %b = OpLabel
@@ -1110,7 +1117,8 @@ OpBranch %m
 OpBranch %m
 %m = OpLabel
 OpReturn";
-    let shader = lowered(&compute("", body), "main").expect("lowered");
+    let decls = "%slot = OpTypePointer Function %uint";
+    let shader = lowered(&compute(decls, body), "main").expect("lowered");
     let cases = shader
         .blocks
         .iter()

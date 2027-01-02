@@ -419,11 +419,43 @@ that arrived from anywhere else.
   from it. A loop's test is a block of its own after the header, its
   conditional branch to the merge a break.
 - **Misuse is a value.** An instruction with no block open is `NoBlock`, a
-  block begun or a function ended with one still open is `Unterminated`, and a
-  section the heap will not grow is `OutOfMemory`; nothing panics.
+  block begun or a function ended with one still open is `Unterminated`, a structure
+  read that the stage is not pushed is `Unpushed`, and a section the heap will not
+  grow is `OutOfMemory`; nothing panics.
 
 The table generator also emits `GlslStd450`, each extended instruction by
 name, for the instructions a builder writes.
+
+## Stages written as arithmetic
+
+`tairix_spirv::write` is what the programs of a scene are written in: a stage's
+values are Rust values with Rust's operators over them, so `place * side + corner`
+is the two instructions it reads as. WinterSun's passes and Daymark's are written
+in it, over a `Builder` it holds.
+
+- **A `Shader` is declared, then written.** It is a vertex, fragment or compute
+  stage; `input`, `flat`, `output` and the built-in places declare its interface,
+  `texture`, `depths` and `list` what it is bound, `pushed` what it is pushed, and
+  `switch` a truth its pipeline is made knowing.
+  `Shader::main` then takes its body, and answers the admitted module.
+- **A value is so many of a kind.** `Value<K, N>` is `N` singles, signed words,
+  unsigned words or truths side by side (`F`, `V2` to `V4`, `I`, `U`, `B`), and
+  what does not fit together does not compile. A number beside a vector is one
+  for each of it. `when`, `each`, `either`, `pick` and a `Var` are its choices
+  and loops.
+- **What is pushed is one structure.** `block!` defines it once, of singles and
+  words: its Rust form gives the bytes a draw is handed, and its view reads the
+  same fields by name in the stage.
+- **The first refusal is kept.** No operation answers a `Result`: what is
+  written after a refusal goes nowhere, and `Shader::main` answers it.
+- **Halves where halves do.** What is sampled of a texture that is `by_halves`
+  is asked for exact to a half's eleven bits at the least, which is all that
+  bytes or halves hold, so a device that returns half-width words returns half
+  as many.
+
+`lib/gpu`'s `tests/written.rs` runs the language's arithmetic, its choices and its
+loops on the software device and holds each to Rust's own over the same numbers;
+what it reads of images is held by the pictures of the programs that read them.
 
 ## The test assembler
 

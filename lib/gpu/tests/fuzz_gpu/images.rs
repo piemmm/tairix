@@ -146,7 +146,16 @@ fn admits(info: &DeviceInfo, desc: &ImageDesc) -> Option<Result<(), Error>> {
     {
         return Some(Err(Error::Empty));
     }
-    if !ImageUsage::ALL.contains(desc.usage) {
+    let attachment = ImageUsage::COLOR_ATTACHMENT.with(ImageUsage::DEPTH_STENCIL_ATTACHMENT);
+    // One no pass keeps is of a pass's uses, one at least, and of no other.
+    let unkept = desc.usage.contains(ImageUsage::TRANSIENT);
+    let beside = desc
+        .usage
+        .without(attachment)
+        .without(ImageUsage::TRANSIENT);
+    if !ImageUsage::ALL.contains(desc.usage)
+        || (unkept && (!desc.usage.intersects(attachment) || beside != ImageUsage::NONE))
+    {
         return Some(Err(Error::Usage));
     }
     let limits = &info.limits;
@@ -175,7 +184,6 @@ fn admits(info: &DeviceInfo, desc: &ImageDesc) -> Option<Result<(), Error>> {
         return Some(Err(Error::TooLarge));
     }
     let features = info.formats.get(desc.format);
-    let attachment = ImageUsage::COLOR_ATTACHMENT.with(ImageUsage::DEPTH_STENCIL_ATTACHMENT);
     let samples_held = match desc.samples {
         1 => true,
         4 => {

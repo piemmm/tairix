@@ -423,6 +423,73 @@ fn one_less_an_alpha_is_made_once() {
     }
 }
 
+/// A stage giving its channels, in `order`, the rate of its place along a row, along a
+/// column, nought and three quarters.
+fn sloped(order: [usize; 4]) -> String {
+    let [r, g, b, a] = order.map(|at| ["%across", "%down", "%f0", "%shown"][at]);
+    Stage {
+        interface: "%place %colour",
+        decorations: "OpDecorate %place Location 0
+OpDecorate %colour Location 0",
+        decls: "%place = OpVariable %i2 Input
+%colour = OpVariable %o4 Output
+%shown = OpConstant %float 0.75",
+        body: &alloc::format!(
+            "%at = OpLoad %v2 %place
+%x = OpCompositeExtract %float %at 0
+%y = OpCompositeExtract %float %at 1
+%across = OpDPdx %float %x
+%down = OpDPdy %float %y
+%all = OpCompositeConstruct %v4 {r} {g} {b} {a}
+OpStore %colour %all"
+        ),
+        ..Stage::default()
+    }
+    .text()
+}
+
+/// Of a pixel no fragment of its covers, a read of the tile answers what another context
+/// left there, so all that crosses the lanes is done by then, whichever channel takes it.
+#[test]
+fn what_crosses_the_lanes_is_done_before_a_pixel_is_read() {
+    let batch = FragmentBatch {
+        varyings: [0.25, 0.5]
+            .into_iter()
+            .enumerate()
+            .map(|(axis, rate)| {
+                let along = |lane: usize| {
+                    let (x, y) = quads().pixels[lane];
+                    f32::from(u8::try_from([x, y][axis]).expect("small")) * rate
+                };
+                (core::array::from_fn(along), [0; N])
+            })
+            .collect(),
+        ..quads()
+    };
+    let orders = (0..256usize).map(|at| [at & 3, at >> 2 & 3, at >> 4 & 3, at >> 6]);
+    for order in orders.filter(|order| (0..4).all(|at| order.contains(&at))) {
+        let text = sloped(order);
+        let source = order.map(|at| [0.25, 0.5, 0.0, 0.75][at]);
+        for (normalised, channels) in [(false, 3), (false, 4), (true, 4)] {
+            let own = own(Blend::OVER, normalised, channels);
+            for multisample in [false, true] {
+                let setting = pipeline([Some(Pixel::Blended(own)), None, None, None], multisample);
+                let program = compiled(&text, &setting);
+                let shaded = run(&program, &batch, |_, pixel, sample| {
+                    Some(held(normalised, pixel, sample.unwrap_or(0).into()))
+                });
+                for lane in 0..N {
+                    let left = halves(&shaded, (0, normalised), lane);
+                    for (sample, left) in (0u32..).zip(left) {
+                        let under = held(normalised, batch.pixels[lane], sample);
+                        assert_eq!(left, expected(own, source, under), "{order:?} {own:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Threads sharing a pixel wait on one another from the first read of it, so
 /// what needs no colour held lies before that: a premultiplied blend holds its
 /// pixel for its unpacking, products, sums and packing alone.
@@ -439,11 +506,7 @@ fn a_blend_holds_its_pixels_for_no_more_than_it_must() {
     };
     let first = program.code.iter().position(reads).expect("a read");
     let held = program.code.len() - first;
-    assert!(
-        held <= 13,
-        "{}",
-        listing(&program, program.code.len(), held)
-    );
+    assert!(held <= 9, "{}", listing(&program, program.code.len(), held));
     assert!(!program
         .uniforms
         .iter()

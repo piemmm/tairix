@@ -548,6 +548,15 @@ the same way: frames established afresh on every announcement that names an
 output, and its screen rebuilt in place for a new mode, keeping the account
 chosen and anything typed.
 
+A present the display's device does not answer in time is refused
+`DeviceOffline`, or `Busy` where it has answered what it was late with before
+and is only behind, and moves nothing: the frame stays owed and is asked for
+again. A machine that was stopped, or whose host was short of time, so loses
+nobody's work. The desktop session records that the device does not answer
+(`DISPLAY_SILENT`, event 20060) and that it answers again (`DISPLAY_ANSWERED`,
+20061), and ends only once it has asked for ten seconds and had no answer at all;
+the login screen asks for as long as it takes.
+
 ## The display surface follows the live lease (Stage D8)
 
 A seat's lease decides *two* things, not one: where the seat's input goes

@@ -12,6 +12,8 @@ so it is the same on every target.
 
 - `noise2`, `noise3`: Perlin's improved gradient noise over the plane and in
   three dimensions, nought on every lattice point.
+- `noise2_tiled`, `cells2_tiled`: the plane's gradient and cellular noise over
+  a lattice that comes round again, so a square of it tiles without a seam.
 - `fbm2`, `fbm2_resolved`: octave sums over the plane, each octave turned so
   no lattice lines up with the next; resolved, an octave finer than its
   footprint can hold settles to its mean rather than aliasing.
@@ -30,7 +32,8 @@ so it is the same on every target.
 
 `cargo test -p tairix-noise`: the lattice cell is the floor; gradient noise
 is nought on the lattice, bounded, smooth, continuous across every lattice
-wall and differs under its seed; octave sums stay in range and a resolved sum
+wall and differs under its seed; tiled, it comes round where it is said to
+and is the untiled noise before then; octave sums stay in range and a resolved sum
 keeps only the octaves its footprint holds; cellular noise finds what a
 search of the cells about a place finds, a sparse search among kept features
 only those; smoothstep runs between its edges.

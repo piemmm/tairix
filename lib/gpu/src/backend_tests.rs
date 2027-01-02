@@ -63,6 +63,7 @@ impl Backend for Test {
     type Pool = NoPool;
 
     const WATCHED: bool = false;
+    const IN_TURN: bool = false;
 
     fn overhead(_: u64) -> u64 {
         crate::model::shared_bytes::<Bytes>()

@@ -547,9 +547,9 @@ tairix-test-settings-qemu-aarch64 = { path = "../../tests/integration/settings_q
 tairix-test-netmap-qemu-aarch64 = { path = "../../tests/integration/netmap_qemu_aarch64", version = "=0.0.0" }
 tairix-test-riscos-qemu-aarch64 = { path = "../../tests/integration/riscos_qemu_aarch64", version = "=0.0.0" }
 tairix-test-openmicro-qemu-aarch64 = { path = "../../tests/integration/openmicro_qemu_aarch64", version = "=0.0.0" }
-# The WinterSun client vertical's shared contract: the line typed at the shell
-# and the bundles its guest latches, so the script and the PASS gate read one
-# definition.
+# The demo's and the game's: the line typed at the shell and the bundles each
+# guest latches, so the script and the PASS gate read one definition.
+tairix-test-daymark-qemu-aarch64 = { path = "../../tests/integration/daymark_qemu_aarch64", version = "=0.0.0" }
 tairix-test-wintersun-client-qemu-aarch64 = { path = "../../tests/integration/wintersun_client_qemu_aarch64", version = "=0.0.0" }
 tairix-test-gpucheck-present-qemu-aarch64 = { path = "../../tests/integration/gpucheck_present_qemu_aarch64", version = "=0.0.0" }
 # The Cinder vertical's shared contract: the bundle its guest latches the
@@ -620,12 +620,15 @@ tairix-wintersun-figure = { path = "../../userland/games/wintersun/figure", vers
 # `Run` draws it with, so the comparison is against the game rather than a
 # copy of it. Taken without its `run` feature: the host needs the library,
 # not the freestanding program.
-tairix-wintersun-app = { path = "../../userland/games/wintersun/app", version = "=0.0.0", default-features = false }
+tairix-wintersun-app = { path = "../../userland/games/wintersun/app", version = "=0.0.0", default-features = false, features = ["gpu"] }
 # The `gpucheck --present` vertical holds the screen to the scene drawn here
 # on the software device by the command's own library. Taken without its
 # `program` feature: the host needs the library, not the freestanding program.
 tairix-gpucheck = { path = "../../userland/apps/gpucheck", version = "=0.0.0", default-features = false }
 tairix-gpu = { path = "../../lib/gpu", version = "=0.0.0" }
+# The Daymark vertical holds its photographs to the moment as the demo's own engine
+# draws it here; and its shaders and surfaces are held to what makes them.
+tairix-daymark = { path = "../../userland/apps/daymark", version = "=0.0.0" }
 # The Cinder vertical lays the pen out and sizes his surface by the app's own
 # rules, so the button it clicks is where the pen draws it.
 tairix-cinder = { path = "../../userland/apps/cinder", version = "=0.0.0" }

@@ -231,7 +231,7 @@ plan's ledger. A `blocked` row names its blocker.
 
 | Id | Item | Status |
 |---|---|---|
-| WINTERSUN | The WinterSun RPG (`plans/WINTERSUN.md`) | in progress |
+| WINTERSUN | The WinterSun RPG (`plans/WINTERSUN.md`) | stopped: it may be removed |
 | FIGURE | Figure rigs, meshes and motion (`plans/FIGURE.md`) | done |
 
 ### Engineering
@@ -307,7 +307,11 @@ the volume probe and TAIRiX Bridge's FileCore and RamFS share,
 `lib/mix` (the one SplitMix64 and lowbias32 integer finalisers, which seeded
 draws, load slots and the land generator's and ray tracer's lattices key by),
 `lib/noise` (the one gradient noise, octave-summed, ridged and cellular, which
-the land generator and the ray tracer draw from),
+the land generator, the ray tracer and Daymark draw from),
+`lib/flowgraph` (the one dominator tree of a control-flow graph, which the SPIR-V
+validator, the V3D's shader compiler and the code generator's checker ask),
+`lib/fourier` (the one discrete Fourier transform, which the ray tracer solves its
+streams' surface by, Daymark each frame's sea and the sound codecs every block),
 `lib/buildcfg` (the one build-script definition of the `freestanding` cfg a
 program crate compiles under on a bare-metal target; `std`, as it runs only
 in build scripts),
@@ -412,11 +416,12 @@ README requires this file to name them:
 | `cnum` | `seq`, `printf`, `sleep`, `tail`, `lib/svg`, `lib/image` |
 | `conf` | `lib/sysconfig`, `lib/netconfig`, `lib/enrolment`, `lib/users`, `lib/fontface`, `lib/proglib`, `lib/syntax`, `userland/system/init`, `tools/signkeys` (`setting_line`); `configure`, Settings (`ValueShape`) |
 | `count`, `tailwindow` | `head`, `tail`; `count` also the QEMU verticals reading a figure from a guest's log |
-| `defer` | `lib/rt` (`work::Worker`, over either desk, so every worker a program runs), `lib/browse` (the mount worker), `lib/window` (the document host's queue), the desktop session, the screen recorder, the file manager, Settings, Date & Time, Music, Paint, Draw, `netmap`, `smbfs`, WinterSun's client |
+| `defer` | `lib/rt` (`work::Worker`, over either desk, so every worker a program runs), `lib/browse` (the mount worker), `lib/window` (the document host's queue), the desktop session, the screen recorder, the file manager, Settings, Date & Time, Music, Paint, Draw, `netmap`, `smbfs`, WinterSun's client, Daymark |
 | `bitfield` | `lib/image`, TAIRiX Bridge |
 | `divisor` | `lib/audio`, `lib/image`, `tests/fuzzseed`, the PC emulator, TAIRiX Bridge |
+| `earth` | `lib/raytrace`, Daymark |
 | `endian` | `lib/drawing`, `lib/image`, TAIRiX Bridge |
-| `fallible` | `lib/audio`, `lib/bezier`, `lib/browse`, `lib/bytedev`, `lib/countryside`, `lib/discovery`, `lib/drawing`, `lib/font`, `lib/fscopy`, `lib/fsprobe`, `lib/fsserve`, `lib/glob`, `lib/gpu`, `lib/icon`, `lib/image`, `lib/land`, `lib/raster`, `lib/raytrace`, `lib/resolver`, `lib/ribbon`, `lib/rt`, `lib/sandbox`, `lib/shaders`, `lib/sound`, `lib/spirv`, `lib/terrain`, `lib/users`, `lib/video`, `lib/writeback`, the kernel, the AmigaDOS, ARXFS, ext4, ISO 9660 and UDF drivers, the USB Audio driver, `userland/gui/wm`, the desktop session, the screen recorder, the greeter, `audiod`, `discoveryd`, `netstack`, `settingsd`, `smbfs`, `sysinfod`, `thermald`, `devmgr`, `elsh`, `blendcheck`, `cp`, `mv`, the file manager, TextEdit, `view`, Paint, Draw, WinterSun, the Bubble Universe, Life, ray tracer, Retro Games and Starfield screensavers |
+| `fallible` | `lib/audio`, `lib/bezier`, `lib/browse`, `lib/bytedev`, `lib/countryside`, `lib/discovery`, `lib/drawing`, `lib/font`, `lib/fourier`, `lib/fscopy`, `lib/fsprobe`, `lib/fsserve`, `lib/glob`, `lib/gpu`, `lib/icon`, `lib/image`, `lib/land`, `lib/procinfo`, `lib/raster`, `lib/raytrace`, `lib/resolver`, `lib/ribbon`, `lib/rt`, `lib/sandbox`, `lib/shaders`, `lib/sound`, `lib/spirv`, `lib/terrain`, `lib/users`, `lib/video`, `lib/writeback`, the kernel, the AmigaDOS, ARXFS, ext4, ISO 9660 and UDF drivers, the USB Audio driver, `userland/gui/wm`, the desktop session, the screen recorder, the greeter, `audiod`, `discoveryd`, `netstack`, `settingsd`, `smbfs`, `sysinfod`, `thermald`, `devmgr`, `elsh`, `blendcheck`, `cp`, Daymark, `mv`, the file manager, TextEdit, `view`, Paint, Draw, WinterSun, the Bubble Universe, Life, ray tracer, Retro Games and Starfield screensavers |
 | `flags` | `lib/gpu`, `lib/smb`, `lib/spirv` |
 | `getopt` | every command app that takes options (`cat`, `cp`, `df`, `du`, `head`, `ls`, `mount`, `ps`, `seq`, `tail`, `useradd`, `servicectl`, `sysinfo`, …), the desktop session's command line (`applib`), the file manager's |
 | `fmt` | `kernel/sec`, `kernel/ipc`, `kernel/syscall`, `kernel/core`, the kernel binary, the xHCI, USB HID, USB mass-storage, RAID, volume-manager and archive drivers, `lib/controls`, `lib/dmaengine`, `lib/fsprobe`, `lib/help`, `lib/obey`, `lib/sandbox`, `lib/sysconfig`, `devmgr`, `top`, `xtask`, the QEMU verticals, the PC emulator, TAIRiX Bridge |
@@ -424,7 +429,7 @@ README requires this file to name them:
 | `hexdump` | `fstree`, TextEdit |
 | `join` | `lib/procinfo`'s multi-valued readings, `netmap`'s host tooltip and evidence |
 | `lanes` | `lib/collections`, TextEdit |
-| `mathf` | `lib/audio`, `lib/bezier`, `lib/colour`, `lib/controls`, `lib/countryside`, `lib/cursor`, `lib/drawing`, `lib/fontface`, `lib/gpu`, `lib/icon`, `lib/image`, `lib/land`, `lib/noise`, `lib/raster`, `lib/raytrace`, `lib/ribbon`, `lib/scatter`, `lib/sound`, `lib/spirv`, `lib/svg`, `lib/terrain`, `cinder`, Paint, Draw, Patience, the PC emulator, WinterSun, the Bubble Universe, Retro Games and Starfield screensavers |
+| `mathf` | `lib/audio`, `lib/bezier`, `lib/colour`, `lib/controls`, `lib/countryside`, `lib/cursor`, `lib/drawing`, `lib/fontface`, `lib/fourier`, `lib/gpu`, `lib/icon`, `lib/image`, `lib/land`, `lib/noise`, `lib/raster`, `lib/raytrace`, `lib/ribbon`, `lib/scatter`, `lib/sound`, `lib/spirv`, `lib/svg`, `lib/terrain`, `cinder`, Daymark, Paint, Draw, Patience, the PC emulator, WinterSun, the Bubble Universe, Retro Games and Starfield screensavers |
 | `mode` | `chmod`, `mkdir`, `elsh`'s `umask` (`Mode`); `mkdir` (`SET_ID`) |
 | `output` | the command apps' engines (`cat`, `ls`, `ss`, `tail`, … — every one that writes through an injected stream), `lib/procinfo`'s line sink, and `lib/rt`'s standard streams, which also answer `at_terminal` for `head`, `tail`, `du`, `wc`, `readlink` and `stat`; `framed` for `lib/fscopy`, `fstree`, `play` and `unmount`; `Carried` for `cat`, `chmod`, `chown`, `cp`, `getcap`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `setcap` |
 | `quote` | `ls`, `printf`, `elsh`, `servicectl`, `edit`, `vim`, `man`, `fstree`, the file manager, `lib/fscopy`'s omission report, and every command app that names a file or other text from elsewhere in a message, a prompt, a `-v` report or its standard output (`cat`, `cp`, `du`, `head`, `mv`, `rm`, `stat`, `tail`, `wc`, …) |
@@ -435,7 +440,7 @@ README requires this file to name them:
 | `secret` | `lib/rt`'s elevation client, `elsh`'s `elevate`, `login`'s elevation broker, the greeter, the desktop session's elevation prompt, lock and clipboard, `lib/controls`' masked field, the Supervisor's control commands, `signkeys`, `mkimage`, `discoveryd`'s and `netstack`'s keys, `lib/netshare`'s and `smbfs`'s share requests, `lib/wlan`'s keys and handshakes, `lib/wlanchan`'s and `brcmfmac`'s served requests, `lib/wlanclient`'s and `wland`'s passphrases, the `wifi` command, the session's join window and Settings' Wi-Fi pane, `kernel/core`'s boot id, listed and cached names, syscall copies, file-watch records and kernel-thread stacks; the caches `lib/font`, `lib/raster`, the compositor and WinterSun erase (`wipe_with`); `lib/wlanclient`, Draw (`WipedBuf::copied`); `lib/rt`, `lib/netshare` (`secret_file_admissible`) |
 | `sentence` | `lib/window`, `lib/wlanclient`, the desktop session, the taskbar, Settings |
 | `size` | `du`, `df` (the GNU spelling); `lib/procinfo`, Settings, the desktop session (`format_binary`); TAIRiX Bridge's BASIC (`format_u128`) |
-| `space` | `lib/noise`, `lib/raytrace`, the Retro Games screensaver |
+| `space` | `lib/noise`, `lib/raytrace`, Daymark, the Retro Games screensaver |
 | `uuid` | `lib/net` (WS-Discovery message ids), `lib/path` (volume ids), TAIRiX Bridge (`OS_ConvertVariform`) |
 
 ## Stage 2 — Kernel core (architecture-neutral)

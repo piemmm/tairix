@@ -186,16 +186,24 @@ fn worked(
     (client, chain)
 }
 
-/// Take a frame of `chain`'s as drawn and being filled, as one is from its copy
-/// to the worker's answer: no worker runs here to be in the midst of it.
-fn filling(chain: &mut Swapchain<TestRegions>) {
+/// Take a frame of `chain`'s, queued at `queued_ns`, as drawn and being filled, as one is
+/// from its copy to the worker's answer: no worker runs here to be in the midst of it.
+fn filling_since(chain: &mut Swapchain<TestRegions>, queued_ns: u64) {
+    chain.count += 1;
     let drawn = Drawn {
+        number: chain.count,
         lent: false,
         index: chain.ring.after(chain.drawn.len()),
         damage: whole(),
         filled: false,
+        queued_ns,
     };
     assert!(chain.drawn.try_push(drawn).is_ok(), "no more under way");
+}
+
+/// [`filling_since`], whenever it was queued.
+fn filling(chain: &mut Swapchain<TestRegions>) {
+    filling_since(chain, 0);
 }
 
 /// A job for the worker that comes to nothing.
@@ -412,7 +420,7 @@ fn framed<R: RegionSource<Region: Attachable>>(
 /// What a fill came to.
 fn filled(done: &Done) -> Result<(), Error> {
     match done {
-        Done::Filled(filled) => *filled,
+        Done::Filled(filled) => filled.map(|_| ()),
         Done::Made(_) | Done::Taken(_) | Done::Settled => panic!("no fill"),
     }
 }
@@ -430,12 +438,12 @@ fn a_fill_reads_the_rows_a_frame_lacks_straight_from_the_image_into_the_frame() 
     let (device, context, queue) = gpu();
     let regions = Loopback::with_regions(&[]).regions();
     let (target, mut filler, mode) = framed((&device, &context), regions);
-    draw(&context, &queue, &target.image, &picture(9));
+    draw(&context, &queue, target.picture.image(), &picture(9));
     let (shape, on) = ((&target, &mode), (&*context, &queue, deadline()));
     let queued = |frame, staging| fill_job(shape, (frame, staging), on).expect("the copy queued");
     let mut middle = queued((1, (1, 3)), 1);
     // The next is drawn over the picture, and copied, before that is read.
-    draw(&context, &queue, &target.image, &picture(7));
+    draw(&context, &queue, target.picture.image(), &picture(7));
     let mut next = queued((2, (0, 4)), 0);
     assert_eq!(filled(&work(&mut filler, &mut middle)), Ok(()));
     let mut want = vec![0u8; REGION];
@@ -470,7 +478,7 @@ fn a_fill_lands_in_the_frame_itself_where_the_device_maps_it() {
     let (device, context, queue) = on(gpu.connect(APP, 1 << 20).expect("connected"));
     let (target, mut filler, mode) = framed((&device, &context), mapped_by(&gpu));
     let grant = newest(&gpu);
-    draw(&context, &queue, &target.image, &picture(9));
+    draw(&context, &queue, target.picture.image(), &picture(9));
     asked(&gpu);
     let on = (&*context, &queue, deadline());
     let mut middle = fill_job((&target, &mode), ((1, (1, 3)), 0), on).expect("queued");
@@ -500,7 +508,7 @@ fn a_copy_that_fails_leaves_the_frame_it_was_to_land_in_unfilled() {
     let (device, context, queue) = on(gpu.connect(APP, 1 << 20).expect("connected"));
     let (target, mut filler, mode) = framed((&device, &context), mapped_by(&gpu));
     let grant = newest(&gpu);
-    draw(&context, &queue, &target.image, &picture(9));
+    draw(&context, &queue, target.picture.image(), &picture(9));
     let on = (&*context, &queue, deadline());
     let rows = (0, mode.height_px);
     let mut whole = fill_job((&target, &mode), ((1, rows), 0), on).expect("queued");
@@ -560,6 +568,7 @@ fn fifo_draws_one_frame_behind_the_one_on_its_way_and_shows_each() {
     };
     assert!(!chain.event(&foreign), "another window's fate");
     assert!(chain.event(&fate(&chain, first, true)));
+    assert!(!chain.shows_newest(), "only the one before it");
     assert_eq!(
         chain.service(&mut client, false),
         Ok(true),
@@ -571,27 +580,155 @@ fn fifo_draws_one_frame_behind_the_one_on_its_way_and_shows_each() {
     };
     assert!(chain.event(&fate(&chain, serial, true)));
     assert!(chain.idle(), "every present finished");
-    assert_eq!(
-        chain.fate(),
-        Some(FrameFate {
-            serial,
-            at_ns: 5,
-            shown: true
-        })
+    assert!(chain.shows_newest());
+    assert!(
+        chain.event(&fate(&chain, serial, false)),
+        "its window's, so taken"
     );
-    let repeated = WindowEvent::FramePresented {
-        window_id: window,
-        serial,
-        at_ns: 9,
-        shown: false,
-    };
-    assert!(chain.event(&repeated), "its window's, so taken");
-    assert_eq!(
-        chain.fate().map(|fate| fate.at_ns),
-        Some(5),
+    assert!(
+        chain.shows_newest(),
         "a fate no newer than the newest leaves it"
     );
     assert!(chain.acquire(&mut client).is_some(), "on to the next frame");
+}
+
+/// The last frame drawn is told to be on screen once it is, and not for one before it that
+/// is: set aside or dropped on its way, it never was.
+#[test]
+fn the_newest_frame_is_told_to_be_shown_only_once_it_is() {
+    for dropped in [false, true] {
+        let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
+        let (device, context, queue) = gpu();
+        let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Fifo);
+        assert!(!chain.shows_newest(), "none was drawn");
+        assert!(!chain.unseen(), "nor is one missing");
+        for salt in [1, 2] {
+            let image = chain.acquire(&mut client).expect("two under way").image;
+            draw(&context, &queue, image, &picture(salt));
+            assert!(chain.present(&mut client, &queue, whole()).is_ok());
+        }
+        if dropped {
+            // As a frame whose present is refused, or one filled of memory taken back, is.
+            chain.discarded += super::dropped(&mut chain.drawn, 0);
+        }
+        loopback.borrow_mut().latch();
+        let first = latched(&loopback)[0];
+        assert!(chain.event(&fate(&chain, first, true)));
+        assert_eq!(chain.service(&mut client, false), Ok(!dropped));
+        assert!(!chain.shows_newest(), "the first alone is on screen");
+        assert_eq!(chain.unseen(), dropped, "the second is on its way yet");
+        if !dropped {
+            loopback.borrow_mut().latch();
+            let second = latched(&loopback)[1];
+            assert!(chain.event(&fate(&chain, second, false)));
+            assert!(chain.idle() && !chain.shows_newest(), "set aside");
+            assert!(chain.unseen());
+            let image = chain.acquire(&mut client).expect("drawn again").image;
+            draw(&context, &queue, image, &picture(3));
+            assert!(chain.present(&mut client, &queue, whole()).is_ok());
+            assert!(!chain.unseen(), "it may be yet");
+            loopback.borrow_mut().latch();
+            let third = latched(&loopback)[2];
+            assert!(chain.event(&fate(&chain, third, true)));
+            assert!(chain.shows_newest() && !chain.unseen());
+            chain.release();
+            assert!(!chain.shows_newest(), "its pixels are let go of");
+            assert!(!chain.unseen(), "and there are none to draw it again in");
+        }
+    }
+}
+
+/// Once a look for an image to draw in found none, another is worth taking only as what
+/// may have freed one comes: a frame's fate, the last present's answer, one filled, frames
+/// taken up, or the window asked for again.
+#[test]
+fn an_image_is_worth_looking_for_once_one_may_be_free() {
+    let regions = [
+        (FIRST_GRANT, REGION),
+        (FIRST_GRANT + 1, RESIZED),
+        (FIRST_GRANT + 2, RESIZED),
+    ];
+    let loopback = Loopback::with_regions(&regions);
+    let (device, context, queue) = gpu();
+    let (mut client, mut chain) = worked(&loopback, (&device, &context));
+    let window_id = chain.window();
+    assert!(chain.supplied(), "none was looked for");
+    assert!(chain.acquire(&mut client).is_some() && chain.supplied());
+    assert_eq!(chain.present(&mut client, &queue, whole()), Ok(false));
+    let none = |chain: &mut Swapchain<TestRegions>, client: &mut Client| {
+        assert!(chain.acquire(client).is_none());
+        assert!(!chain.supplied());
+        assert_eq!(chain.service(client, false), Ok(false));
+        assert!(!chain.supplied(), "nothing has come");
+    };
+    none(&mut chain, &mut client);
+    assert!(chain.worker.serve_one(), "the fill");
+    assert_eq!(chain.service(&mut client, true), Ok(true));
+    assert!(chain.supplied(), "a frame filled");
+
+    filling(&mut chain);
+    none(&mut chain, &mut client);
+    loopback.borrow_mut().latch();
+    let foreign = WindowEvent::FramesOffered {
+        window_id: window_id + 1,
+    };
+    assert!(!chain.event(&foreign) && !chain.supplied());
+    let redraw = WindowEvent::RedrawRequested { window_id };
+    assert!(!chain.event(&redraw) && !chain.supplied());
+    let presented = latched(&loopback)[0];
+    assert!(chain.event(&fate(&chain, presented, true)) && chain.supplied());
+
+    none(&mut chain, &mut client);
+    for (of, own) in [(window_id + 1, false), (window_id, true)] {
+        let returned = Answer::FrameReturned { window_id: of };
+        assert_eq!(chain.answered(&returned), own);
+        assert_eq!(chain.supplied(), own);
+    }
+
+    chain.resize((4, 3)).expect("a size");
+    none(&mut chain, &mut client);
+    while chain.worker.serve_one() {}
+    assert_eq!(chain.service(&mut client, true), Ok(false));
+    assert!(chain.supplied() && chain.acquire(&mut client).is_some());
+
+    chain.release();
+    none(&mut chain, &mut client);
+    chain.reattach();
+    assert!(chain.supplied(), "it is no longer hidden");
+}
+
+/// The frames a window is to have next are told of from when they are asked for to when it
+/// takes them up, one size at a time.
+#[test]
+fn the_frames_a_window_is_to_have_are_told_as_they_are_made() {
+    let bytes = |width: usize| width * 4 * 4 * FRAME_COUNT as usize;
+    let regions = [
+        (FIRST_GRANT, REGION),
+        (FIRST_GRANT + 1, bytes(5)),
+        (FIRST_GRANT + 2, bytes(7)),
+    ];
+    let loopback = Loopback::with_regions(&regions);
+    let (device, context, _) = gpu();
+    let (mut client, mut chain) = worked(&loopback, (&device, &context));
+    let coming = |chain: &Swapchain<TestRegions>| chain.coming().map(|mode| mode.width_px);
+    assert_eq!(coming(&chain), None);
+    for width in [5, 6, 7] {
+        chain.resize((width, 4)).expect("a size");
+        assert_eq!(chain.service(&mut client, false), Ok(false));
+        assert_eq!(coming(&chain), Some(5), "one at a time");
+    }
+    assert!(chain.worker.serve_one());
+    assert_eq!(coming(&chain), Some(5), "until they are taken up");
+    assert_eq!(chain.service(&mut client, true), Ok(false));
+    assert_eq!((chain.mode().width_px, coming(&chain)), (5, Some(7)));
+    while chain.worker.serve_one() {}
+    assert_eq!(chain.service(&mut client, true), Ok(false));
+    assert_eq!((chain.mode().width_px, coming(&chain)), (7, None));
+
+    chain.release();
+    chain.resize(SIZE).expect("a size");
+    assert!(chain.released());
+    assert_eq!(coming(&chain), None, "none are made for it hidden");
 }
 
 /// While a frame is being filled the next is drawn behind it only once the
@@ -715,8 +852,9 @@ fn a_release_drops_the_frame_drawn_behind_and_awaits_nothing() {
     assert_eq!(chain.service(&mut client, false), Ok(false));
     loopback.borrow_mut().latch();
     assert_eq!(latched(&loopback).len(), 1, "the second went to nobody");
-    let first = chain.fate().map_or(1, |fate| fate.serial + 1);
+    let first = latched(&loopback)[0];
     assert!(chain.event(&fate(&chain, first, true)));
+    assert!(!chain.shows_newest(), "its pixels are let go of");
     assert!(chain.idle());
 
     chain.reattach();
@@ -896,6 +1034,40 @@ fn a_swapchain_s_worker_goes_with_it() {
     assert_eq!(worker.submit(NOTHING).ok(), Some(false), "it is to come");
     drop(chain);
     assert_eq!(worker.submit(NOTHING).ok(), Some(true), "none will");
+}
+
+/// What the device took over a frame runs from when the frame was queued or, where the
+/// device was still at another then, from when that was done, whether or not that one was
+/// still wanted; and a frame it refused took no time.
+#[test]
+fn a_frame_s_time_runs_from_when_the_device_could_begin_it() {
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
+    let (device, context, _) = gpu();
+    let (_client, mut chain) = worked(&loopback, (&device, &context));
+    assert_eq!(chain.took_ns(), None);
+    filling_since(&mut chain, 100);
+    filling_since(&mut chain, 150);
+    assert_eq!(chain.filled(Ok(300)), Ok(()));
+    assert_eq!(chain.took_ns(), Some(200));
+    assert_eq!(chain.filled(Ok(420)), Ok(()));
+    assert_eq!(
+        chain.took_ns(),
+        Some(120),
+        "not begun until the last was done"
+    );
+    chain.drawn.clear();
+
+    chain.discarded = 1;
+    filling_since(&mut chain, 430);
+    assert_eq!(chain.filled(Ok(500)), Ok(()));
+    assert_eq!(chain.took_ns(), Some(120), "nobody's frame");
+    assert_eq!(chain.filled(Ok(520)), Ok(()));
+    assert_eq!(chain.took_ns(), Some(20), "but the device was at it");
+    chain.drawn.clear();
+
+    filling_since(&mut chain, 600);
+    assert_eq!(chain.filled(Err(Error::TimedOut)), Err(Error::TimedOut));
+    assert_eq!(chain.took_ns(), Some(20));
 }
 
 /// The frames of a new size are the worker's to make and the last its to let go,
@@ -1096,12 +1268,173 @@ fn a_size_the_device_refuses_leaves_the_window_as_it_was() {
         Err(Refused::Window(Errno::OutOfRange))
     );
 
+    // With none to go on with it has those of the size it last had, where they are to be had.
+    let regions = [(FIRST_GRANT, REGION), (FIRST_GRANT + 1, REGION)];
+    for had in [true, false] {
+        let loopback = Loopback::with_regions(&regions);
+        let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
+        chain.release();
+        let mut rest = Vec::new();
+        let mut size = if had { 0 } else { 1 << 26 };
+        while size > 0 {
+            let desc = AllocationDesc {
+                size,
+                memory_type: 0,
+            };
+            match context.allocate(&desc) {
+                Ok(memory) => rest.push(memory),
+                Err(_) => size /= 2,
+            }
+        }
+        chain.resize((1 << 13, 1 << 13)).expect("a size");
+        chain.reattach();
+        assert!(chain.service(&mut client, false).is_err());
+        assert_eq!(chain.service(&mut client, false), Ok(false), "told once");
+        assert_eq!(chain.acquire(&mut client).is_some(), had);
+        assert_eq!(chain.mode().width_px, SIZE.0);
+    }
+}
+
+/// What the session refused of `chain`'s window.
+fn refusal(chain: &Swapchain<TestRegions>, request: PostedRequest) -> crate::client::Refused {
+    crate::client::Refused {
+        window_id: chain.window(),
+        request,
+        errno: Errno::OutOfMemory,
+    }
+}
+
+/// Frames the session would not take up are none of its window's, which has those of the
+/// size the session kept made instead; and where that is the size they were of, only once
+/// it is asked to try again. Regression: it drew on in what the session had never mapped,
+/// and was blank for good.
+#[test]
+fn a_window_whose_frames_the_session_refused_has_others_made() {
+    let regions = [
+        (FIRST_GRANT, REGION),
+        (FIRST_GRANT + 1, RESIZED),
+        (FIRST_GRANT + 2, REGION),
+        (FIRST_GRANT + 3, REGION),
+        (FIRST_GRANT + 4, REGION),
+    ];
+    let loopback = Loopback::with_regions(&regions);
+    let refuses = |errno| loopback.borrow_mut().host.refuse_resize = errno;
+    let (device, context, queue) = gpu();
+    let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
+    let drawn = |chain: &mut Swapchain<TestRegions>, client: &mut Client, salt| {
+        assert!(chain.fresh());
+        let image = chain.acquire(client).expect("frames").image;
+        draw(&context, &queue, image, &picture(salt));
+        assert_eq!(chain.present(client, &queue, whole()), Ok(true));
+        assert!(!chain.fresh());
+    };
+    refuses(Some(Errno::OutOfMemory));
+    chain.resize((4, 3)).expect("a size");
+    assert_eq!(chain.service(&mut client, false), Ok(false));
+    assert_eq!(chain.mode().width_px, 4, "posted, and answered later");
+    let mut elsewhere = refusal(&chain, PostedRequest::Resize);
+    elsewhere.window_id += 1;
+    for other in [elsewhere, refusal(&chain, PostedRequest::Close)] {
+        assert!(!chain.refused(&other));
+        assert!(chain.has_frames());
+    }
+    assert!(chain.refused(&refusal(&chain, PostedRequest::Resize)));
+    assert!(!chain.has_frames() && chain.acquire(&mut client).is_none());
+    client.reap_posted();
+
+    refuses(None);
+    chain.resize(SIZE).expect("the size it kept");
+    assert_eq!(chain.service(&mut client, false), Ok(false));
+    assert_eq!(chain.mode().width_px, SIZE.0);
+    drawn(&mut chain, &mut client, 1);
+
+    refuses(Some(Errno::OutOfMemory));
     chain.release();
-    chain.resize((1 << 13, 1 << 13)).expect("a size");
     chain.reattach();
-    assert!(chain.service(&mut client, false).is_err());
-    assert_eq!(chain.service(&mut client, false), Ok(false), "told once");
-    assert!(chain.acquire(&mut client).is_none(), "it has none still");
+    assert_eq!(chain.service(&mut client, false), Ok(false));
+    assert!(chain.refused(&refusal(&chain, PostedRequest::Resize)));
+    client.reap_posted();
+    refuses(None);
+    chain.resize(SIZE).expect("the size it kept");
+    assert_eq!(chain.service(&mut client, false), Ok(false));
+    assert!(
+        !chain.has_frames(),
+        "the size just refused is not tried at once"
+    );
+    chain.reattach();
+    assert_eq!(chain.service(&mut client, false), Ok(false));
+    drawn(&mut chain, &mut client, 2);
+}
+
+/// A size whose frames the window was refused is had once it has others and is asked to have
+/// that again. Regression: it never was.
+#[test]
+fn a_size_refused_once_is_had_later() {
+    let regions = [
+        (FIRST_GRANT, REGION),
+        (FIRST_GRANT + 1, RESIZED),
+        (FIRST_GRANT + 2, REGION),
+        (FIRST_GRANT + 3, RESIZED),
+    ];
+    let loopback = Loopback::with_regions(&regions);
+    let refuses = |errno| loopback.borrow_mut().host.refuse_resize = errno;
+    let (device, context, _) = gpu();
+    let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
+    refuses(Some(Errno::OutOfMemory));
+    chain.resize((4, 3)).expect("a size");
+    assert_eq!(chain.service(&mut client, false), Ok(false));
+    assert!(chain.refused(&refusal(&chain, PostedRequest::Resize)));
+    client.reap_posted();
+    refuses(None);
+    for size in [SIZE, (4, 3)] {
+        chain.resize(size).expect("a size");
+        assert_eq!(chain.service(&mut client, false), Ok(false));
+        assert!(chain.has_frames(), "{size:?}");
+        assert_eq!(chain.mode().width_px, size.0);
+    }
+}
+
+/// A frame the session would not show has no fate to come: it is waited for no more, and
+/// told of as one nobody saw.
+#[test]
+fn a_frame_the_session_refused_is_waited_for_no_more() {
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
+    let (device, context, queue) = gpu();
+    let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Fifo);
+    for (salt, went) in [(1, true), (2, false)] {
+        let image = chain.acquire(&mut client).expect("two under way").image;
+        draw(&context, &queue, image, &picture(salt));
+        assert_eq!(chain.present(&mut client, &queue, whole()), Ok(went));
+    }
+    assert!(chain.acquire(&mut client).is_none());
+    assert!(chain.refused(&refusal(&chain, PostedRequest::Present)));
+    assert!(chain.supplied());
+    client.reap_posted();
+    assert_eq!(chain.service(&mut client, false), Ok(true), "the next goes");
+    assert!(chain.refused(&refusal(&chain, PostedRequest::Present)));
+    assert!(chain.idle() && chain.unseen());
+}
+
+/// A frame that is filled goes out in the turn that learns another size's frames are
+/// refused: nothing wakes the loop for it again.
+#[test]
+fn a_filled_frame_goes_whatever_else_is_refused() {
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
+    let (device, context, queue) = gpu();
+    let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Fifo);
+    for salt in [1, 2] {
+        let image = chain.acquire(&mut client).expect("two under way").image;
+        draw(&context, &queue, image, &picture(salt));
+        assert!(chain.present(&mut client, &queue, whole()).is_ok());
+    }
+    loopback.borrow_mut().latch();
+    let first = latched(&loopback)[0];
+    assert!(chain.event(&fate(&chain, first, true)));
+    chain.resize((1 << 13, 1 << 13)).expect("a size");
+    let refused = chain.service(&mut client, false);
+    assert!(matches!(refused, Err(Refused::Device(_))), "{refused:?}");
+    loopback.borrow_mut().latch();
+    assert_eq!(latched(&loopback).len(), 2, "the second went");
 }
 
 /// The session maps a window's frames before it is handed others, so a window
@@ -1125,10 +1458,14 @@ fn frames_made_wait_for_the_session_to_take_the_last() {
     for _ in 0..2 {
         assert_eq!(chain.service(&mut client, false), Ok(false));
         assert_eq!(chain.mode().width_px, 4);
+        assert_eq!(chain.coming().map(|mode| mode.width_px), Some(SIZE.0));
     }
+    // Taken up, they are a new image to look for, whatever the last look found.
+    chain.supplied = false;
     loopback.borrow_mut().serve_posted();
     assert_eq!(chain.service(&mut client, false), Ok(false));
     assert_eq!(chain.mode().width_px, SIZE.0);
+    assert!(chain.coming().is_none() && chain.supplied());
 }
 
 /// Whatever is asked of a swapchain, in whatever order its worker comes to it, the

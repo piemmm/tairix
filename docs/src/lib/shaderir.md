@@ -79,7 +79,8 @@ them, each value's register is virtual (`ir::Virtual`, from `ir::VIRTUAL` on),
 and the uniform words below `VIRTUAL` hold the constants, where they stay.
 `Inst::visit` and `Term::visit` walk every register an instruction or a
 terminator names, what is read before what is written, each told its words and
-whether it is written, so every back end reads the IR's operands through one
+whether it is written, and `Inst::names` the same of an instruction without
+changing it, so every back end reads what an instruction names through one
 definition.
 
 Every operation means what the SPIR-V instruction it was read from means, and
@@ -115,6 +116,30 @@ machine, the run or another context's work:
   (`tairix_spirv::TEXEL_OFFSETS`), which the validator holds a constant one
   to.
 
+An image operation also says what is asked of its result: which of its words
+anything reads (`Image::wanted`, which keeping a pipeline's outputs narrows), and
+whether every one it gives may be had as a half (`Image::halves`, where the module
+decorates the result `RelaxedPrecision`). A back end whose texture unit returns
+only some words, or two to a register, asks for no more.
+
+## Settling what the constants decide
+
+One module serves several pipelines, told apart by specialization constants: a
+shadow taken or not, a material's tile read or not. Once the constants are known
+`lower` settles what they decide, so no back end is given the rest:
+
+- a choice by a constant is a copy of what it chooses, and a product by one or a
+  sum with nought a copy of what it is of, each component by itself;
+- a branch or switch on a constant goes one way, what nothing then reaches is
+  dropped, and a loop nothing goes round any more is no loop;
+- blocks only ever run one after another are made one, a function's among its
+  caller's as well, which leaves a back end's scheduler the whole of them to order.
+
+A way gone may settle a value only it set, so this is gone over again until no
+way goes, and at most four times. What is known is known of a shader's first
+2<sup>20</sup> virtual words; what a constant decides past them is left to be
+decided as the shader runs.
+
 ## Keeping what a pipeline takes
 
 A pipeline often takes less than an entry point gives: a target with no
@@ -125,6 +150,11 @@ instruction, input and private word only they needed. Copies, and a lane's own
 memory through a constant pointer, carry what is live word for word, so one
 member of a structure kept keeps no other; an effect is kept whatever outputs
 are not; and the blocks and their branches stay as they were.
+
+What only moves words is cut to those that are live, a run of them at a time, and
+any other instruction kept is kept whole with every word it reads. So nothing
+that is kept reads a word nothing is left writing, which a back end that writes
+only what an image is asked for would have nothing to read.
 
 ## Bounds
 
@@ -172,9 +202,14 @@ phis one parallel move; and put the workgroup's id in the uniform class only
 where the back end's lanes hold one workgroup. Outputs kept keep only what
 they need: component by component, through a structure's one member, through
 every variable a value passes and round a loop that still turns as its count
-says, with every store a computed pointer may reach and every effect. The
-software device's tests and its `fuzz_shader` harness lower every module they
-run through it.
+says, with every store a computed pointer may reach and every effect; an image
+is told which of its words are read and where halves hold them. What a constant
+settles is settled and no more: the way it chooses is the only one left and one
+no constant chooses stays, a word written over is not known by what it held, only
+the components a constant chooses or does nothing to are copied, a switch goes to
+its case or its default, a loop keeps its place as blocks before it go, and
+blocks run only one after another are one. The software device's tests and its
+`fuzz_shader` harness lower every module they run through it.
 
 The crate carries no `unsafe`, keeps no state between calls and takes no lock,
 so neither the miri nor the loom oracle has anything of its own to look at.

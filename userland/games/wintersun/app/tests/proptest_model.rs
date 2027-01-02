@@ -28,15 +28,15 @@
 
 use proptest::prelude::*;
 use tairix_abi::input::{KeyInput, KeyValue, Modifiers, NamedKeyCode, PhysicalKey};
-use tairix_abi::window_ipc::WindowSizeState;
+use tairix_abi::window_ipc::{WindowEvent, WindowSizeState};
 use tairix_parallel::Reversed;
+use tairix_window::standing::Standing;
 use tairix_wintersun_app::budget::{FrameTimes, Governor, Pass, FRAME_NS};
 use tairix_wintersun_app::camera::{realm_bounds, Camera, Tilt, Zoom};
 use tairix_wintersun_app::input::Controls;
 use tairix_wintersun_app::pacing::{Pacer, MAX_CATCHUP_NS};
 use tairix_wintersun_app::quality::Ladder;
-use tairix_wintersun_app::shell::Shell;
-use tairix_wintersun_app::view::{Viewport, MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH};
+use tairix_wintersun_app::view::{Reach, Viewport, MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH};
 use tairix_wintersun_net::bounds::MAX_DIRECTION_MAGNITUDE_SQ;
 use tairix_wintersun_net::value::{Direction, WorldPoint};
 use tairix_wintersun_rules::clock::TickRate;
@@ -51,6 +51,9 @@ const BUDGET_BATCH_CASES: u32 = 192;
 
 /// Commands in one generated program.
 const PROGRAM_LEN: usize = 48;
+
+/// The client's window.
+const WINDOW: u64 = 1;
 
 /// The realm every case looks at.
 const SEED: u64 = 0x5749_4E43_4C49_454E;
@@ -70,8 +73,8 @@ enum Cmd {
     Key { code: u8, down: bool },
     /// The window gained or lost focus.
     Focus { focused: bool },
-    /// The seat came or went.
-    Seat { seated: bool },
+    /// The desktop showed the window, or stopped showing it.
+    Shown { shown: bool },
     /// The window was minimized.
     Minimize,
     /// A run of frames overran or came in comfortably, and the governor saw
@@ -113,7 +116,7 @@ fn params() -> RealmParams {
 /// The whole client state a program drives.
 struct Session {
     camera: Camera,
-    shell: Shell,
+    standing: Standing,
     controls: Controls,
     pacer: Pacer,
     governor: Governor,
@@ -129,10 +132,10 @@ impl Session {
                 Zoom::DEFAULT,
                 realm_bounds(params()),
             ),
-            shell: Shell::new(),
+            standing: Standing::new(),
             controls: Controls::new(),
             pacer: Pacer::new(TickRate::default_rate()),
-            governor: Governor::new(),
+            governor: Governor::default(),
             clock_ns: 0,
             params: params(),
         }
@@ -141,14 +144,22 @@ impl Session {
     /// The extent the camera is projected through, which is the window's
     /// when one is open and the baseline before that.
     fn extent(&self) -> (u32, u32) {
-        self.shell.extent().unwrap_or((1280, 720))
+        self.standing.extent().unwrap_or((1280, 720))
     }
 
     /// The deepest the ladder may go for the window and the zoom as they
     /// stand.
     fn floor(&self) -> Ladder {
         let (w, h) = self.extent();
-        Ladder::floor(w.max(1), h.max(1), self.camera.zoom())
+        let window = (w.max(1), h.max(1));
+        Ladder::floor(window, Reach::Capped, self.camera.zoom())
+    }
+
+    /// Take in what the compositor says of the window, as the client does.
+    fn hear(&mut self, event: &WindowEvent) {
+        if self.standing.hear(event).let_go {
+            self.controls.release_all();
+        }
     }
 
     fn run(&mut self, command: Cmd) -> Result<(), TestCaseError> {
@@ -170,8 +181,12 @@ impl Session {
                 height,
                 state,
             } => {
-                let state = STATES[usize::from(state) % STATES.len()];
-                self.shell.resized(width, height, state);
+                self.hear(&WindowEvent::Resized {
+                    window_id: WINDOW,
+                    width_px: width,
+                    height_px: height,
+                    state: STATES[usize::from(state) % STATES.len()],
+                });
             }
             Cmd::Key { code, down } => {
                 let key = KEYS[usize::from(code) % KEYS.len()];
@@ -190,15 +205,15 @@ impl Session {
                 };
                 self.controls.apply_key(&input);
             }
-            Cmd::Focus { focused } => {
-                if self.shell.focus(focused) {
-                    self.controls.release_all();
-                }
-            }
-            Cmd::Seat { seated } => {
-                self.shell.seat(seated);
-            }
-            Cmd::Minimize => self.shell.minimized(),
+            Cmd::Focus { focused } => self.hear(&WindowEvent::Focus {
+                window_id: WINDOW,
+                focused,
+            }),
+            Cmd::Shown { shown } => self.hear(&WindowEvent::Shown {
+                window_id: WINDOW,
+                shown,
+            }),
+            Cmd::Minimize => self.hear(&WindowEvent::Minimized { window_id: WINDOW }),
             Cmd::Frames { over, count } => {
                 let mut times = FrameTimes::new();
                 let cost = if over {
@@ -238,7 +253,7 @@ impl Session {
         }
         // What the client does with its clock after every wake, and before
         // every frame it draws.
-        if self.shell.running() {
+        if self.standing.on_show() {
             if self.pacer.paused() {
                 self.pacer.resume(self.clock_ns);
             }
@@ -326,7 +341,7 @@ fn check(session: &Session) -> Result<(), TestCaseError> {
     );
 
     prop_assert_ne!(
-        session.shell.running(),
+        session.standing.on_show(),
         session.pacer.paused(),
         "the clock disagreed with whether anyone can see the window"
     );
@@ -350,7 +365,7 @@ fn command() -> impl Strategy<Value = Cmd> {
         }),
         (any::<u8>(), any::<bool>()).prop_map(|(code, down)| Cmd::Key { code, down }),
         any::<bool>().prop_map(|focused| Cmd::Focus { focused }),
-        any::<bool>().prop_map(|seated| Cmd::Seat { seated }),
+        any::<bool>().prop_map(|shown| Cmd::Shown { shown }),
         Just(Cmd::Minimize),
         (any::<bool>(), 1u8..=240).prop_map(|(over, count)| Cmd::Frames { over, count }),
         (0u64..5_000_000_000).prop_map(|delta_ns| Cmd::Tick { delta_ns }),

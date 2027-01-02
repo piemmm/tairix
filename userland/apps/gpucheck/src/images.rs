@@ -444,26 +444,9 @@ pub(crate) fn words_buffer(
     uint: Id,
     binding: u32,
 ) -> Result<(Id, Id), BuildError> {
-    let words = b.runtime_array(uint)?;
-    b.decorate(words, Decoration::ARRAY_STRIDE, &[4])?;
-    let block = b.structure(&[words])?;
-    b.decorate(block, Decoration::BLOCK, &[])?;
-    b.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
-    let block_ptr = b.pointer(StorageClass::STORAGE_BUFFER, block)?;
-    let variable = b.variable(block_ptr, StorageClass::STORAGE_BUFFER)?;
-    b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;
-    b.decorate(variable, Decoration::BINDING, &[binding])?;
+    let variable = b.buffer((uint, 4), (binding, true))?;
     let word = b.pointer(StorageClass::STORAGE_BUFFER, uint)?;
     Ok((variable, word))
-}
-
-/// A uniform-constant variable of `ty` at set 0, `binding`.
-pub(crate) fn resource(b: &mut Builder, ty: Id, binding: u32) -> Result<Id, BuildError> {
-    let pointer = b.pointer(StorageClass::UNIFORM_CONSTANT, ty)?;
-    let variable = b.variable(pointer, StorageClass::UNIFORM_CONSTANT)?;
-    b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;
-    b.decorate(variable, Decoration::BINDING, &[binding])?;
-    Ok(variable)
 }
 
 /// The type of a single-sampled image of `texel`s, of `dim`, a depth image
@@ -556,12 +539,12 @@ fn declared(b: &mut Builder) -> Result<Kit, BuildError> {
         v3uint,
         v4uint,
         global,
-        fetched: (fetched_t, resource(b, fetched_t, 0)?),
-        stored: (stored_t, resource(b, stored_t, 1)?),
-        surface: (surface_t, resource(b, surface_t, 2)?),
-        combined: (sampled.combined, resource(b, sampled.combined, 3)?),
-        depth: (sampled.depth, resource(b, sampled.depth, 4)?),
-        comparing: (sampled.comparing, resource(b, sampled.comparing, 5)?),
+        fetched: (fetched_t, b.resource(fetched_t, 0)?),
+        stored: (stored_t, b.resource(stored_t, 1)?),
+        surface: (surface_t, b.resource(surface_t, 2)?),
+        combined: (sampled.combined, b.resource(sampled.combined, 3)?),
+        depth: (sampled.depth, b.resource(sampled.depth, 4)?),
+        comparing: (sampled.comparing, b.resource(sampled.comparing, 5)?),
         depth_sampled: sampled.depth_sampled,
         out,
         word,

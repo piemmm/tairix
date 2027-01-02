@@ -980,11 +980,44 @@ impl DepthPlane {
         })
     }
 
+    /// Its reciprocal depth `x` pixels across from the surface's origin and `y`
+    /// down, in a [`Depth`]'s steps.
+    #[must_use]
+    pub fn over(&self, x: f64, y: f64) -> f64 {
+        self.origin + self.across * x + self.down * y
+    }
+
+    /// The mean of `planes`, everywhere.
+    #[must_use]
+    pub fn mean<const N: usize>(planes: [Self; N]) -> Self {
+        const { assert!(N > 0, "a mean of something") };
+        let (mut origin, mut across, mut down, mut count) = (0.0, 0.0, 0.0, 0.0);
+        for plane in planes {
+            origin += plane.origin;
+            across += plane.across;
+            down += plane.down;
+            count += 1.0;
+        }
+        Self {
+            origin: origin / count,
+            across: across / count,
+            down: down / count,
+        }
+    }
+
+    /// The plane `steps` of a [`Depth`]'s behind it everywhere.
+    #[must_use]
+    pub fn behind(self, steps: f64) -> Self {
+        Self {
+            origin: self.origin - steps,
+            ..self
+        }
+    }
+
     /// Its depth at pixel `(x, y)`'s centre.
     #[must_use]
     pub fn at(&self, x: u32, y: u32) -> Depth {
-        let (centre_x, centre_y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-        to_depth(self.origin + self.across * centre_x + self.down * centre_y)
+        to_depth(self.over(f64::from(x) + 0.5, f64::from(y) + 0.5))
     }
 }
 

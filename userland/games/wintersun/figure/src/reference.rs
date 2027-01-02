@@ -33,7 +33,6 @@
 //!
 //! [`plausible::figure`]: crate::plausible::figure
 
-use tairix_inline::ArrayVec;
 use tairix_raster::shape::Placed;
 use tairix_raster::Color;
 use tairix_rng::NonCryptoRng;
@@ -42,18 +41,17 @@ use tairix_wintersun_net::value::Facing;
 use crate::breath::Breath;
 use crate::clip::Clip;
 use crate::error::FigureError;
-use crate::frame::{Basis, Body, Lens};
+use crate::frame::{Body, Lens};
 use crate::humanoid;
 use crate::identity::{
     Build, EarForm, EyeShape, FaceShape, Features, HairStyle, HornForm, Identity, IdentityError,
     Palette, Setting, Spec, TailForm,
 };
-use crate::mesh::{self, Hoop, MAX_RINGS};
 use crate::motion::{self, Kind};
 use crate::plant::{Legs, Planted};
 use crate::plausible;
 use crate::pose::Pose;
-use crate::rig::{Frames, Part, Placement, Resolved, Rig, Stance};
+use crate::rig::{Frames, Placement, Resolved, Rig, Stance};
 use crate::shadow::{Contact, Footing, Light};
 use crate::species::Species;
 use crate::tint::Tints;
@@ -814,41 +812,6 @@ impl Reference {
             breath,
             clip.root_at(cell.phase()),
             |_| LEVEL,
-        )
-    }
-
-    /// Where `part`'s rings end up for `cell`, given the resolve `frames`
-    /// holds.
-    ///
-    /// One part at a time: a whole figure's rings are over ten kibibytes,
-    /// which is not a thing to put on a boot stack when the caller only ever
-    /// looks at one surface before moving on.
-    ///
-    /// # Errors
-    ///
-    /// [`FigureError::NoSuchJoint`] if the resolve did not cover the part's
-    /// joints, and whatever the carry refuses.
-    pub fn surfaces(
-        &self,
-        part: &Part,
-        frames: &Frames,
-    ) -> Result<ArrayVec<Hoop, MAX_RINGS>, FigureError> {
-        let own = frames.get(part.joint()).ok_or(FigureError::NoSuchJoint)?;
-        let end = match part.end() {
-            Some(joint) => Some(frames.get(joint).ok_or(FigureError::NoSuchJoint)?),
-            None => None,
-        };
-        let rest = part.end().map(|joint| {
-            let held = self.rig().joints()[joint.index()];
-            (held.at, Basis::of(held.orientation))
-        });
-        mesh::carry(
-            part.rings(),
-            part.stretch(),
-            part.at(),
-            (own.at, own.basis),
-            end.map(|frame| (frame.at, frame.basis)),
-            rest,
         )
     }
 

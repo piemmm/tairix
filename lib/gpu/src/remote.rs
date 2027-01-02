@@ -1,18 +1,19 @@
 //! A device a driver serves, as a client process reaches it: a [`Host`]
 //! whose every call is a `gpu-v1` request on the device's channel.
 //!
-//! Bytes go through the client's one region, which a request holds from
-//! writing them to reading its answer. Whatever is longer than the region —
-//! memory written or read, a command buffer — crosses in parts; a pass longer
-//! than the region crosses as its first draws and then the rest. A module
-//! crosses whole, so the region is what bounds one.
+//! Bytes go through the client's one region, a request holding the part of it they
+//! lie in from writing them to reading its answer ([`Parts`]). Whatever is longer
+//! than one request copies or carries — memory written, read or copied, a command
+//! buffer — crosses in pieces; a pass longer than that crosses as its first draws and
+//! then the rest. A module crosses whole, so the region is what bounds one.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::gpu::{
-    decode_reply, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_MAX_REPLY, GPU_MAX_REQUEST,
+    decode_reply, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_CLIENT_CALLS, GPU_COPY_MAX,
+    GPU_MAX_REPLY, GPU_MAX_REQUEST,
 };
 use tairix_abi::{Duration64, Errno, ShareTerms};
 use tairix_collections::Key;
@@ -31,6 +32,7 @@ use crate::model::{
     ContextKey, ImageKey, Imported, PipelineLayoutKey, RenderPipelineKey, Request, SamplerKey,
     ShaderModuleKey, TimelineKey, ViewKey,
 };
+use crate::parts::Parts;
 use crate::render::{put_render, RenderRequest};
 use crate::resource::MemoryRequirements;
 use crate::sampler::SamplerDesc;
@@ -48,10 +50,10 @@ pub(crate) trait Link: Send + Sync {
     fn call(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno>;
     /// The region's bytes.
     fn region_len(&self) -> usize;
-    /// Copy `data` into the region at `at`.
-    fn write_region(&self, at: usize, data: &[u8]);
-    /// Copy `out.len()` bytes at `at` out of the region.
-    fn read_region(&self, at: usize, out: &mut [u8]);
+    /// Copy `data` into the region at `at`, refused past its end.
+    fn write_region(&self, at: usize, data: &[u8]) -> Result<(), Error>;
+    /// Copy `out.len()` bytes at `at` out of the region, refused past its end.
+    fn read_region(&self, at: usize, out: &mut [u8]) -> Result<(), Error>;
     /// Grant the device's driver the shared region `region` names, on `terms`,
     /// answering the grant's handle.
     fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno>;
@@ -60,15 +62,18 @@ pub(crate) trait Link: Send + Sync {
 /// A served device's channel and the client's region.
 struct Channel {
     link: Box<dyn Link>,
-    /// Held by a request carrying bytes in the region, from writing them to
-    /// reading its answer.
-    region: Mutex<()>,
+    parts: Parts,
 }
 
 /// A served device, reached over its channel.
 pub(crate) struct Remote {
     channel: Channel,
     info: DeviceInfo,
+    /// A context's submission holds its place among these, by its slot, from its first
+    /// upload to its answer: the device gathers one at a time for a context, so two
+    /// threads' would else undo one another. Each holds the number of its next, which every
+    /// upload for that carries: what one refused on its way left is none of the next's.
+    submitting: [Mutex<u32>; GPU_CLIENT_CALLS],
 }
 
 /// A device's answer to a request, or why there was none.
@@ -105,43 +110,55 @@ impl Remote {
     ///
     /// # Errors
     ///
-    /// The channel's refusal: a caller without the capability the channel
-    /// demands is refused by the kernel before the device reads a byte.
+    /// [`Errno::LengthOutOfRange`] for a region without room for its parts, and
+    /// the channel's refusal: a caller without the capability the channel demands
+    /// is refused by the kernel before the device reads a byte.
     pub(crate) fn open(link: Box<dyn Link>, grant: u64) -> Result<Self, Errno> {
         let refusal = |fault: Fault| match fault {
             Fault::Channel(errno) => errno,
             Fault::Device(Error::OutOfMemory) => Errno::OutOfMemory,
             Fault::Device(_) => Errno::BadMagic,
         };
-        let channel = Channel {
-            link,
-            region: Mutex::new(()),
-        };
+        let parts = Parts::of(link.region_len()).ok_or(Errno::LengthOutOfRange)?;
+        let channel = Channel { link, parts };
         channel
             .exchange::<Empty>(GpuOp::Open, &ops::Open { grant })
             .map_err(refusal)?;
-        let info = {
-            let span = channel.whole_region().map_err(refusal)?;
-            let _held = channel.region.lock();
-            let ops::Written { len } = channel
-                .exchange(GpuOp::Info, &ops::Spanned { span })
-                .map_err(refusal)?;
-            let len = usize::try_from(len).map_err(|_| Errno::BadMagic)?;
-            if len > channel.link.region_len() {
-                return Err(Errno::BadMagic);
+        match channel.learn() {
+            Ok(info) => Ok(Self {
+                channel,
+                info,
+                submitting: [const { Mutex::new(0) }; GPU_CLIENT_CALLS],
+            }),
+            Err(fault) => {
+                channel.close();
+                Err(refusal(fault))
             }
-            let mut bytes = tairix_util::fallible::zeroed(len).ok_or(Errno::OutOfMemory)?;
-            channel.link.read_region(0, &mut bytes);
-            let mut reader = Reader::new(&bytes);
-            let info = take_info(&mut reader).map_err(|_| Errno::BadMagic)?;
-            reader.finish().map_err(|_| Errno::BadMagic)?;
-            info
-        };
-        Ok(Self { channel, info })
+        }
     }
 }
 
 impl Channel {
+    /// What the device opened is.
+    fn learn(&self) -> Result<DeviceInfo, Fault> {
+        let part = self.parts.take(self.parts.piece())?;
+        let ops::Written { len } = self.exchange(GpuOp::Info, &ops::Spanned { span: part.span })?;
+        if len > part.span.len {
+            return Err(Fault::Channel(Errno::BadMagic));
+        }
+        let mut bytes = tairix_util::fallible::zeroed(len as usize).ok_or(Error::OutOfMemory)?;
+        self.link.read_region(part.at(), &mut bytes)?;
+        let mut reader = Reader::new(&bytes);
+        let info = take_info(&mut reader)?;
+        reader.finish()?;
+        Ok(info)
+    }
+
+    /// Close the device, which lets go of all this process holds in it.
+    fn close(&self) {
+        let _ = self.call::<Empty>(GpuOp::Close, &Empty);
+    }
+
     /// Grant the device's driver the shared region `region` names, on `terms`:
     /// memory only this process reaches cannot be mapped by another's.
     fn grant(&self, region: Option<u64>, terms: ShareTerms) -> Result<u64, Error> {
@@ -150,12 +167,6 @@ impl Channel {
             Errno::OutOfMemory => Error::OutOfMemory,
             _ => Error::Stale,
         })
-    }
-
-    fn whole_region(&self) -> Result<RegionSpan, Fault> {
-        let len =
-            u32::try_from(self.link.region_len()).map_err(|_| Fault::Channel(Errno::BadMagic))?;
-        Ok(RegionSpan { offset: 0, len })
     }
 
     /// Send `op` with `body`, reading its reply's body as `T`.
@@ -204,21 +215,17 @@ impl Channel {
         self.exchange(op, body).map_err(Fault::error)
     }
 
-    /// `bytes` written into the region, then `op` sent with the body `body`
-    /// makes of their span, under one hold of the region.
+    /// `bytes` written into a part of the region, then `op` sent with the body
+    /// `body` makes of their span.
     fn call_with<T: Wire, B: Wire>(
         &self,
         op: GpuOp,
         bytes: &[u8],
         body: impl FnOnce(RegionSpan) -> B,
     ) -> Result<T, Error> {
-        let len = u32::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
-        if bytes.len() > self.link.region_len() {
-            return Err(Error::TooLarge);
-        }
-        let _held = self.region.lock();
-        self.link.write_region(0, bytes);
-        self.call(op, &body(RegionSpan { offset: 0, len }))
+        let part = self.parts.take(bytes.len())?;
+        self.link.write_region(part.at(), bytes)?;
+        self.call(op, &body(part.span))
     }
 
     /// The bytes `write` encodes, written into the region for `op`.
@@ -233,11 +240,47 @@ impl Channel {
         self.call_with(op, &bytes, body)
     }
 
-    /// Upload `commands`, a command buffer, in region-sized parts.
-    fn upload(&self, context: ContextId, commands: &[Command]) -> Result<(), Error> {
+    /// Upload `request`'s command buffers and send the submission `numbered` so that takes
+    /// them up: how the device answers, and the rest of its answer.
+    fn submit<'r>(
+        &self,
+        numbered: (ContextId, u32),
+        request: &Request<'_>,
+        reply: &'r mut [u8; GPU_MAX_REPLY],
+    ) -> Result<(GpuStatus, &'r [u8]), Error> {
+        let mut points = Vec::new();
+        let writer = &mut Writer::new(&mut points);
+        let put = |writer: &mut Writer<'_>, &(timeline, value): &(TimelineKey, u64)| {
+            timeline.put(writer)?;
+            value.put(writer)
+        };
+        writer.list(request.waits, put)?;
+        writer.list(request.signals, put)?;
+        let queue = u32::try_from(request.queue).map_err(|_| Error::NoSuchQueue)?;
+        for buffer in request.buffers {
+            self.upload(numbered, buffer)?;
+        }
+        let part = self.parts.take(points.len())?;
+        self.link.write_region(part.at(), &points)?;
+        let (context, submission) = numbered;
+        let body = ops::Submit {
+            context,
+            submission,
+            queue,
+            deadline: Duration64::from_nanos(request.span),
+            span: part.span,
+        };
+        let reply = self
+            .send(GpuOp::Submit, &body, reply)
+            .map_err(Fault::error)?;
+        decode_reply(reply, GpuOp::Submit).map_err(|_| UNREACHABLE)
+    }
+
+    /// Upload `commands`, a command buffer, in pieces of as much as a request carries.
+    fn upload(&self, numbered: (ContextId, u32), commands: &[Command]) -> Result<(), Error> {
         let room = self
-            .link
-            .region_len()
+            .parts
+            .piece()
             .checked_sub(size_of::<u32>())
             .ok_or(Error::TooLarge)?;
         let mut chunk = Chunk::default();
@@ -245,14 +288,14 @@ impl Channel {
             let mut one = Vec::new();
             put_command(&mut Writer::new(&mut one), command)?;
             if !chunk.fits(&one, room) {
-                self.send_chunk(context, &mut chunk, false)?;
+                self.send_chunk(numbered, &mut chunk, false)?;
             }
             if chunk.fits(&one, room) {
                 chunk.push(&one)?;
                 continue;
             }
-            // Only a pass outgrows an empty region: it goes as its first
-            // draws, then the rest.
+            // Only a pass outgrows a request: it goes as its first draws, then
+            // the rest.
             let Command::Pass(pass) = command else {
                 return Err(Error::TooLarge);
             };
@@ -271,16 +314,21 @@ impl Channel {
                 })?;
                 chunk.push(&taken.1)?;
                 sent += taken.0;
-                self.send_chunk(context, &mut chunk, false)?;
+                self.send_chunk(numbered, &mut chunk, false)?;
                 if draws.is_empty() {
                     break;
                 }
             }
         }
-        self.send_chunk(context, &mut chunk, true)
+        self.send_chunk(numbered, &mut chunk, true)
     }
 
-    fn send_chunk(&self, context: ContextId, chunk: &mut Chunk, last: bool) -> Result<(), Error> {
+    fn send_chunk(
+        &self,
+        (context, submission): (ContextId, u32),
+        chunk: &mut Chunk,
+        last: bool,
+    ) -> Result<(), Error> {
         let mut bytes = Vec::new();
         bytes
             .try_reserve(size_of::<u32>() + chunk.bytes.len())
@@ -289,6 +337,7 @@ impl Channel {
         bytes.extend_from_slice(&chunk.bytes);
         let sent = self.call_with::<Empty, _>(GpuOp::Upload, &bytes, |span| ops::Upload {
             context,
+            submission,
             last,
             span,
         });
@@ -444,9 +493,8 @@ impl Host for Remote {
         offset: u64,
         data: &[u8],
     ) -> Result<(), Error> {
-        let part = self.channel.link.region_len();
         let mut at = offset;
-        for piece in data.chunks(part.max(1)) {
+        for piece in data.chunks(self.channel.parts.piece()) {
             self.channel
                 .call_with::<Empty, _>(GpuOp::Write, piece, |span| ops::HostAccess {
                     context: id(context),
@@ -468,21 +516,19 @@ impl Host for Remote {
         offset: u64,
         out: &mut [u8],
     ) -> Result<(), Error> {
-        let part = self.channel.link.region_len();
         let mut at = offset;
-        for piece in out.chunks_mut(part.max(1)) {
-            let len = u32::try_from(piece.len()).map_err(|_| Error::TooLarge)?;
-            let _held = self.channel.region.lock();
+        for piece in out.chunks_mut(self.channel.parts.piece()) {
+            let part = self.channel.parts.take(piece.len())?;
             self.channel.call::<Empty>(
                 GpuOp::Read,
                 &ops::HostAccess {
                     context: id(context),
                     allocation,
                     offset: at,
-                    span: RegionSpan { offset: 0, len },
+                    span: part.span,
                 },
             )?;
-            self.channel.link.read_region(0, piece);
+            self.channel.link.read_region(part.at(), piece)?;
             at = at
                 .checked_add(piece.len() as u64)
                 .ok_or(Error::OutOfRange)?;
@@ -540,18 +586,26 @@ impl Host for Remote {
         } else {
             GpuOp::WriteFrom
         };
-        self.channel.call::<Empty>(
-            op,
-            &ops::Transfer {
-                context: id(context),
-                allocation,
-                offset,
-                attachment,
-                at,
-                len,
-            },
-        )?;
-        Ok(())
+        let past = |from: u64, by: u64| from.checked_add(by).ok_or(Error::OutOfRange);
+        let mut copied = 0;
+        loop {
+            let piece = (len - copied).min(GPU_COPY_MAX as u64);
+            self.channel.call::<Empty>(
+                op,
+                &ops::Transfer {
+                    context: id(context),
+                    allocation,
+                    offset: past(offset, copied)?,
+                    attachment,
+                    at: past(at, copied)?,
+                    len: piece,
+                },
+            )?;
+            copied += piece;
+            if copied == len {
+                return Ok(());
+            }
+        }
     }
 
     fn export(&self, context: ContextKey, allocation: AllocationKey) -> Result<ExportId, Error> {
@@ -683,51 +737,32 @@ impl Host for Remote {
         context: ContextKey,
         request: &Request<'_>,
     ) -> Result<(TimelineKey, u64), SubmitError> {
+        let place = context.slot().index() % self.submitting.len();
+        let mut next = self.submitting[place].lock();
+        let submission = *next;
+        *next = submission.wrapping_add(1);
         let context = id(context);
-        for buffer in request.buffers {
-            if let Err(error) = self.channel.upload(context, buffer) {
-                let _ = self
-                    .channel
-                    .call::<Empty>(GpuOp::Discard, &ops::OfContext { context });
-                return Err(error.into());
-            }
-        }
-        let mut points = Vec::new();
-        let writer = &mut Writer::new(&mut points);
-        let put = |writer: &mut Writer<'_>, &(timeline, value): &(TimelineKey, u64)| {
-            timeline.put(writer)?;
-            value.put(writer)
-        };
-        writer.list(request.waits, put)?;
-        writer.list(request.signals, put)?;
-        let queue = u32::try_from(request.queue).map_err(|_| Error::NoSuchQueue)?;
-        let deadline = Duration64::from_nanos(request.span);
-        let len = u32::try_from(points.len()).map_err(|_| Error::TooLarge)?;
-        let _held = self.channel.region.lock();
-        self.channel.link.write_region(0, &points);
-        let body = ops::Submit {
-            context,
-            queue,
-            deadline,
-            span: RegionSpan { offset: 0, len },
-        };
         let mut reply = [0u8; GPU_MAX_REPLY];
-        let reply = self
+        let refused = match self
             .channel
-            .send(GpuOp::Submit, &body, &mut reply)
-            .map_err(Fault::error)?;
-        let (status, detail) = decode_reply(reply, GpuOp::Submit).map_err(|_| UNREACHABLE)?;
-        let mut reader = Reader::new(detail);
-        match status {
-            GpuStatus::Ok => {
-                let fence = ops::Fence::take(&mut reader).map_err(|_| UNREACHABLE)?;
-                Ok((fence.timeline, fence.value))
+            .submit((context, submission), request, &mut reply)
+        {
+            Ok((GpuStatus::Ok, detail)) => {
+                let fence = ops::Fence::take(&mut Reader::new(detail)).map_err(|_| UNREACHABLE)?;
+                return Ok((fence.timeline, fence.value));
             }
-            GpuStatus::Refused(errno) => Err(Fault::Channel(errno).error().into()),
-            GpuStatus::Device(code) => {
-                Err(take_submit_error(code, &mut reader).map_err(|_| UNREACHABLE)?)
+            Ok((GpuStatus::Device(code), detail)) => {
+                let refused = take_submit_error(code, &mut Reader::new(detail));
+                return Err(refused.map_err(|_| UNREACHABLE)?);
             }
-        }
+            Ok((GpuStatus::Refused(errno), _)) => Fault::Channel(errno).error(),
+            Err(error) => error,
+        };
+        // What it had uploaded is let go of now, where the device hears of it, and else by
+        // the next submission's first.
+        let discard = ops::OfContext { context };
+        let _ = self.channel.call::<Empty>(GpuOp::Discard, &discard);
+        Err(refused.into())
     }
 
     fn record_update(&self, _: ContextKey, bytes: Vec<u8>) -> Result<Arc<Recorded>, Error> {
@@ -940,6 +975,6 @@ impl Host for Remote {
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        let _ = self.channel.call::<Empty>(GpuOp::Close, &Empty);
+        self.channel.close();
     }
 }

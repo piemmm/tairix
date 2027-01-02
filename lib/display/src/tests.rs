@@ -215,6 +215,7 @@ struct MockDisplay {
     released: Vec<ReleaseSurface>,
     powered: Vec<DisplayPower>,
     power_refusal: Option<DriverError>,
+    present_refusal: Option<DriverError>,
     accel: Option<AccelCaps>,
     /// What its compositor answers when asked to lend frames: their stride, or a
     /// refusal; `None` for one that lends none.
@@ -258,6 +259,7 @@ impl MockDisplay {
             released: Vec::new(),
             powered: Vec::new(),
             power_refusal: None,
+            present_refusal: None,
             accel: None,
             lends: None,
             cursor: None,
@@ -360,6 +362,9 @@ impl Display for MockDisplay {
         let mode = self.output.ok_or(DriverError::Stale)?;
         DamageRect::validate_list(damage, &mode)?;
         self.buffer(id).ok_or(DriverError::NotFound)?;
+        if let Some(refusal) = self.present_refusal {
+            return Err(refusal);
+        }
         self.shown.push((id, damage.to_vec()));
         Ok(self.outcome())
     }
@@ -1504,6 +1509,10 @@ fn error_conversions_preserve_the_seat_busy_and_fault_vocabulary() {
     assert_eq!(driver_error_from_errno(Errno::Busy), DriverError::Busy);
     assert_eq!(driver_error_from_errno(Errno::Stale), DriverError::Stale);
     assert_eq!(
+        driver_error_from_errno(Errno::DeviceOffline),
+        DriverError::DeviceOffline
+    );
+    assert_eq!(
         driver_error_from_errno(Errno::NotSupported),
         DriverError::Unsupported
     );
@@ -1814,6 +1823,21 @@ fn damage_from_a_refused_present_is_still_owed_to_the_other_frames() {
         [0x77; 4],
         "the refused rectangle reached it"
     );
+}
+
+#[test]
+fn a_frame_the_device_did_not_answer_is_refused_as_that_and_may_be_sent_again() {
+    let (rig, mut remote) = remote(Rig::new());
+    rig.borrow_mut().display.present_refusal = Some(DriverError::DeviceOffline);
+    assert_eq!(
+        remote.present(&[7u8; FRAME_LEN], &[full()]),
+        Err(DriverError::DeviceOffline)
+    );
+    rig.borrow_mut().display.present_refusal = None;
+    remote
+        .present(&[7u8; FRAME_LEN], &[full()])
+        .expect("taken once it answers");
+    assert_eq!(rig.borrow().display.shown.len(), 1);
 }
 
 #[test]

@@ -1,18 +1,19 @@
 //! One frame: described once, then drawn.
 //!
-//! A frame is described from the scene — the meshes it draws, the tiles its
-//! grounds are read from, the figures standing in it, the camera and the
-//! sun — and the description is all the passes read. Drawing it runs the
-//! stages a GPU runs: the vertex stage and the scan conversion into the
-//! geometry buffer, the light composite over it, then the figures, each
-//! hidden wherever the ground stands nearer the eye.
+//! A frame is described from the scene — the meshes it draws, the grounds
+//! they are read from, the figures standing in it, the camera and the sun —
+//! and the description is all an engine reads. The software engine's
+//! ([`execute`]) runs the stages a GPU runs: the vertex stage and the scan
+//! conversion into the geometry buffer, the light composite over it, then the
+//! figures, each hidden wherever the ground stands nearer the eye. The GPU's
+//! ([`crate::gpu`]) draws the same description in one pass.
 //!
 //! # Ask, then paint
 //!
 //! Everything a band needs is resolved before any band starts: the meshes
-//! are built from ground already held, the material tiles are made resident
-//! by the one mutable pass over the cache, and every figure is posed and
-//! placed. The bands then only read, which is what lets them run on other
+//! are built from ground already held, every figure is posed and placed, and
+//! the material tiles are made resident by the one mutable pass over the
+//! cache. The bands then only read, which is what lets them run on other
 //! cores at all, and it is the same discipline that keeps a frame off the
 //! filesystem: a paint reads nothing it has to wait for.
 //!
@@ -25,6 +26,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_abi::time::MonotonicClock;
 use tairix_inline::bitset::BitSet256;
 use tairix_parallel::{for_each, JobRunner};
 use tairix_raster::surface::{RowBand, Surface};
@@ -43,23 +45,12 @@ use crate::budget::{FrameTimes, Pass};
 use crate::camera::{focal, Camera};
 use crate::error::ClientError;
 use crate::figures::{Cast, Framing, Stage};
-use crate::light::{Atmosphere, Sky, Sun};
+use crate::light::{Atmosphere, Sky, SkyRows, Sun};
 use crate::mesh::{MeshCache, MeshKey, Source, Surfaces, TerrainMesh};
 use crate::quality::Detail;
 use crate::raster::{self, Carried, Drawing, GBuffer};
 use crate::terrain::{chunk_box, distance_squared, stride_for, HeldGround, VIEW_RANGE};
 use crate::view::Viewport;
-
-/// Where the renderer reads the time from.
-///
-/// Injected because the crate is `no_std` and asks the kernel nothing,
-/// and because the per-pass measurement is the milestone's own exit
-/// criterion: a host test drives it with a clock it controls, and the
-/// real client passes the monotonic one.
-pub trait Clock {
-    /// Monotonic nanoseconds. Only differences are read.
-    fn now_ns(&self) -> u64;
-}
 
 /// A clock that never advances.
 ///
@@ -69,7 +60,7 @@ pub trait Clock {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Stopped;
 
-impl Clock for Stopped {
+impl MonotonicClock for Stopped {
     fn now_ns(&self) -> u64 {
         0
     }
@@ -103,19 +94,71 @@ pub struct Scene<'a> {
 /// chunk at a stride it already holds until its own is built.
 pub const MESH_BUILDS: usize = 8;
 
-/// One frame, described: everything its passes draw, and nothing they read
-/// besides.
+/// One frame, described: everything an engine draws, and nothing it reads
+/// besides but its grounds' tiles.
 pub struct Frame<'a> {
-    camera: Perspective,
-    size: (u32, u32),
+    pub(crate) camera: Perspective,
+    pub(crate) size: (u32, u32),
     rows: u32,
-    meshes: Vec<&'a TerrainMesh>,
+    pub(crate) meshes: Vec<&'a TerrainMesh>,
     /// Which edges of each mesh hang a skirt.
-    skirts: &'a [[bool; 4]],
-    materials: Materials<'a>,
-    atmosphere: &'a Atmosphere,
-    stage: &'a Stage,
+    pub(crate) skirts: &'a [[bool; 4]],
+    pub(crate) grounds: Grounds,
+    pub(crate) atmosphere: &'a Atmosphere,
+    pub(crate) stage: &'a Stage,
     times: FrameTimes,
+}
+
+/// The grounds a frame's meshes are read from, each from the finest level any
+/// pixel of them reads on.
+#[derive(Clone, Debug)]
+pub struct Grounds {
+    quality: material::Quality,
+    drawn: BitSet256,
+    finest: [u32; Ground::ALL.len()],
+}
+
+impl Grounds {
+    /// Those `meshes` draw at `quality`, seen through `camera`.
+    fn of(meshes: &[&TerrainMesh], camera: &Perspective, quality: material::Quality) -> Self {
+        let mut drawn = BitSet256::EMPTY;
+        let mut finest = [MIP_LEVELS; Ground::ALL.len()];
+        let spans = Spans::of(camera);
+        for mesh in meshes {
+            let footprint = spans.least(mesh.reach());
+            for ground in mesh.grounds() {
+                drawn.insert(u16::from(ground.id()));
+                let level = Mip::at(material::params(ground).grain_shift, footprint, 0).level();
+                let slot = &mut finest[usize::from(ground.id())];
+                *slot = (*slot).min(level);
+            }
+        }
+        Self {
+            quality,
+            drawn,
+            finest,
+        }
+    }
+
+    /// The quality their tiles are made at.
+    #[must_use]
+    pub const fn quality(&self) -> material::Quality {
+        self.quality
+    }
+
+    /// Each of them.
+    pub fn drawn(&self) -> impl Iterator<Item = Ground> + '_ {
+        self.drawn
+            .iter()
+            .filter_map(|id| Ground::ALL.get(usize::from(id)).copied())
+    }
+
+    /// The tiles `ground` is read from, the finest first.
+    pub fn tiles(&self, ground: Ground) -> impl Iterator<Item = TileKey> {
+        (self.finest[usize::from(ground.id())]..MIP_LEVELS)
+            .filter_map(Mip::new)
+            .map(move |mip| TileKey { ground, mip })
+    }
 }
 
 impl Frame<'_> {
@@ -130,16 +173,24 @@ impl Frame<'_> {
     pub fn meshes(&self) -> usize {
         self.meshes.len()
     }
+
+    /// What describing it cost.
+    #[must_use]
+    pub const fn times(&self) -> FrameTimes {
+        self.times
+    }
 }
 
-/// What a frame is drawn through: the geometry buffer, each mesh's carried
-/// vertices and each band's brush, held across frames so a frame drawn at
-/// the size of the last makes none of them again.
+/// What a frame is drawn through: the geometry buffer, the sky's rows, each
+/// mesh's carried vertices and each band's brush, held across frames so a frame
+/// drawn at the size of the last makes none of them again.
 #[derive(Debug, Default)]
 pub struct Scratch {
     buffer: GBuffer,
+    sky: SkyRows,
     carried: Vec<Carried>,
     brushes: Vec<Brush>,
+    refused_tiles: usize,
 }
 
 impl Scratch {
@@ -154,26 +205,33 @@ impl Scratch {
     pub const fn buffer(&self) -> &GBuffer {
         &self.buffer
     }
+
+    /// How many materials the last frame drew in a coarser tile or their
+    /// flat tone because the cache would not admit a tile.
+    #[must_use]
+    pub const fn refused_tiles(&self) -> usize {
+        self.refused_tiles
+    }
 }
 
-/// What describing a frame keeps between frames.
+/// What describes a client's frames, and what it keeps between them.
 #[derive(Debug, Default)]
-struct Describer {
+pub struct Describer {
     meshes: MeshCache,
     wanted: Vec<(u64, MeshKey)>,
     /// The meshes drawn, in coordinate order, and the skirts each hangs.
     drawn_keys: Vec<MeshKey>,
     skirts: Vec<[bool; 4]>,
     stage: Stage,
-    atmosphere: Option<Atmosphere>,
-    refused_tiles: usize,
+    atmosphere: Atmosphere,
     drawn: usize,
     /// Meshes the last frame wanted and drew at another stride or not at
     /// all, waiting to be built.
     missing: usize,
 }
 
-/// The reusable state one client's frames are described and drawn through.
+/// The reusable state one client's frames are described and drawn in software
+/// through.
 #[derive(Debug, Default)]
 pub struct Renderer {
     describer: Describer,
@@ -187,30 +245,10 @@ impl Renderer {
         Self::default()
     }
 
-    /// How many figures the last frame drew.
+    /// What describes its frames.
     #[must_use]
-    pub fn figures(&self) -> usize {
-        self.describer.stage.placed()
-    }
-
-    /// How many meshes the last frame drew.
-    #[must_use]
-    pub const fn drawn(&self) -> usize {
-        self.describer.drawn
-    }
-
-    /// Whether the last frame drew every mesh its view wanted, each at its
-    /// own stride.
-    #[must_use]
-    pub const fn complete(&self) -> bool {
-        self.describer.missing == 0
-    }
-
-    /// How many materials the last frame drew in a coarser tile or their
-    /// flat tone because the cache would not admit a tile.
-    #[must_use]
-    pub const fn refused_tiles(&self) -> usize {
-        self.describer.refused_tiles
+    pub const fn describer(&self) -> &Describer {
+        &self.describer
     }
 
     /// What the last frame was drawn through.
@@ -223,7 +261,7 @@ impl Renderer {
     ///
     /// # Errors
     ///
-    /// As [`Self::describe`] and [`execute`].
+    /// As [`Describer::describe`] and [`execute`].
     pub fn render(
         &mut self,
         target: &mut Surface,
@@ -231,12 +269,10 @@ impl Renderer {
         scene: &Scene<'_>,
         cache: &mut MaterialCache,
         runner: &dyn JobRunner,
-        clock: &dyn Clock,
+        clock: &dyn MonotonicClock,
     ) -> Result<FrameTimes, ClientError> {
-        let frame = self
-            .describer
-            .describe(view, scene, cache, runner, clock, MESH_BUILDS)?;
-        execute(&frame, &mut self.scratch, target, runner, clock)
+        let frame = self.describer.describe(view, scene, runner, clock)?;
+        execute(&frame, (&mut self.scratch, cache), target, runner, clock)
     }
 
     /// Build every mesh the view of `scene` wants at its own stride, then
@@ -245,8 +281,7 @@ impl Renderer {
     ///
     /// # Errors
     ///
-    /// As [`Self::render`], and [`ClientError::OutOfMemory`] where the
-    /// meshes do not all fit.
+    /// As [`Self::render`] and [`Describer::describe_whole`].
     pub fn render_whole(
         &mut self,
         target: &mut Surface,
@@ -254,14 +289,36 @@ impl Renderer {
         scene: &Scene<'_>,
         cache: &mut MaterialCache,
         runner: &dyn JobRunner,
-        clock: &dyn Clock,
+        clock: &dyn MonotonicClock,
     ) -> Result<FrameTimes, ClientError> {
-        self.describer
-            .describe(view, scene, cache, runner, clock, usize::MAX)?;
-        if !self.complete() {
-            return Err(ClientError::OutOfMemory);
-        }
-        self.render(target, view, scene, cache, runner, clock)
+        let frame = self.describer.describe_whole(view, scene, runner, clock)?;
+        execute(&frame, (&mut self.scratch, cache), target, runner, clock)
+    }
+}
+
+impl Describer {
+    /// Nothing built.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many figures the last frame draws.
+    #[must_use]
+    pub fn figures(&self) -> usize {
+        self.stage.placed()
+    }
+
+    /// How many meshes it draws.
+    #[must_use]
+    pub const fn drawn(&self) -> usize {
+        self.drawn
+    }
+
+    /// Whether it draws every mesh its view wanted, each at its own stride.
+    #[must_use]
+    pub const fn complete(&self) -> bool {
+        self.missing == 0
     }
 
     /// Describe one frame of `scene` as `view` sees it.
@@ -276,25 +333,36 @@ impl Renderer {
         &'r mut self,
         view: &Viewport,
         scene: &Scene<'r>,
-        cache: &'r mut MaterialCache,
         runner: &dyn JobRunner,
-        clock: &dyn Clock,
+        clock: &dyn MonotonicClock,
     ) -> Result<Frame<'r>, ClientError> {
-        self.describer
-            .describe(view, scene, cache, runner, clock, MESH_BUILDS)
+        self.described(view, scene, runner, clock, MESH_BUILDS)
     }
-}
 
-impl Describer {
-    /// Describe one frame of `scene` as `view` sees it, building up to
-    /// `builds` of the meshes it wants that are not built.
-    fn describe<'r>(
+    /// The same, once every mesh its view wants is built at its own stride.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::describe`], and [`ClientError::OutOfMemory`] where the
+    /// meshes do not all fit.
+    pub fn describe_whole<'r>(
         &'r mut self,
         view: &Viewport,
         scene: &Scene<'r>,
-        cache: &'r mut MaterialCache,
         runner: &dyn JobRunner,
-        clock: &dyn Clock,
+        clock: &dyn MonotonicClock,
+    ) -> Result<Frame<'r>, ClientError> {
+        self.described(view, scene, runner, clock, usize::MAX)
+    }
+
+    /// Describe one frame of `scene` as `view` sees it, building up to
+    /// `builds` of the meshes it wants that are not built.
+    fn described<'r>(
+        &'r mut self,
+        view: &Viewport,
+        scene: &Scene<'r>,
+        runner: &dyn JobRunner,
+        clock: &dyn MonotonicClock,
         builds: usize,
     ) -> Result<Frame<'r>, ClientError> {
         let mut times = FrameTimes::new();
@@ -307,7 +375,7 @@ impl Describer {
         let focal = focal(view);
 
         self.want(&camera, ground, focal, floor)?;
-        let (drawing, building) = self.gather(scene, clock, builds)?;
+        let (drawing, building) = self.gather(scene, runner, clock, builds)?;
         let meshes = drawn(
             &self.meshes,
             &drawing,
@@ -315,34 +383,20 @@ impl Describer {
             &mut self.skirts,
         )?;
         self.drawn = meshes.len();
-        let (materials, refused, ensuring) = resident_tiles(
-            &meshes,
-            camera.eye(),
-            focal,
-            scene.detail.ground,
-            cache,
-            clock,
-        );
-        self.refused_tiles = refused;
-        let resident = building.saturating_add(ensuring);
-        times.record_warm(resident);
+        let grounds = Grounds::of(&meshes, &camera, scene.detail.ground);
+        times.record_warm(building);
         times.record(
             Pass::Terrain,
             clock
                 .now_ns()
                 .saturating_sub(started)
-                .saturating_sub(resident),
+                .saturating_sub(building),
         );
 
         let lighting = clock.now_ns();
-        let (width, height) = view.render();
-        let atmosphere = &*self.atmosphere.insert(Atmosphere::new(
-            &scene.sun,
-            scene.sky,
-            &camera,
-            height,
-            scene.detail.shadows.lit(),
-        )?);
+        self.atmosphere
+            .fold(&scene.sun, scene.sky, &camera, scene.detail.shadows.lit())?;
+        let atmosphere = &self.atmosphere;
         times.record(Pass::Light, clock.now_ns().saturating_sub(lighting));
 
         let placing = clock.now_ns();
@@ -358,11 +412,11 @@ impl Describer {
 
         Ok(Frame {
             camera,
-            size: (width, height),
+            size: view.render(),
             rows: view.band_rows(runner),
             meshes,
             skirts: &self.skirts,
-            materials,
+            grounds,
             atmosphere,
             stage: &self.stage,
             times,
@@ -422,37 +476,48 @@ impl Describer {
 
 impl Describer {
     /// Take every mesh the view wants that is built, build up to `builds` of
-    /// those that are not, and stand a built stride in for the rest: the keys
-    /// drawn, nearest first, and the nanoseconds the builds took.
+    /// those that are not, one to a core, and stand a built stride in for the
+    /// rest: the keys drawn, nearest first, and the nanoseconds the builds took.
     fn gather(
         &mut self,
         scene: &Scene<'_>,
-        clock: &dyn Clock,
+        runner: &dyn JobRunner,
+        clock: &dyn MonotonicClock,
         builds: usize,
     ) -> Result<(Vec<MeshKey>, u64), ClientError> {
+        let started = clock.now_ns();
+        let mut building = Vec::new();
+        for &(_, key) in &self.wanted {
+            if building.len() == builds {
+                break;
+            }
+            if self.meshes.get(key).is_none() {
+                building
+                    .try_reserve(1)
+                    .map_err(|_| ClientError::OutOfMemory)?;
+                building.push((key, Ok(None)));
+            }
+        }
+        for_each(runner, &mut building, &|(key, built)| {
+            *built = build(scene.ground, *key, scene);
+        });
+        let spent = clock.now_ns().saturating_sub(started);
+
         self.meshes.begin();
+        for (_, built) in building {
+            if let Some(mesh) = built? {
+                self.meshes.adopt(mesh)?;
+            }
+        }
         let mut drawing = Vec::new();
         drawing
             .try_reserve(self.wanted.len())
             .map_err(|_| ClientError::OutOfMemory)?;
-        let mut builds = builds;
-        let mut building = 0u64;
         self.missing = 0;
         for &(_, key) in &self.wanted {
             if self.meshes.take(key) {
                 drawing.push(key);
                 continue;
-            }
-            if builds > 0 {
-                builds -= 1;
-                let started = clock.now_ns();
-                let built = build(scene.ground, key, scene)?;
-                building = building.saturating_add(clock.now_ns().saturating_sub(started));
-                if let Some(mesh) = built {
-                    self.meshes.adopt(mesh)?;
-                    drawing.push(key);
-                    continue;
-                }
             }
             self.missing += 1;
             if let Some(stand_in) = self.meshes.stand_in(key) {
@@ -460,7 +525,7 @@ impl Describer {
             }
         }
         self.meshes.end();
-        Ok((drawing, building))
+        Ok((drawing, spent))
     }
 }
 
@@ -494,67 +559,27 @@ fn drawn<'m>(
     Ok(held)
 }
 
-/// Make resident, at `quality`, every level of every ground `meshes` draw
-/// from the finest a pixel of the nearest of them reads on, seen from `eye`
-/// `focal` pixels a unit away: the materials the frame reads, how many grounds
-/// the cache would not hold whole, and the nanoseconds making them took.
-fn resident_tiles<'c>(
-    meshes: &[&TerrainMesh],
-    eye: [f64; 3],
-    focal: u32,
-    quality: material::Quality,
-    cache: &'c mut MaterialCache,
-    clock: &dyn Clock,
-) -> (Materials<'c>, usize, u64) {
-    let mut grounds = BitSet256::EMPTY;
-    let mut finest = [MIP_LEVELS; Ground::ALL.len()];
-    for mesh in meshes {
-        let nearest = nearest_squared(mesh, eye).isqrt();
-        let footprint = u32::try_from(nearest / u64::from(focal)).unwrap_or(u32::MAX);
-        for ground in mesh.grounds() {
-            grounds.insert(u16::from(ground.id()));
-            let level = Mip::at(material::params(ground).grain_shift, footprint, 0).level();
-            let slot = &mut finest[usize::from(ground.id())];
-            *slot = (*slot).min(level);
+/// Make resident in `cache` every tile `grounds` are read from: the materials a
+/// frame of them reads, and how many grounds the cache would not hold whole.
+fn resident<'c>(grounds: &Grounds, cache: &'c mut MaterialCache) -> (Materials<'c>, usize) {
+    let quality = grounds.quality();
+    for ground in grounds.drawn() {
+        for tile in grounds.tiles(ground) {
+            cache.ensure(quality, tile);
         }
     }
-    let wanted = || {
-        grounds
-            .iter()
-            .filter_map(|id| Ground::ALL.get(usize::from(id)).copied())
-    };
-    let levels =
-        |ground: Ground| (finest[usize::from(ground.id())]..MIP_LEVELS).filter_map(Mip::new);
-    let started = clock.now_ns();
-    for ground in wanted() {
-        for mip in levels(ground) {
-            cache.ensure(quality, TileKey { ground, mip });
-        }
-    }
-    let ensuring = clock.now_ns().saturating_sub(started);
     // Asked for, then counted: a tile the cache admitted can still have
     // given way to one asked for after it.
     let cache: &'c MaterialCache = cache;
-    let refused = wanted()
-        .filter(|ground| {
-            levels(*ground).any(|mip| {
-                cache
-                    .peek(
-                        quality,
-                        &TileKey {
-                            ground: *ground,
-                            mip,
-                        },
-                    )
-                    .is_none()
-            })
+    let refused = grounds
+        .drawn()
+        .filter(|&ground| {
+            grounds
+                .tiles(ground)
+                .any(|tile| cache.peek(quality, &tile).is_none())
         })
         .count();
-    (
-        Materials::resolve(cache, quality, wanted()),
-        refused,
-        ensuring,
-    )
+    (Materials::resolve(cache, quality, grounds.drawn()), refused)
 }
 
 /// Build the mesh `key` names from `ground`, or `None` where the ground it
@@ -609,30 +634,65 @@ fn box_squared(coord: ChunkCoord, eye: [f64; 3]) -> u64 {
     u64::try_from(distance_squared(coord, at)).unwrap_or(u64::MAX)
 }
 
-/// How far, squared, the eye at `eye` stands from the nearest point of
-/// `mesh`'s box.
-fn nearest_squared(mesh: &TerrainMesh, eye: [f64; 3]) -> u64 {
-    let (low, high) = mesh.reach();
-    let at = [
-        mathf::round_i32(eye[0]),
-        mathf::round_i32(eye[1]),
-        mathf::round_i32(eye[2]),
-    ];
-    let mut total = 0u64;
-    for axis in 0..3 {
-        let gap = (i64::from(low[axis]) - i64::from(at[axis]))
-            .max(i64::from(at[axis]) - i64::from(high[axis]))
-            .max(0)
-            .unsigned_abs();
-        total = total.saturating_add(gap.saturating_mul(gap));
-    }
-    total
+/// How little of the ground a pixel of a view spans.
+///
+/// One spans `z√z ∕ (focal·√h)` of a plane `h` from the eye, `z` into the view, so
+/// never less than `z√c ∕ focal`: the plane is no farther than the pixel's point on it,
+/// which lies no farther than `z ∕ c`, `c` the cosine of the view's widest angle.
+struct Spans {
+    eye: [f64; 3],
+    forward: [f64; 3],
+    widest: f64,
+    /// What a depth into the view is scaled by.
+    scale: f64,
 }
 
-/// Draw `frame` into `target` through `scratch`.
+/// The least of its span an engine may take a pixel's for: carrying its logarithm
+/// between a triangle's corners finds a quarter of an octave less than there is where one
+/// lies two and a half times as deep as another, and the eye stands clear of more.
+const READ_LESS: f64 = 0.84;
+
+#[allow(
+    clippy::float_arithmetic,
+    reason = "how much of the ground a pixel spans is a real, taken once a mesh"
+)]
+impl Spans {
+    fn of(camera: &Perspective) -> Self {
+        let (focal, (across, down)) = (camera.focal(), camera.centre());
+        let widest = focal / mathf::hypot(focal, mathf::hypot(across, down));
+        Self {
+            eye: camera.eye(),
+            forward: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                .map(|axis| camera.direction(axis)[2]),
+            widest,
+            scale: READ_LESS * mathf::sqrt(widest) / focal,
+        }
+    }
+
+    /// The least a pixel spans of anything in the box from `low` to `high`, in whole
+    /// sub-units.
+    fn least(&self, (low, high): ([i32; 3], [i32; 3])) -> u32 {
+        let (mut depth, mut apart) = (0.0, 0.0);
+        for axis in 0..3 {
+            let (low, high) = (f64::from(low[axis]), f64::from(high[axis]));
+            let (eye, forward) = (self.eye[axis], self.forward[axis]);
+            let nearest = if forward > 0.0 { low } else { high };
+            depth += (nearest - eye) * forward;
+            let gap = mathf::fmax(0.0, mathf::fmax(low - eye, eye - high));
+            apart += gap * gap;
+        }
+        let depth = mathf::fmax(depth, self.widest * mathf::sqrt(apart));
+        mathf::round_i32(mathf::floor(depth * self.scale))
+            .max(0)
+            .unsigned_abs()
+    }
+}
+
+/// Draw `frame` into `target` in software, through the scratch and the tiles of
+/// `held`.
 ///
-/// Reads nothing but the frame: drawing one description twice gives the same
-/// picture.
+/// Reads nothing but the frame and the tiles its grounds are made of: drawing
+/// one description twice gives the same picture.
 ///
 /// # Errors
 ///
@@ -641,10 +701,10 @@ fn nearest_squared(mesh: &TerrainMesh, eye: [f64; 3]) -> u64 {
 /// the frame needs does not fit.
 pub fn execute(
     frame: &Frame<'_>,
-    scratch: &mut Scratch,
+    (scratch, cache): (&mut Scratch, &mut MaterialCache),
     target: &mut Surface,
     runner: &dyn JobRunner,
-    clock: &dyn Clock,
+    clock: &dyn MonotonicClock,
 ) -> Result<FrameTimes, ClientError> {
     let (width, height) = frame.size;
     if !whole(target, width, height) {
@@ -652,7 +712,11 @@ pub fn execute(
     }
     let mut times = frame.times;
 
+    let warming = clock.now_ns();
+    let (materials, refused) = resident(&frame.grounds, cache);
+    scratch.refused_tiles = refused;
     let started = clock.now_ns();
+    times.record_warm(started.saturating_sub(warming));
     scratch.buffer.reset(width, height)?;
     let count = frame.meshes.len();
     if scratch.carried.len() < count {
@@ -700,17 +764,18 @@ pub fn execute(
     }
     let pass = raster::Pass {
         camera,
-        materials: &frame.materials,
+        materials: &materials,
     };
     raster::draw(&mut scratch.buffer, &drawings, &pass, frame.rows, runner)?;
     times.record(Pass::Terrain, clock.now_ns().saturating_sub(started));
 
     let lit = clock.now_ns();
     ensure_brushes(&mut scratch.brushes, height.div_ceil(frame.rows.max(1)))?;
-    let (buffer, brushes) = (&scratch.buffer, &mut scratch.brushes);
     let atmosphere = frame.atmosphere;
+    scratch.sky.fold(atmosphere.sky(), camera, height)?;
+    let (buffer, sky, brushes) = (&scratch.buffer, &scratch.sky, &mut scratch.brushes);
     dispatch(target, brushes, frame.rows, runner, &|band, _| {
-        atmosphere.composite(buffer, band);
+        atmosphere.composite(buffer, sky, band);
     })?;
     times.record(Pass::Light, clock.now_ns().saturating_sub(lit));
 

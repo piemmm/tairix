@@ -21,9 +21,9 @@ const RUN: usize = 256;
 /// The lanes of an exact case given the special values.
 const SPECIAL_LANES: usize = 64;
 
-/// SFU estimates of the reciprocal and its square root 2^-13 of their value
-/// out: as coarse as the refinement after them must absorb.
-const COARSE: u32 = 1 << 10;
+/// How many steps of a single the SFU's reciprocal and root may miss theirs by and what is
+/// made of them still lie within its bound.
+const COARSE: u32 = 1;
 
 const SPECIALS: [f32; 20] = [
     0.0,
@@ -55,6 +55,9 @@ enum Bound {
     Word,
     /// The same bits, every `NaN` alike.
     Exact,
+    /// The same number, nothing asked where an operand is a `NaN`: GLSL leaves open which
+    /// a minimum, a maximum or a clamp then answers.
+    Picked,
     /// Within this many ULPs.
     Ulps(u64),
     /// Vulkan's exponential: 3 + 2|x| ULPs of the truth, `x` the operand.
@@ -278,11 +281,11 @@ fn cases() -> Vec<Case> {
         exact("Round", ext("Round", "%a"), rounding),
         exact("RoundEven", ext("RoundEven", "%a"), rounding),
         exact("Fract", ext("Fract", "%a"), rounding),
-        exact("FMin", ext("FMin", "%a %b"), wide),
-        exact("FMax", ext("FMax", "%a %b"), wide),
+        special("FMin", ext("FMin", "%a %b"), wide, Bound::Picked),
+        special("FMax", ext("FMax", "%a %b"), wide, Bound::Picked),
         exact("NMin", ext("NMin", "%a %b"), wide),
         exact("NMax", ext("NMax", "%a %b"), wide),
-        exact("FClamp", ext("FClamp", "%a %b %c"), wide),
+        special("FClamp", ext("FClamp", "%a %b %c"), wide, Bound::Picked),
         exact("NClamp", ext("NClamp", "%a %b %c"), wide),
         exact("Step", ext("Step", "%a %b"), wide),
         word("IsNan", truth("%r = OpIsNan %bool %a"), wide),
@@ -540,11 +543,12 @@ fn ulps(a: u32, b: u32) -> u64 {
     ordered(a).abs_diff(ordered(b))
 }
 
-/// Whether `got` lies within `bound` of `want`, `x` and `y` the first two
-/// operands; a lane whose reference result is denormal is held to nothing.
+/// Whether `got` lies within `bound` of `want`, answered of `operands`; a lane whose
+/// reference result is denormal is held to nothing.
 #[expect(clippy::cast_possible_truncation, reason = "a small whole number")]
 #[expect(clippy::cast_sign_loss, reason = "a magnitude")]
-fn within(bound: Bound, got: u32, want: u32, [x, y]: [f32; 2]) -> bool {
+fn within(bound: Bound, got: u32, want: u32, operands: [f32; 3]) -> bool {
+    let [x, y, _] = operands;
     if let Bound::Word = bound {
         return got == want;
     }
@@ -563,6 +567,7 @@ fn within(bound: Bound, got: u32, want: u32, [x, y]: [f32; 2]) -> bool {
         {
             return true;
         }
+        Bound::Picked if operands.iter().any(|operand| operand.is_nan()) => return true,
         Bound::Root(_) if x.is_nan() || x < 0.0 => return true,
         Bound::Root(_) if x == 0.0 => return found == 0.0,
         Bound::Root(_) if x.is_infinite() => return found == f32::INFINITY,
@@ -576,6 +581,7 @@ fn within(bound: Bound, got: u32, want: u32, [x, y]: [f32; 2]) -> bool {
     let apart = (f64::from(found) - f64::from(sought)).abs();
     match bound {
         Bound::Word | Bound::Exact => got == want,
+        Bound::Picked => got == want || apart == 0.0,
         // 2.5 ULPs of the truth: 3 of the correctly rounded quotient.
         Bound::Quotient => ulps(got, want) <= 3,
         Bound::Ulps(n) | Bound::Root(n) | Bound::InverseRoot(n) => ulps(got, want) <= n,
@@ -661,8 +667,8 @@ fn misses(case: &Case, gpu: &SoftwareGpu, seed: u64) -> Vec<String> {
         };
         let got = ran_on(&program, &buffers, (&[], [GROUPS, 1, 1]), model);
         for lane in 0..RUN {
-            let operands = [0, 1].map(|k| f32::from_bits(buffers[k][lane]));
-            let flushed = [0, 1].map(|k| f32::from_bits(zeroed[k][lane]));
+            let operands = [0, 1, 2].map(|k| f32::from_bits(buffers[k][lane]));
+            let flushed = [0, 1, 2].map(|k| f32::from_bits(zeroed[k][lane]));
             if !within(case.bound, got[3][lane], expected[lane], operands)
                 && !within(case.bound, got[3][lane], expected_zeroed[lane], flushed)
             {

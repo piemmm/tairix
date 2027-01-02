@@ -39,11 +39,19 @@
 //! that stays behind accumulates work in proportion to what the app still
 //! needs to know rather than to how long it was away:
 //!
-//! * A **state edge** (`Focus`, `Resized`, `RedrawRequested`,
-//!   `CloseRequested`, `Minimized`, `Shown`, `FramePresented`,
+//! * A **state edge** (`Resized`, `CloseRequested`, `FramePresented`,
 //!   `FramesOffered`, `FramesTaken`) is a value the app converges on, not an
-//!   occurrence it must witness. A later one overwrites the held one where
-//!   it stands, so one window owes at most one of each.
+//!   occurrence it must witness. A later one overwrites the held one where it
+//!   stands, so one window owes at most one of each.
+//! * The **keyboard** (`Focus`) going is what lets go every key held, so it is
+//!   read behind each pressed before it, and its coming again does not unsay
+//!   it: a loss withdraws what of it is held and joins the back, and a gain the
+//!   gain before it. Neither is ever shed.
+//! * Whether the window is **on show** (`Minimized`, `Shown`) is one value
+//!   two kinds of event tell, and its pixels' **release** and the **redraw**
+//!   asked for after it (`ContentReleased`, `RedrawRequested`) are read in
+//!   turn: each withdraws what it supersedes and joins the back, so the last
+//!   told is the last read. They are never shed.
 //! * A **position sample** (a `Pointer`, or a guest drag's `HostedDrag`,
 //!   whose action is `PointerAction::Moved`) is level-triggered: the
 //!   newest supersedes an unbroken run of its predecessors. So is a pinch's
@@ -105,12 +113,14 @@
 //! is never told is over; the only end left without its press ends one
 //! already delivered, and a key or button is down at most once.
 //!
-//! Folding therefore leaves a window owing at most: nine state edges, one
-//! move, one place, one pick conclusion and one authorisation's (a second of
-//! either is refused before it reaches the sink), one move's end, one pointer
-//! lock's start or end, the ends of presses already delivered, of a save
-//! offer's ends and an items offer's each one that only left, and one drop's
-//! — an items drop with the one offer it is of, as items and as a file. A
+//! Folding therefore leaves a window owing at most: five state edges, the
+//! keyboard's going and its coming again, one word of its being on show, one
+//! release and one redraw, one move, one place, one
+//! pick conclusion and one authorisation's (a second of either is refused
+//! before it reaches the sink), one move's end, one pointer lock's start or
+//! end, the ends of presses already delivered, of a save offer's ends and an
+//! items offer's each one that only left, and one drop's — an items drop with
+//! the one offer it is of, as items and as a file. A
 //! window has every event held before a drag's offer by the time it can answer
 //! it, so a second drop is held behind a first only for a window answering an
 //! offer it was never shown, and then supersedes it. A queue at capacity whose
@@ -671,6 +681,15 @@ fn fold_offer(queue: &mut VecDeque<WindowEvent>, next: &WindowEvent) -> bool {
 ///
 /// A pointer lock's start or end takes the one held before it, so a window
 /// owes at most one, and it stays behind every motion of the lock it ends.
+///
+/// The keyboard's going takes its coming and going held before it, and its
+/// coming only a coming: a window that reads it back must first read it gone,
+/// behind every key it is to let go of for it.
+///
+/// What a window is told of its being on show takes the one held before it,
+/// whichever kind that is; and a release of its pixels takes an earlier one and
+/// the redraw that answered it, as there is nothing to redraw in until another
+/// is asked for.
 fn withdraw_superseded(queue: &mut VecDeque<WindowEvent>, next: &WindowEvent) -> bool {
     match next {
         WindowEvent::ToolMoved { ended: true, .. } => {
@@ -678,6 +697,31 @@ fn withdraw_superseded(queue: &mut VecDeque<WindowEvent>, next: &WindowEvent) ->
         }
         WindowEvent::PointerLock { .. } => {
             queue.retain(|held| !matches!(held, WindowEvent::PointerLock { .. }));
+        }
+        WindowEvent::Focus { focused, .. } => {
+            queue.retain(|held| match held {
+                WindowEvent::Focus { focused: had, .. } => *focused && !had,
+                _ => true,
+            });
+        }
+        WindowEvent::Minimized { .. } | WindowEvent::Shown { .. } => {
+            queue.retain(|held| {
+                !matches!(
+                    held,
+                    WindowEvent::Minimized { .. } | WindowEvent::Shown { .. }
+                )
+            });
+        }
+        WindowEvent::RedrawRequested { .. } => {
+            queue.retain(|held| !matches!(held, WindowEvent::RedrawRequested { .. }));
+        }
+        WindowEvent::ContentReleased { .. } => {
+            queue.retain(|held| {
+                !matches!(
+                    held,
+                    WindowEvent::ContentReleased { .. } | WindowEvent::RedrawRequested { .. }
+                )
+            });
         }
         WindowEvent::ItemsOfferEnded {
             serial, dropped, ..
@@ -739,12 +783,8 @@ fn state_edge_slot<'q>(
 const fn is_state_edge(event: &WindowEvent) -> bool {
     matches!(
         event,
-        WindowEvent::Focus { .. }
-            | WindowEvent::Resized { .. }
-            | WindowEvent::RedrawRequested { .. }
+        WindowEvent::Resized { .. }
             | WindowEvent::CloseRequested { .. }
-            | WindowEvent::Minimized { .. }
-            | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
             | WindowEvent::FramesOffered { .. }
             | WindowEvent::FramesTaken { .. }

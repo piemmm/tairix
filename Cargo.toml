@@ -95,8 +95,10 @@ members = [
     "lib/filecore",
     "lib/fbcon",
     "lib/fdt",
+    "lib/flowgraph",
     "lib/font",
     "lib/fontface",
+    "lib/fourier",
     "lib/fscopy",
     "lib/fsserve",
     "lib/fsmeta",
@@ -317,6 +319,7 @@ members = [
     "userland/apps/configure",
     "userland/apps/cp",
     "userland/apps/datetime",
+    "userland/apps/daymark",
     "userland/apps/df",
     "userland/apps/dirname",
     "userland/apps/dns-sd",
@@ -718,6 +721,7 @@ members = [
     "tests/integration/capture_qemu_aarch64",
     "tests/integration/settings_qemu_aarch64",
     "tests/integration/wintersun_client_qemu_aarch64",
+    "tests/integration/daymark_qemu_aarch64",
     "tests/integration/gpucheck_present_qemu_aarch64",
     "tests/integration/gpucheck_shader_qemu_x86_64",
     "tests/integration/cinder_qemu_aarch64",
@@ -913,6 +917,17 @@ opt-level = 3
 # The emulator interprets a processor: a debug or QEMU image's `Run` built
 # without optimisation runs its guest at a fraction of real time.
 [profile.dev.package.tairix-pcemu]
+opt-level = 3
+
+# The demo works its sea out on every core for each frame, and its land as it starts.
+[profile.dev.package.tairix-daymark]
+opt-level = 3
+
+[profile.dev.package.tairix-fourier]
+opt-level = 3
+
+# What it, the sky, the outlines and the sound are all worked out by.
+[profile.dev.package.tairix-util]
 opt-level = 3
 
 [profile.dev.package.tairix-svg]

@@ -44,7 +44,7 @@ use tairix_abi::saver_ipc::{OptionValue, SaverRegion, Start, WallReading, SAVER_
 use tairix_abi::switchboard_ipc::MachineReport;
 use tairix_abi::sysinfo::MemoryBand;
 use tairix_abi::{DriverError, Errno};
-use tairix_display::{DisplaySleep, Presenter, SwitchedOff};
+use tairix_display::{DisplaySleep, Presenter, Retry, SwitchedOff};
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_parallel::JobRunner;
 use tairix_reclaim::PressureBand;
@@ -263,6 +263,8 @@ pub struct Screensaver<T: SessionTransport, S: Sink> {
     shown: Option<Shown<T, S>>,
     /// How the display behind it sleeps, if it does.
     sleep: DisplaySleep,
+    /// When that display is asked again for a wake its device was late with.
+    retry: Retry,
     /// Until when pointer motion alone leaves a preview up.
     steady_until_ns: Option<u64>,
     /// How many savers it has hosted: the next one's instance.
@@ -279,6 +281,7 @@ impl<T: SessionTransport, S: Sink + Clone> Screensaver<T, S> {
         Self {
             shown: None,
             sleep: DisplaySleep::new(),
+            retry: Retry::new(),
             steady_until_ns: None,
             hosted: 0,
             log,
@@ -306,10 +309,43 @@ impl<T: SessionTransport, S: Sink + Clone> Screensaver<T, S> {
     }
 
     /// Whether `waking` at `now_ns` takes the screensaver down: always, but for
-    /// pointer motion in a preview's first moment.
+    /// pointer motion in a preview's first moment, and while the display is yet to
+    /// be asked again for a wake it was late with.
     #[must_use]
     pub fn woken_by(&self, waking: Waking, now_ns: u64) -> bool {
-        waking == Waking::Acted || self.steady_until_ns.is_none_or(|until| now_ns >= until)
+        let acted =
+            waking == Waking::Acted || self.steady_until_ns.is_none_or(|until| now_ns >= until);
+        acted && !self.retry.waits(now_ns)
+    }
+
+    /// Whether the display is to be asked at `now_ns` for a wake it was late with.
+    #[must_use]
+    pub fn wake_is_due(&self, now_ns: u64) -> bool {
+        self.retry.due_in(now_ns) == Some(0)
+    }
+
+    /// [`dismiss`](Self::dismiss) at `now_ns` for input that reached the screen, or
+    /// for what such input is still [owed](Self::wake_is_due): a display whose
+    /// device is late is asked again before long, whether or not more input comes.
+    ///
+    /// # Errors
+    ///
+    /// As [`dismiss`](Self::dismiss).
+    pub fn wake(
+        &mut self,
+        compositor: &mut Compositor,
+        display: Option<&mut dyn Presenter>,
+        now_ns: u64,
+    ) -> Result<bool, DriverError> {
+        let woken = self.dismiss(compositor, display);
+        match woken {
+            Err(refusal) if Retry::is_late(refusal) => {
+                let first_ns = compositor.refresh_rate().frame_ns();
+                self.retry.late(now_ns, first_ns);
+            }
+            Ok(_) | Err(_) => self.retry.clear(),
+        }
+        woken
     }
 
     /// Whether the screensaver has the screen: its surface is up, or the
@@ -415,6 +451,7 @@ impl<T: SessionTransport, S: Sink + Clone> Screensaver<T, S> {
     ) -> Result<bool, DriverError> {
         let was_up = self.is_shown();
         self.sleep.wake(display)?;
+        self.retry.clear();
         self.steady_until_ns = None;
         if let Some(mut shown) = self.shown.take() {
             if let Some(saver) = shown.hosted.take() {
@@ -775,12 +812,12 @@ impl<T: SessionTransport, S: Sink + Clone> Screensaver<T, S> {
         self.with_hosted(compositor, |hosted, _, _| hosted.pressure(band, now_ns))
     }
 
-    /// `park_ns` shortened to what the hosted saver is next owed, or left as
-    /// it is: nothing is owed while the display sleeps.
+    /// `park_ns` shortened to what the hosted saver is next owed, or, while the
+    /// display sleeps, to when it is asked again for a wake it was late with.
     #[must_use]
     pub fn park_deadline_ns(&self, now_ns: u64, park_ns: u64) -> u64 {
         if !self.sleep.is_awake() {
-            return park_ns;
+            return park_within(park_ns, self.retry.due_in(now_ns));
         }
         let due = self.hosted().and_then(Hosted::due_ns);
         park_within(park_ns, due.map(|due| due.saturating_sub(now_ns)))

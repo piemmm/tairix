@@ -12019,20 +12019,23 @@ pub enum WindowEvent {
     /// title-bar minimize control, or clicked the taskbar entry): it is
     /// hidden from the workspace but still alive and still listed on the
     /// taskbar. The app may pause non-essential rendering until it is
-    /// restored (a later focus/resize event); it need not, and the window
-    /// manager destroys nothing behind its back.
+    /// [`Shown`](Self::Shown) again; it need not, and the window manager
+    /// destroys nothing behind its back.
     Minimized {
         /// The window that was minimized.
         window_id: u64,
     },
     /// The desktop stopped showing the window (`false`) without minimising
     /// it or giving its pixels back — a screensaver or the lock screen stands
-    /// over the whole desktop, its display is off or gone, or another
-    /// account's session has the screen — or showed it again (`true`).
+    /// over the whole desktop, its display is off or gone, another account's
+    /// session has the screen, or the window it belongs to was minimised — or
+    /// shows it again (`true`), whatever hid it: a minimised window hears this as
+    /// it comes back.
     ///
     /// The window keeps its place and its pixels. Until it is shown again
     /// nobody can see a frame it presents, so it may stop drawing; what it
-    /// would have drawn meanwhile it presents once shown.
+    /// would have drawn meanwhile it presents once shown. A size it is given
+    /// meanwhile, as the screen's changes, shows it to nobody.
     Shown {
         /// The window.
         window_id: u64,
@@ -12646,18 +12649,15 @@ impl WindowEvent {
     }
 
     /// What this event says of whether its window is on show: `Some(false)`
-    /// once it is minimised, its content released or the desktop covered,
-    /// `Some(true)` once the desktop shows it again — focus gained, a new
-    /// size, its pixels asked for, or the desktop uncovered — and `None` for
-    /// an event that says neither. Motion only an onlooker would see waits on
-    /// it.
+    /// once it is minimised, its content released or the desktop shows it no
+    /// more, `Some(true)` once the desktop shows it again, and `None` for an
+    /// event that says neither, as one under a screensaver may be given the
+    /// keyboard or asked for its pixels. Motion only an onlooker would see waits
+    /// on it.
     #[must_use]
     pub const fn on_show(&self) -> Option<bool> {
         match self {
             Self::Minimized { .. } | Self::ContentReleased { .. } => Some(false),
-            Self::Focus { focused: true, .. }
-            | Self::Resized { .. }
-            | Self::RedrawRequested { .. } => Some(true),
             Self::Shown { shown, .. } => Some(*shown),
             _ => None,
         }
@@ -22216,29 +22216,28 @@ mod tests {
         ] {
             assert_eq!(hidden.on_show(), Some(false), "{hidden:?}");
         }
-        for shown in [
+        let shown = WindowEvent::Shown {
+            window_id,
+            shown: true,
+        };
+        assert_eq!(shown.on_show(), Some(true));
+        for neither in [
+            // A window that opens under a screensaver has the keyboard once it is gone.
             WindowEvent::Focus {
                 window_id,
                 focused: true,
             },
+            WindowEvent::Focus {
+                window_id,
+                focused: false,
+            },
             WindowEvent::RedrawRequested { window_id },
+            // A minimised window is refitted with the rest as the screen changes.
             WindowEvent::Resized {
                 window_id,
                 width_px: 20,
                 height_px: 10,
                 state: WindowSizeState::Restored,
-            },
-            WindowEvent::Shown {
-                window_id,
-                shown: true,
-            },
-        ] {
-            assert_eq!(shown.on_show(), Some(true), "{shown:?}");
-        }
-        for neither in [
-            WindowEvent::Focus {
-                window_id,
-                focused: false,
             },
             WindowEvent::CloseRequested { window_id },
         ] {

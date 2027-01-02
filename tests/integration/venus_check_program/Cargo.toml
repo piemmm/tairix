@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-venus-check"
-description = "plans/GPU.md GP5.2 and GP5.3 fixture driver: bound to QEMU's Venus GPU in place of the display driver, it brings the device up as that driver does, makes a Venus context and host blobs, maps them into the host-visible region and reads back through a second mapping what the first wrote, submits a fenced stream, and lets it all go; then makes the driver's Venus backend a GPU as the driver does and holds it to the software device with gpucheck's work, records the verdict, and serves the seat's display."
+description = "plans/GPU.md GP5.2 and GP5.3 fixture driver: bound to QEMU's Venus GPU in place of the display driver, it brings the device up as that driver does, makes a Venus context and host blobs, maps them into the host-visible region and reads back through a second mapping what the first wrote, submits a fenced stream, and lets it all go; then makes the driver's Venus backend a GPU as the driver does, lets more memory go at once than the device's queue holds, and holds it to the software device with gpucheck's work, records the verdict, and serves the seat's display."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

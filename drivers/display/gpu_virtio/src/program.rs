@@ -8,7 +8,8 @@ use tairix_abi::driver::virtio::VirtioHost;
 use tairix_abi::driver::virtio_pci::{virtio_pci_windows, VirtioPciWindows};
 use tairix_abi::driver::{sole_register_window, DeviceWake, DmaReach};
 use tairix_abi::gpu::{
-    desk_endpoint_for, GPU_CHANNEL_ENDPOINTS, GPU_MAX_REPLY, GPU_MAX_REQUEST, GPU_NODE_COMPATIBLE,
+    desk_endpoint_for, GPU_CHANNEL_ENDPOINTS, GPU_CLIENT_CALLS, GPU_MAX_REPLY, GPU_MAX_REQUEST,
+    GPU_NODE_COMPATIBLE,
 };
 use tairix_abi::hwtree::{dma_carve_window, HwDeviceClass, HwResource};
 use tairix_abi::{CapabilityId, DriverError, Errno, HwProperty, MmioMapper};
@@ -37,9 +38,6 @@ const NO_VENUS: EventId = EventId(24_926);
 const GPU_SERVED: EventId = EventId(24_927);
 const GPU_UNSERVED: EventId = EventId(24_928);
 const GPU_ENDED: EventId = EventId(24_929);
-
-/// Calls one GPU client may hold at once: its threads each waiting on one.
-const GPU_CALL_DEPTH: usize = 8;
 
 /// Rouses the display loop may hold unread: one is enough to bring it round.
 const DESK_ROUSE_DEPTH: usize = 2;
@@ -315,7 +313,7 @@ pub fn start_gpu<'h, T: Transport>(
         gate: CapabilityId::GPU,
         max_request: GPU_MAX_REQUEST,
         max_reply: GPU_MAX_REPLY,
-        per_sender: GPU_CALL_DEPTH,
+        per_sender: GPU_CLIENT_CALLS,
     };
     let refused_by = |why| move |errno| unserved(why, DriverError::from_errno(errno));
     let channel = channel.bind().map_err(refused_by("channel unbound"))?;

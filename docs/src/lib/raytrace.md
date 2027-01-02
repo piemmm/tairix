@@ -733,7 +733,7 @@ meets one surface of water there and not two. It is shaped by the flow's
 steady answer to the stones and the wood in it (`stream`), over the stretch
 the eye looks along, the more of it ahead whichever way it looks: linear potential
 flow over a finite depth with gravity and surface tension, solved by Fourier
-transforms of a grid along the stream (`fourier`) at four depths and three
+transforms of a grid along the stream (`lib/fourier`) at four depths and three
 speeds, each place taking the answers about its own, a stone parting the
 water in proportion to its speed. Over a stone the water
 dips or humps, lee waves stand behind it fanned in a V, and before a stone

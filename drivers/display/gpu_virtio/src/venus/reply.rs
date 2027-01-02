@@ -323,8 +323,10 @@ impl<'b> Reader<'b> {
         let uniform_buffer_range = self.u32()?;
         let storage_buffer_range = self.u32()?;
         let push_constants = self.u32()?;
-        // Allocation and sampler counts.
-        self.words(2)?;
+        let few = Few {
+            memories: self.u32()?,
+            samplers: self.u32()?,
+        };
         let buffer_image_granularity = self.u64()?;
         // The sparse address space.
         self.u64()?;
@@ -382,6 +384,7 @@ impl<'b> Reader<'b> {
         self.u64()?;
         self.u64()?;
         Ok(HostLimits {
+            few,
             image_1d,
             image_2d,
             image_3d,
@@ -718,9 +721,51 @@ pub(crate) struct HostProperties {
     pub(crate) robust_alignments: Option<RobustAlignments>,
 }
 
+/// How many there are of what a device holds only so many of at a time.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Few {
+    pub(crate) memories: u32,
+    pub(crate) samplers: u32,
+}
+
+impl Few {
+    /// A memory alone.
+    pub(crate) const MEMORY: Self = Self {
+        memories: 1,
+        samplers: 0,
+    };
+
+    /// `samplers` alone.
+    pub(crate) const fn of_samplers(samplers: u32) -> Self {
+        Self {
+            memories: 0,
+            samplers,
+        }
+    }
+
+    /// These and `more`, where there are no more than `most` of either.
+    pub(crate) fn with(self, more: Self, most: Self) -> Option<Self> {
+        let within = |held: u32, more, most| held.checked_add(more).filter(|sum| *sum <= most);
+        Some(Self {
+            memories: within(self.memories, more.memories, most.memories)?,
+            samplers: within(self.samplers, more.samplers, most.samplers)?,
+        })
+    }
+
+    /// These but for the `gone`.
+    pub(crate) const fn without(self, gone: Self) -> Self {
+        Self {
+            memories: self.memories.saturating_sub(gone.memories),
+            samplers: self.samplers.saturating_sub(gone.samplers),
+        }
+    }
+}
+
 /// The limits of a physical device the seam names.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct HostLimits {
+    /// The most it holds at a time.
+    pub(crate) few: Few,
     pub(crate) image_1d: u32,
     pub(crate) image_2d: u32,
     pub(crate) image_3d: u32,

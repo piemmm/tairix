@@ -7,13 +7,14 @@ use tairix_gpu::testing::compute::SoftwareGpu;
 use tairix_shaderir::ir::Shader;
 use tairix_spirv::{assemble, Admitted, EntryPoint, Module, Stage};
 
-use super::flow::Flow;
 use super::mach::{Loc, MInst};
 use super::select::{Runs, Selected};
+use super::survey::Survey;
 use super::{compile, form, lanes, selected, ATTEMPTS};
 use crate::admit::{admit, Layout};
 use crate::model::{run, Memory, Supply};
-use crate::program::{ComputeForm, Form, Program, Setting};
+use crate::program::{Binding, ComputeForm, Form, Program, Setting};
+use crate::qpu::{Instruction, Signals};
 
 /// The entry point of `text` compiled, and admitted as the driver admits it.
 fn compiled(text: &str) -> Program {
@@ -69,6 +70,13 @@ pub(super) fn lowered<'a>(admitted: &'a Admitted, setting: &Setting) -> (Shader,
     (shader, point)
 }
 
+/// The words a texel `point` writes through `binding` takes.
+pub(crate) fn stored(point: &EntryPoint, binding: &Binding) -> u8 {
+    let declared = point.bindings().iter();
+    let mut of = declared.filter(|b| (b.set, b.binding) == (binding.set, binding.number));
+    super::stored_words(of.next().expect("declared").kind)
+}
+
 /// `admitted`'s first entry point compiled, then admitted as the driver
 /// admits it.
 fn try_compiled(admitted: &Admitted) -> Result<Program, super::Refusal> {
@@ -83,12 +91,10 @@ pub(crate) fn try_compiled_for(
 ) -> Result<Program, super::Refusal> {
     let (mut shader, point) = lowered(admitted, setting);
     let form = form(&mut shader, point, setting)?;
-    let flow = Flow::of(&shader);
+    let survey = Survey::of(&shader, point, setting)?;
     for attempt in ATTEMPTS {
-        let Some(selected) = flow.as_ref().ok().and_then(|flow| {
-            let runs = Runs::of(setting, &form).ok()?;
-            selected((&mut shader, point), flow, runs, attempt).ok()
-        }) else {
+        let runs = Runs::of(setting, &form)?;
+        let Ok(selected) = selected(&survey, runs, attempt) else {
             continue;
         };
         if let Some((block, inst)) = undefined_read(&selected) {
@@ -101,8 +107,10 @@ pub(crate) fn try_compiled_for(
     let (shader, _) = lowered(admitted, setting);
     let program = compile(shader, point, setting)?;
     let bindings = program.bindings.clone();
+    let stores: Vec<u8> = bindings.iter().map(|b| stored(point, b)).collect();
     let layout = Layout {
         bindings: &bindings,
+        stores: &stores,
         max_workgroup_bytes: 1 << 16,
         max_scratch_bytes: 1 << 20,
         push_bytes: 256,
@@ -127,9 +135,9 @@ pub(super) fn chosen_from(admitted: &Admitted) -> Vec<MInst> {
     let setting = dispatch(admitted);
     let (mut shader, point) = lowered(admitted, &setting);
     let form = form(&mut shader, point, &setting).expect("a form");
-    let flow = Flow::of(&shader).expect("a flow");
+    let survey = Survey::of(&shader, point, &setting).expect("a shader");
     let runs = Runs::of(&setting, &form).expect("a dispatch's");
-    let selected = selected((&mut shader, point), &flow, runs, ATTEMPTS[0]).expect("selected");
+    let selected = selected(&survey, runs, ATTEMPTS[0]).expect("selected");
     selected
         .blocks
         .into_iter()
@@ -200,6 +208,15 @@ pub(super) fn ran(
     groups: [u32; 3],
 ) -> Vec<Vec<u32>> {
     ran_on(program, buffers, (push, groups), Model::default())
+}
+
+/// How often `program`'s threads switch.
+pub(super) fn switches(program: &Program) -> usize {
+    let switching = |word: &&u64| match Instruction::decode(**word) {
+        Ok(Instruction::Alu(alu)) => alu.signals.contains(Signals::THRSW),
+        _ => false,
+    };
+    program.code.iter().filter(switching).count()
 }
 
 /// `program`, of the module `admitted` makes, held to what the software device
@@ -690,8 +707,19 @@ fn a_word_s_quotient_is_exact_about_every_multiple() {
 /// `text` run over `buffers` on the model and on the software device, each
 /// buffer's words after compared.
 pub(super) fn same_as_software(text: &str, buffers: &[Vec<u32>], push: &[u32], groups: [u32; 3]) {
-    let gpu = SoftwareGpu::new(crate::program::LANES).expect("a software device");
     let module = assemble::admit(text).unwrap_or_else(|refusal| panic!("{refusal:?} in\n{text}"));
+    agrees(module, text, buffers, push, groups);
+}
+
+/// The same of `module`, which `text` reads as.
+pub(super) fn agrees(
+    module: Admitted,
+    text: &str,
+    buffers: &[Vec<u32>],
+    push: &[u32],
+    groups: [u32; 3],
+) {
+    let gpu = SoftwareGpu::new(crate::program::LANES).expect("a software device");
     let program = compiled_from(&module);
     let views: Vec<&[u32]> = buffers.iter().map(Vec::as_slice).collect();
     let expected = gpu.run(module, push, &views, groups).expect("ran");

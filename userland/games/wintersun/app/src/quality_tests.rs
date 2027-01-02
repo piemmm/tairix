@@ -200,7 +200,7 @@ fn the_floor_holds_the_smallest_figure_at_the_readable_size() {
     let notches = u8::try_from(Resolution::ALL.len() - 1).expect("a handful of fractions");
     let native_floor = Ladder::new(Ladder::MAX_STEP - notches);
     for zoom in [Zoom::NEAREST, Zoom::DEFAULT, Zoom::FURTHEST] {
-        let floor = Ladder::floor(1280, 720, zoom);
+        let floor = Ladder::floor((1280, 720), Reach::Capped, zoom);
         let scale = floor.detail().resolution.scale();
         let view = Viewport::new(1280, 720, scale).expect("a real window");
         if scale.is_native() {
@@ -220,13 +220,25 @@ fn the_floor_holds_the_smallest_figure_at_the_readable_size() {
             );
         }
     }
+    let floor = |zoom| Ladder::floor((1280, 720), Reach::Capped, zoom);
     assert_eq!(
-        Ladder::floor(1280, 720, Zoom::DEFAULT),
+        floor(Zoom::DEFAULT),
         Ladder::new(Ladder::MAX_STEP),
         "the view the game is authored at stays readable down the whole ladder"
     );
     assert!(
-        Ladder::floor(1280, 720, Zoom::FURTHEST) < Ladder::floor(1280, 720, Zoom::DEFAULT),
+        floor(Zoom::FURTHEST) < floor(Zoom::DEFAULT),
         "a further view did not stop the render scale sooner"
     );
+}
+
+/// An engine that reaches all of a great window draws its figures larger than one whose
+/// frames are capped, so it may shed as far in it or further.
+#[test]
+fn the_floor_is_as_deep_as_what_draws_the_window_lets_it_be() {
+    let great = (3840, 2160);
+    let zoom = Zoom::FURTHEST;
+    let [capped, whole] =
+        [Reach::Capped, Reach::Whole].map(|reach| Ladder::floor(great, reach, zoom));
+    assert!(whole > capped, "{whole:?} is no deeper than {capped:?}");
 }

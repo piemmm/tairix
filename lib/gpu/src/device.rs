@@ -579,6 +579,7 @@ impl Allocation {
     /// [`Error::NotHostVisible`] for memory the CPU cannot reach, and
     /// [`Error::OutOfRange`] past its end.
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.holds(offset, data.len())?;
         self.host.write(self.context, self.key, offset, data)
     }
 
@@ -588,7 +589,17 @@ impl Allocation {
     ///
     /// As [`write`](Self::write).
     pub fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        self.holds(offset, out.len())?;
         self.host.read(self.context, self.key, offset, out)
+    }
+
+    /// Whether the `len` bytes at `offset` are all its own: a copy crosses to a served
+    /// device in pieces, so one past the end is refused before any of it does.
+    fn holds(&self, offset: u64, len: usize) -> Result<(), Error> {
+        let end = offset.checked_add(len as u64);
+        end.filter(|&end| end <= self.desc.size)
+            .map(drop)
+            .ok_or(Error::OutOfRange)
     }
 
     /// Copy `len` bytes at `offset` straight into `to` at `at`: one copy, by
@@ -606,6 +617,7 @@ impl Allocation {
         (at, len): (usize, usize),
     ) -> Result<(), Error> {
         self.attached(to)?;
+        self.holds(offset, len)?;
         let span = to.span(at, len)?;
         if let Some(filed) = to.filed {
             return self.host.transfer(
@@ -635,6 +647,7 @@ impl Allocation {
         (at, len): (usize, usize),
     ) -> Result<(), Error> {
         self.attached(from)?;
+        self.holds(offset, len)?;
         let span = from.span(at, len)?;
         if let Some(filed) = from.filed {
             return self.host.transfer(

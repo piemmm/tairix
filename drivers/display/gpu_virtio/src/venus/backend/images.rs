@@ -1,8 +1,8 @@
 //! Images, their views, texel buffers and samplers in a Venus context: each
 //! made in an exchange of its own and named only once answered, and let go
 //! behind the context's work. An image is kept in the general layout for every
-//! use, taken there and cleared as it is placed, so it reads zero from then
-//! on whatever its memory held.
+//! use, taken there as it is placed, and cleared but where no pass keeps it, so
+//! what is read of it is never what its memory held.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use tairix_abi::DriverError;
 use tairix_gpu::{
     AddressMode, Aspects, BorderColor, BufferImageCopy, BufferViewDesc, ClearValue, CompareOp,
-    Error, Filter, ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage,
+    Filter, ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage,
     ImageViewDesc, MemoryRequirements, SamplerDesc, ViewDimension,
 };
 use tairix_spirv::Component;
@@ -20,11 +20,11 @@ use super::super::encode::{
     SamplerInfo, Sharing, Subresources, ViewInfo,
 };
 use super::super::info::{host_format, HostFormat, Statement};
-use super::super::reply::{HostFormatFeatures, HostImageLimits, Reader};
+use super::super::reply::{Few, HostFormatFeatures, HostImageLimits, Reader};
 use super::super::{aspect, format_feature, image, Command};
 use super::{
-    device_error, lose, queue_commands, succeeded, utility, Owing, VenusContext, VenusMemory,
-    DEVICE, MADE_REPLY, PHYSICAL, SHORT_REPLY, UTILITY,
+    release, succeeded, utility, VenusContext, VenusMemory, DEVICE, MADE_REPLY, PHYSICAL,
+    SHORT_REPLY, UTILITY,
 };
 
 /// An image made in a context: its id and how it was made.
@@ -56,6 +56,8 @@ impl Drop for VenusImage {
 pub(crate) struct VenusView {
     context: Arc<VenusContext>,
     pub(super) view: u64,
+    /// Whether anything reads what a pass leaves in its image.
+    pub(super) kept: bool,
 }
 
 impl core::fmt::Debug for VenusView {
@@ -132,19 +134,6 @@ impl Drop for VenusSampler {
     }
 }
 
-/// Let go of each object `gone` names; a context that cannot say so is
-/// lost, its end letting go of everything.
-fn release(context: &Arc<VenusContext>, gone: &[(Command, u64)]) {
-    let mut encoder = Encoder::default();
-    let said = gone
-        .iter()
-        .try_for_each(|&(command, id)| encoder.destroy(command, DEVICE, id));
-    match said {
-        Ok(()) => queue_commands(context, encoder.as_bytes(), Owing::default()),
-        Err(_) => lose(context),
-    }
-}
-
 /// The seam's format as the host holds it.
 pub(super) fn held(
     statement: &Statement,
@@ -169,8 +158,14 @@ fn aspects_of(aspects: Aspects) -> u32 {
     .fold(0, |bits, &(_, host)| bits | host)
 }
 
-/// The host's uses of the seam's, and the clear every image is placed with.
+/// The host's uses of the seam's, and the clear every image but one no pass keeps
+/// is placed with.
 fn usage_of(usage: ImageUsage) -> u32 {
+    let placed = if usage.contains(ImageUsage::TRANSIENT) {
+        0
+    } else {
+        image::TRANSFER_DST
+    };
     [
         (ImageUsage::TRANSFER_SRC, image::TRANSFER_SRC),
         (ImageUsage::TRANSFER_DST, image::TRANSFER_DST),
@@ -181,10 +176,11 @@ fn usage_of(usage: ImageUsage) -> u32 {
             ImageUsage::DEPTH_STENCIL_ATTACHMENT,
             image::DEPTH_STENCIL_ATTACHMENT,
         ),
+        (ImageUsage::TRANSIENT, image::TRANSIENT_ATTACHMENT),
     ]
     .iter()
     .filter(|&&(seam, _)| usage.contains(seam))
-    .fold(image::TRANSFER_DST, |bits, &(_, host)| bits | host)
+    .fold(placed, |bits, &(_, host)| bits | host)
 }
 
 /// Whether an image of `desc` may be seen as a cube: a square of one sample,
@@ -295,7 +291,7 @@ pub(super) fn four_samples(
 /// Whether the host makes an image of `desc`, made as `info`, asked through
 /// `encoder`.
 fn makes(
-    context: &VenusContext,
+    context: &Arc<VenusContext>,
     encoder: &mut Encoder,
     desc: &ImageDesc,
     info: &ImageInfo,
@@ -311,7 +307,7 @@ fn makes(
             view_formats: info.view_formats,
         },
     )?;
-    let most = Reader::new(&context.exchange(encoder.as_bytes(), 0, SHORT_REPLY)?)
+    let most = Reader::new(&context.exchange(encoder.as_bytes(), SHORT_REPLY)?)
         .image_format_properties()?;
     Ok(most.is_some_and(|most| within(desc, &most)))
 }
@@ -361,7 +357,7 @@ pub(super) fn make_image(
     }
     encoder.create_image(DEVICE, id, &info)?;
     let room = if asked_first { SHORT_REPLY } else { 0 } + MADE_REPLY;
-    let replies = context.exchange(encoder.as_bytes(), 0, room)?;
+    let replies = context.exchange(encoder.as_bytes(), room)?;
     let mut reader = Reader::new(&replies);
     let asked = asked_first
         .then(|| reader.memory_requirements(Command::GetDeviceImageMemoryRequirements))
@@ -380,7 +376,7 @@ pub(super) fn make_image(
         // An image's requirements name it, so they wait on its making.
         encoder.clear();
         encoder.get_image_memory_requirements2(DEVICE, id)?;
-        Reader::new(&context.exchange(encoder.as_bytes(), 0, SHORT_REPLY)?)
+        Reader::new(&context.exchange(encoder.as_bytes(), SHORT_REPLY)?)
             .memory_requirements(Command::GetImageMemoryRequirements2)?
     };
     let requirements = statement.image_requirements(required)?;
@@ -399,7 +395,8 @@ fn whole(desc: &ImageDesc) -> Subresources {
 }
 
 /// Bind `image` at `offset` into `memory`, then take it to the general layout
-/// and clear every texel, answering once the device has.
+/// and clear every texel, but for one no pass keeps, which each clears itself:
+/// answering once the device has.
 pub(super) fn place_image(
     image: &VenusImage,
     memory: &VenusMemory,
@@ -413,13 +410,15 @@ pub(super) fn place_image(
     let mut encoder = Encoder::default();
     encoder.bind_image_memory2(DEVICE, image.image, (memory.memory, offset))?;
     succeeded(
-        Reader::new(&context.exchange(encoder.as_bytes(), 0, SHORT_REPLY)?)
+        Reader::new(&context.exchange(encoder.as_bytes(), SHORT_REPLY)?)
             .result_of(Command::BindImageMemory2)?,
     )?;
     let range = whole(&image.desc);
     utility(context, |encoder| {
         encoder.cmd_image_kept(UTILITY, image.image, &range)?;
-        if image.desc.format.aspects() == Aspects::COLOR {
+        if image.desc.usage.contains(ImageUsage::TRANSIENT) {
+            Ok(())
+        } else if image.desc.format.aspects() == Aspects::COLOR {
             let kind = clear_kind(image.desc.format.component());
             encoder.cmd_clear_color_image(UTILITY, image.image, (kind, [0; 4]), &[range])
         } else {
@@ -500,12 +499,13 @@ pub(super) fn make_view(
     let mut encoder = Encoder::default();
     encoder.create_image_view(DEVICE, id, &info)?;
     succeeded(
-        Reader::new(&context.exchange(encoder.as_bytes(), 0, MADE_REPLY)?)
+        Reader::new(&context.exchange(encoder.as_bytes(), MADE_REPLY)?)
             .made(Command::CreateImageView, id)?,
     )?;
     Ok(VenusView {
         context: Arc::clone(context),
         view: id,
+        kept: !image.desc.usage.contains(ImageUsage::TRANSIENT),
     })
 }
 
@@ -521,7 +521,7 @@ pub(super) fn make_texels(
     let mut encoder = Encoder::default();
     encoder.create_buffer_view(DEVICE, id, (memory.buffer, format), (offset, desc.size))?;
     succeeded(
-        Reader::new(&context.exchange(encoder.as_bytes(), 0, MADE_REPLY)?)
+        Reader::new(&context.exchange(encoder.as_bytes(), MADE_REPLY)?)
             .made(Command::CreateBufferView, id)?,
     )?;
     Ok(VenusTexels {
@@ -611,14 +611,21 @@ pub(super) fn make_sampler(
     if bordered {
         encoder.create_sampler(DEVICE, integer, &info(true))?;
     }
-    let room = MADE_REPLY * (1 + usize::from(bordered));
-    let replies = context.exchange(encoder.as_bytes(), 0, room)?;
+    let count = 1 + u32::from(bordered);
+    let few = Few::of_samplers(count);
+    context.count(few)?;
+    let replies = context
+        .exchange(encoder.as_bytes(), MADE_REPLY * count as usize)
+        .inspect_err(|_| context.uncount(few.into()))?;
     let mut reader = Reader::new(&replies);
     let float_made = succeeded(reader.made(Command::CreateSampler, float)?);
     let integer_made = bordered
         .then(|| reader.made(Command::CreateSampler, integer))
         .transpose()?
         .map(succeeded);
+    let integer_unmade = integer_made.as_ref().is_some_and(Result::is_err);
+    let unmade = u32::from(float_made.is_err()) + u32::from(integer_unmade);
+    context.uncount(Few::of_samplers(unmade).into());
     match (float_made, integer_made) {
         (Ok(()), None) => Ok(VenusSampler {
             context: Arc::clone(context),
@@ -754,13 +761,4 @@ pub(super) fn host_clear(value: ClearValue, format: tairix_gpu::Format) -> HostC
             HostClear::DepthStencil(depth, u32::from(stencil))
         }
     }
-}
-
-/// `refused`, an image's or a view's making refused, as the seam names it,
-/// losing the context where the device faulted.
-pub(super) fn refused(context: &Arc<VenusContext>, refused: DriverError) -> Error {
-    if refused == DriverError::DeviceFault {
-        lose(context);
-    }
-    device_error(refused)
 }

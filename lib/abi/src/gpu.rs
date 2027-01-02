@@ -68,9 +68,18 @@ pub const GPU_MAX_REPLY: usize = GPU_REPLY_HEADER_LEN + GPU_MAX_BODY;
 /// pass at the seam's bounds, which a pass's draws are split across.
 pub const GPU_REGION_MIN: usize = 128 << 10;
 
-/// The largest region a client may grant: a containment bound on what one
-/// client makes its server map and copy.
-pub const GPU_REGION_MAX: usize = 16 << 20;
+/// The largest region a client may grant, room for the longest module and what
+/// crosses beside it: a containment bound on what one client makes its server map
+/// and copy.
+pub const GPU_REGION_MAX: usize = (16 << 20) + (128 << 10);
+
+/// The most calls one client has out at once on a served device's channel, its
+/// threads each waiting on one: what the channel is bound with.
+pub const GPU_CLIENT_CALLS: usize = 8;
+
+/// The most bytes one request copies into memory or out of it, or carries of a command
+/// buffer: what is longer crosses as several, so a device's server is on none for long.
+pub const GPU_COPY_MAX: usize = 1 << 20;
 
 /// The most contexts one client holds on one served device at once: a
 /// containment bound, not a capacity.
@@ -146,7 +155,8 @@ pub enum GpuOp {
     Wait = 19,
     /// Whether a timeline has reached a value.
     Reached = 20,
-    /// Commands for a context's next submission, in region-sized parts.
+    /// Commands for a context's next submission, at most [`GPU_COPY_MAX`] of them
+    /// at once.
     Upload = 21,
     /// Check and queue the commands uploaded since the last submission.
     Submit = 22,

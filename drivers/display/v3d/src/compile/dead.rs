@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 
 use tairix_collections::BitVec;
 
-use super::mach::{Loc, MBlock, MInst, Op, Sig};
+use super::mach::{writers, Loc, MBlock, MInst, Op, Sig};
+use super::turns::Turns;
 use super::{filled, push, Refusal};
 use crate::qpu::{AddOp, Magic};
 
@@ -29,9 +30,11 @@ fn acts(inst: &MInst) -> bool {
 }
 
 /// The most bits the liveness of temporaries written more than once is worked
-/// out in, one for each at each block: past it every write is kept, which is
-/// as sound and only slower to run.
+/// out in, one for each at each block, and the most words of them gone over, all
+/// of them once for each loop within another: past either every write is kept,
+/// which is as sound and only slower to run.
 const MAX_LIVE_BITS: usize = 1 << 26;
+const MAX_LIVE_STEPS: usize = 1 << 26;
 
 /// A set of temporaries for each block, a row of words apiece.
 struct Rows {
@@ -82,19 +85,10 @@ fn before(set: &mut [u64], inst: &MInst, place: &impl Fn(Loc) -> Option<u32>) {
     }
 }
 
-/// The writes in `blocks` to temporaries, of `temps`, that every path makes
-/// another over before anything reads them dropped: a variable's first value
-/// where it is always given another.
-pub(super) fn drop_overwritten(blocks: &mut [MBlock], temps: usize) -> Result<(), Refusal> {
-    // Each temporary written more than once by its place among them: one
-    // written once is read, or is dead whatever its order.
-    let mut writers = filled(temps, 0u32)?;
-    for inst in blocks.iter().flat_map(|block| &block.insts) {
-        if let Some(Loc::Temp(t)) = inst.dst {
-            let count = writers.get_mut(t as usize).ok_or(Refusal::Malformed)?;
-            *count = count.saturating_add(1);
-        }
-    }
+/// Each of `temps` temporaries `blocks` write more than once by its place among those, and
+/// how many they are: one written once is read, or is dead whatever its order.
+fn rewritten(blocks: &[MBlock], temps: usize) -> Result<(Vec<u32>, u32), Refusal> {
+    let writers = writers(blocks, temps)?;
     let mut places = filled(temps, NONE)?;
     let mut found = 0u32;
     for (place, _) in places
@@ -105,15 +99,26 @@ pub(super) fn drop_overwritten(blocks: &mut [MBlock], temps: usize) -> Result<()
         *place = found;
         found += 1;
     }
-    let bits = (found as usize).checked_mul(blocks.len());
-    if found == 0 || bits.is_none_or(|bits| bits > MAX_LIVE_BITS) {
-        return Ok(());
+    Ok((places, found))
+}
+
+/// What is read after block `at`, `block`, of what each is `entered` with.
+fn after(left: &mut [u64], entered: &Rows, block: &MBlock, at: usize) {
+    left.fill(0);
+    for next in block.successors(at) {
+        for (word, more) in left.iter_mut().zip(entered.row(next)) {
+            *word |= more;
+        }
     }
-    let place = |loc: Loc| match loc {
-        Loc::Temp(t) => places.get(t as usize).copied().filter(|&at| at != NONE),
-        _ => None,
-    };
-    let width = found.div_ceil(64) as usize;
+}
+
+/// What of the temporaries of `place`, a set of `width` words, each of `blocks` is entered
+/// with that is read before it is next written whole; `None` past the steps that may take.
+fn entered(
+    blocks: &[MBlock],
+    width: usize,
+    place: &impl Fn(Loc) -> Option<u32>,
+) -> Result<Option<Rows>, Refusal> {
     // What each block reads before it writes, and what it leaves of what is
     // read after it: the set before it of nothing, and of everything.
     let mut reads = Rows::new(blocks.len(), width)?;
@@ -121,23 +126,20 @@ pub(super) fn drop_overwritten(blocks: &mut [MBlock], temps: usize) -> Result<()
     for (at, block) in blocks.iter().enumerate() {
         passes.row_mut(at).fill(u64::MAX);
         for inst in block.insts.iter().rev() {
-            before(reads.row_mut(at), inst, &place);
-            before(passes.row_mut(at), inst, &place);
+            before(reads.row_mut(at), inst, place);
+            before(passes.row_mut(at), inst, place);
         }
     }
     let mut entered = Rows::new(blocks.len(), width)?;
     let mut left = filled(width, 0u64)?;
-    let after = |left: &mut [u64], entered: &Rows, block: &MBlock, at: usize| {
-        left.fill(0);
-        for next in block.successors(at) {
-            for (word, more) in left.iter_mut().zip(entered.row(next)) {
-                *word |= more;
-            }
-        }
-    };
     let mut changed = true;
+    let mut steps = MAX_LIVE_STEPS;
     while changed {
         changed = false;
+        let Some(rest) = steps.checked_sub(blocks.len() * width) else {
+            return Ok(None);
+        };
+        steps = rest;
         for (at, block) in blocks.iter().enumerate().rev() {
             after(&mut left, &entered, block, at);
             let own = reads.row(at).iter().zip(passes.row(at));
@@ -150,20 +152,77 @@ pub(super) fn drop_overwritten(blocks: &mut [MBlock], temps: usize) -> Result<()
             }
         }
     }
+    Ok(Some(entered))
+}
+
+/// The writes in `blocks` to temporaries, of `temps`, that every path makes
+/// another over before anything reads them dropped: a variable's first value
+/// where it is always given another, and one given the running lanes alone that
+/// is given them again while they run. `exec` is the execute register, whose own
+/// writes tell which lanes those are and go only with what goes over them `last`.
+pub(super) fn drop_overwritten(
+    blocks: &mut [MBlock],
+    temps: usize,
+    (exec, last): (Option<u32>, bool),
+) -> Result<(), Refusal> {
+    let (places, found) = rewritten(blocks, temps)?;
+    let bits = (found as usize).checked_mul(blocks.len());
+    if found == 0 || bits.is_none_or(|bits| bits > MAX_LIVE_BITS) {
+        return Ok(());
+    }
+    let place = |loc: Loc| {
+        let place = loc.temp().and_then(|t| places.get(t as usize));
+        place.copied().filter(|&at| at != NONE)
+    };
+    let width = found.div_ceil(64) as usize;
+    let Some(entered) = entered(blocks, width, &place)? else {
+        return Ok(());
+    };
+    let mut left = filled(width, 0u64)?;
+    let mut turns = Turns::of(blocks, exec)?;
+    // The turn each is next given the running lanes in, with no read of it until then, and
+    // those of them a block leaves so.
+    let mut next = filled(found as usize, None)?;
+    let mut given: Vec<u32> = Vec::new();
+    let mut guards = Vec::new();
     let mut kept = Vec::new();
     for (at, block) in blocks.iter_mut().enumerate() {
         after(&mut left, &entered, block, at);
+        turns.enter(at);
+        guards.clear();
+        for inst in &block.insts {
+            push(&mut guards, turns.guarding(inst))?;
+            turns.past(inst);
+        }
         kept.clear();
-        for inst in block.insts.iter().rev() {
-            let lives = inst.dst.and_then(place).is_none_or(|at| {
+        for (inst, &guard) in block.insts.iter().zip(&guards).rev() {
+            let to = inst.dst.and_then(place);
+            let lives = to.is_none_or(|at| {
                 let (word, bit) = member(at);
-                left.get(word).is_none_or(|word| word & bit != 0)
+                let again = guard.is_some() && next.get(at as usize) == Some(&guard);
+                left.get(word).is_none_or(|word| word & bit != 0) && !again
             });
-            let keeps = lives || acts(inst) || inst.writes_flags();
+            let tells = !last
+                && inst
+                    .dst
+                    .and_then(Loc::temp)
+                    .is_some_and(|t| turns.is_exec(t));
+            let keeps = lives || tells || acts(inst) || inst.writes_flags();
             push(&mut kept, keeps)?;
-            if keeps {
-                before(&mut left, inst, &place);
+            if !keeps {
+                continue;
             }
+            before(&mut left, inst, &place);
+            if let Some(at) = to {
+                *next.get_mut(at as usize).ok_or(Refusal::Malformed)? = guard;
+                push(&mut given, at)?;
+            }
+            for at in inst.reads().filter_map(place) {
+                *next.get_mut(at as usize).ok_or(Refusal::Malformed)? = None;
+            }
+        }
+        for at in given.drain(..) {
+            *next.get_mut(at as usize).ok_or(Refusal::Malformed)? = None;
         }
         let mut kept = kept.iter().rev();
         block.insts.retain(|_| kept.next() == Some(&true));

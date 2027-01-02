@@ -350,25 +350,23 @@ impl Stage {
     pub(crate) fn paint(&self, band: &mut RowBand<'_>, scene: &DepthBuffer, brush: &mut Brush) {
         let rows = band.rows();
         let (top, bottom) = (i64::from(rows.start), i64::from(rows.end));
-        for standing in &self.standing {
-            let (reach_top, reach_bottom) = standing.drawn.rows;
+        for (drawn, placement, veil) in self.standing() {
+            let (reach_top, reach_bottom) = drawn.rows;
             if i64::from(reach_bottom) <= top || i64::from(reach_top) >= bottom {
                 continue;
             }
-            let Some(placement) = self.placements.get(standing.placement) else {
-                continue;
-            };
-            let drawn = &standing.drawn;
-            paint::ground_occluded(
-                band,
-                &drawn.shadow,
-                drawn.depth,
-                scene,
-                brush,
-                standing.veil,
-            );
-            paint::figure_occluded(band, placement, scene, brush, standing.veil);
+            paint::ground_occluded(band, &drawn.shadow, drawn.depth, scene, brush, veil);
+            paint::figure_occluded(band, placement, scene, brush, veil);
         }
+    }
+
+    /// Every figure this frame placed, far to near: the shadow it casts and where
+    /// it reaches, its strips, and the air it is seen through.
+    pub(crate) fn standing(&self) -> impl Iterator<Item = (&Drawn, &Placement, Veil)> {
+        self.standing.iter().filter_map(|standing| {
+            let placement = self.placements.get(standing.placement)?;
+            Some((&standing.drawn, placement, standing.veil))
+        })
     }
 
     /// How many figures this frame placed.

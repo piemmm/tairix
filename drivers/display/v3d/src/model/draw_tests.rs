@@ -9,14 +9,15 @@ use tairix_spirv::Interpolation;
 
 use super::{run_fragments, run_vertices, FragmentBatch, Shaded, VertexBatch, UNGIVEN};
 use crate::admit::tests::{
-    end, last_switch, magic, mov, nop, op, program, rf, sig, test, Operand, LAST,
+    branch, end, last_switch, magic, mov, nop, op, program, rf, sig, test, together, under,
+    Operand, LAST,
 };
 use crate::model::{Fault, Lanes, Memory, Supply, Tiled, N};
 use crate::program::{
     tile_opening, Form, FragmentForm, Pixel, Program, Tests, TileAccess, Uniform, Varying,
     VertexForm,
 };
-use crate::qpu::{AddOp, Cond, Dest, Instruction, Magic, Mux, Signals};
+use crate::qpu::{AddOp, Alu, BranchCond, Cond, Dest, Instruction, Magic, Mux, Signals};
 
 /// What the stream gives `access` to open with.
 fn open(access: TileAccess) -> Uniform {
@@ -214,6 +215,19 @@ fn a_varying_s_constant_lands_an_instruction_after_its_slope() {
         Some(Fault::Varying(2))
     );
     assert!(matches!(fault(&[nop()], 1), Some(Fault::Varying(_))));
+    for at in 0..3 {
+        let mut code = past_last(&[mov(magic(Magic::Tlbu), 2, Cond::Always)]);
+        let first = code.len() - 3;
+        let raised = [Signals::THRSW, Signals::NONE, Signals::NONE][at];
+        code[first + at] = sig(Signals::LDVARY | raised, Some(magic(Magic::R0)));
+        let depth = open(TileAccess::Depth { own: true });
+        let fault = shaded(&code, vec![depth], 1).err();
+        assert_eq!(
+            fault,
+            Some(Fault::Varying(first + at)),
+            "as the thread ends"
+        );
+    }
     // A uniform where the constant lands.
     let load = sig(Signals::LDUNIF, None);
     assert_eq!(fault(&[slope(5), load], 1), Some(Fault::Varying(1)));
@@ -256,11 +270,53 @@ fn a_lane_covers_no_more_than_it_did() {
     let written = shaded(&past_last(&[narrow(0b0101), tile]), open(), 0).expect("run");
     assert_eq!(written.coverage, [0b0101; N]);
     assert_eq!(written.depth, Some(Some([0.5f32.to_bits(); N])));
+    let fault = |run: &[Instruction], stream: Vec<Uniform>| {
+        let stream = stream.into_iter().chain(open()).collect();
+        shaded(&past_last(run), stream, 0).err()
+    };
     assert_eq!(
-        shaded(&past_last(&[narrow(0b1000), tile]), open(), 0).err(),
+        fault(&[narrow(0b1000), tile], Vec::new()),
         Some(Fault::Coverage(LAST)),
         "a sample its primitive does not"
     );
+    // The tile's depth test takes samples too, in what order beside it nothing tells.
+    let beside = together(narrow(0b0101), tile);
+    assert_eq!(fault(&[beside], Vec::new()), Some(Fault::Tile(LAST)));
+    // A branch votes over the coverage as it stood.
+    let voted = |apart: &[Instruction]| {
+        let branch = branch(BranchCond::AnyA, 0);
+        let mut run = vec![test(5), narrow(0b0101)];
+        run.extend_from_slice(apart);
+        run.extend([branch, nop(), nop(), nop(), tile]);
+        let whole = [&[mov(Dest::Reg(rf(5)), 0, Cond::Always)], &run[..]].concat();
+        fault(&whole, vec![Uniform::Constant(0)])
+    };
+    assert_eq!(voted(&[]), Some(Fault::Coverage(LAST + 3)));
+    assert_eq!(voted(&[nop()]), None);
+}
+
+/// The VPM is neither given a row nor waited for as a thread ends, and a wait or a row's
+/// read is every lane's.
+#[test]
+fn the_vpm_is_settled_by_every_lane_before_the_thread_ends() {
+    let fault = |code: &[Instruction]| gave(code, Vec::new()).err();
+    let given = [read(0, 5), give(Operand::Imm(0), 5), wait()];
+    assert_eq!(fault(&ended(&given)), None);
+    for (at, late) in [(3, wait()), (4, give(Operand::Imm(0), 5)), (5, wait())] {
+        let mut code = ended(&given);
+        code[at] = match late {
+            Instruction::Alu(alu) if at == 3 => Instruction::Alu(Alu {
+                signals: Signals::THRSW,
+                ..alu
+            }),
+            late => late,
+        };
+        assert_eq!(fault(&code), Some(Fault::Vpm(at)));
+    }
+    for some in [wait(), read(0, 6)] {
+        let run = [read(0, 5), test(5), under(some, Cond::IfA)];
+        assert_eq!(fault(&ended(&run)), Some(Fault::Unmodelled(2)));
+    }
 }
 
 /// An access's configuration, as Mesa's compiler packs it, names it again, and

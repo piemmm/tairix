@@ -245,6 +245,7 @@ impl Backend for Software {
     type Pool = dispatch::Workspaces;
 
     const WATCHED: bool = false;
+    const IN_TURN: bool = false;
 
     fn overhead(size: u64) -> u64 {
         Memory::overhead(size)
@@ -471,7 +472,7 @@ fn run_ready<'a>(shared: &'a Shared<Software>, mut model: FairGuard<'a, Model<So
             return;
         };
         let lost = match run(
-            &dispatch.ops.ops,
+            &dispatch.work.ops,
             now().saturating_add(dispatch.span),
             shared,
             &mut dispatch.lease,
@@ -481,14 +482,15 @@ fn run_ready<'a>(shared: &'a Shared<Software>, mut model: FairGuard<'a, Model<So
             Outcome::Fault => Some(Loss::Fault),
             Outcome::OutOfMemory => Some(Loss::OutOfMemory),
         };
+        // Before whoever waits for it is told, as [`Job::finish`] does, and
+        // without the lock: it may hold the last of a memory.
+        drop(core::mem::take(&mut dispatch.work));
         model = shared.model.lock();
         woken = model.complete(dispatch.engine, dispatch.job, lost, &now);
         let lease = core::mem::take(&mut dispatch.lease);
         let given = model.give_back(lease);
         let discarded = model.take_discarded();
         drop(model);
-        // The job may have held the last of a memory, so it goes with the
-        // lock let go; the next dispatch fits the pool after it.
         drop((dispatch, given, discarded));
         model = shared.model.lock();
     }

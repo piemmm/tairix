@@ -35,8 +35,8 @@ mod program {
         agreement, command, compare, in_place, record, reference, reference_width, time, work,
         Answer, Command, Difference, InPlace, Size, Timed, USAGE,
     };
-    use tairix_procinfo::{for_each_gpu_device, IpcTransport, WalkStep};
-    use tairix_rt::io::{write_stderr_line, Stdout, Write};
+    use tairix_procinfo::{gpus_served, IpcTransport};
+    use tairix_rt::io::{write_stderr_line, write_stdout_line};
     use tairix_rt::shm::SharedRegion;
     use tairix_rt::LogSink;
 
@@ -58,8 +58,9 @@ mod program {
         refuse(reason)
     }
 
+    /// Print `line`: whether it could be.
     pub(crate) fn say(line: &str) -> bool {
-        Stdout.write_all(line.as_bytes()).is_ok() && Stdout.write_all(b"\n").is_ok()
+        write_stdout_line(line).is_ok()
     }
 
     /// Record and print what GPU `node` was found to do: how it agrees, or
@@ -80,27 +81,13 @@ mod program {
         lines.iter().all(|line| say(&format!("gpu {node}: {line}")))
     }
 
-    /// The GPUs drivers serve, or `None` where they could not be listed.
-    pub(crate) fn served() -> Option<Vec<GpuDeviceDescriptor>> {
-        let mut served = Vec::new();
-        for_each_gpu_device(&IpcTransport, |device| {
-            served
-                .try_reserve(1)
-                .map_err(|_| tairix_abi::Errno::OutOfMemory)?;
-            served.push(*device);
-            Ok(WalkStep::Continue)
-        })
-        .ok()?;
-        Some(served)
-    }
-
     /// Every GPU a driver serves: at least one, or the status having none, or no
     /// list of them, ends the command with.
     pub(crate) fn every_gpu() -> Result<Vec<GpuDeviceDescriptor>, i32> {
-        match served() {
-            None => Err(fail("the served GPUs could not be listed")),
-            Some(served) if served.is_empty() => Err(fail("no GPU is served")),
-            Some(served) => Ok(served),
+        match gpus_served(&IpcTransport) {
+            Err(_) => Err(fail("the served GPUs could not be listed")),
+            Ok(served) if served.is_empty() => Err(fail("no GPU is served")),
+            Ok(served) => Ok(served),
         }
     }
 
@@ -261,26 +248,27 @@ mod present {
     use alloc::sync::Arc;
     use core::cell::Cell;
 
-    use tairix_abi::driver::display::{DamageList, DamageRect, DisplayFormat};
+    use tairix_abi::driver::display::{DamageList, DamageRect};
     use tairix_abi::input::{KeyInput, KeyValue, NamedKeyCode};
     use tairix_abi::window_ipc::{WindowEvent, WindowSizeState, WindowSizing};
     use tairix_abi::Errno;
     use tairix_gpu::{Context, ContextDesc, Device, Queue, Submission};
     use tairix_gpucheck::{clearing, memory_for, record, software, Scene};
+    use tairix_procinfo::{gpus_served, IpcTransport};
     use tairix_window::app::{self, RtWindowTransport, SessionRegions, Wake};
-    use tairix_window::swapchain::{Canvas, PresentMode, Refused, Swapchain, Waits, WindowSpec};
+    use tairix_window::swapchain::{
+        Canvas, PresentMode, Refused, Swapchain, Waits, WindowSpec, FRAMES,
+    };
     use tairix_window::{
         EventDrain, EventError, EventMailbox, EventSource, Parked, WindowClient, WindowEvents,
     };
 
-    use crate::program::{fail, say, served, NAME, REGION};
+    use crate::program::{fail, say, NAME, REGION};
 
     /// The token the swapchain's fill wake fires under.
     const FILL_TOKEN: u64 = app::FIRST_APP_TOKEN;
     /// The window's title.
     const TITLE: &str = "GPU check";
-    /// The window's frames' encoding.
-    const FRAMES: DisplayFormat = DisplayFormat::Bgra8888;
     /// The window manager may make anything of the window's size.
     const ANY_SIZE: WindowSizing = WindowSizing::Resizable {
         min_width_px: 0,
@@ -327,7 +315,8 @@ mod present {
     /// The device the scene is drawn on and what it is called: the first GPU
     /// a driver serves, else the software device, sized for `screen`.
     fn device(screen: (u32, u32)) -> Result<(Device, String), String> {
-        let served = served().ok_or_else(|| String::from("the served GPUs could not be listed"))?;
+        let served = gpus_served(&IpcTransport)
+            .map_err(|_| String::from("the served GPUs could not be listed"))?;
         if let Some(gpu) = served.first() {
             let device = Device::connect(gpu.endpoint, REGION)
                 .map_err(|why| format!("gpu {} could not be reached: {why}", gpu.node))?;
@@ -412,7 +401,7 @@ mod present {
             if !self.begun {
                 return Ok(None);
             }
-            let Some(Canvas { image, fresh }) = chain.acquire(client) else {
+            let Some(Canvas { image, fresh, .. }) = chain.acquire(client) else {
                 return Ok(None);
             };
             if fresh {

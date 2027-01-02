@@ -10,24 +10,36 @@
 //! entry, and a lane ending sets it past every block.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_codegen::moves::{self, Move, Place};
 use tairix_collections::OrderedMap;
 use tairix_shaderir::ir::{
-    virtual_index, Carries, Edge, Fixed, Inst, Parts, Reg, Root, Shader, Term, VIRTUAL,
+    virtual_index, Carries, Edge, Fixed, ImageOp, Inst, Reg, Shader, Term, VIRTUAL,
 };
 use tairix_spirv::{BindingKind, Component, EntryPoint, Varying};
 
-use super::flow::Flow;
+use super::flow::{varies, Ended, Flow};
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::regs::place_scratch_base;
-use super::runs::{most_stored, Places};
-use super::{filled, push, vertex, Refusal, Unsupported};
+use super::runs::most_stored;
+use super::survey::{Held, Survey};
+use super::{filled, push, Attempt, Refusal, Unsupported, MAX_SELECTED};
 use crate::program::{
-    ComputeForm, Form, FragmentForm, FragmentSetting, Record, Setting, Threads, Uniform,
-    VertexForm, VertexSetting, PAYLOAD,
+    ComputeForm, Form, FragmentForm, FragmentSetting, Record, Setting, Uniform, VertexForm,
+    VertexSetting, PAYLOAD,
 };
-use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, SmallImm, Update};
+use crate::qpu::{AddOp, BranchCond, Cond, MsfIgnore, MulOp, SmallImm, Update};
+
+/// What a virtual word an instruction only copied is a copy of.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum Copied {
+    /// A constant.
+    Constant(u32),
+    /// A fragment's place across its frame, and down it.
+    Column,
+    Row,
+}
 
 /// What a temporary is known to hold.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -70,6 +82,8 @@ pub(super) struct TempInfo {
     pub kept: Kept,
     /// The uniform it was loaded from, read again rather than spilled.
     pub remat: Option<Uniform>,
+    /// Whether it is that read again, for what reads it close together.
+    pub again: bool,
     /// Whether it is never spilled: spilling made it, and spilling it again
     /// would only make another; spill code reads it; or admission proves it
     /// where it stays in a register.
@@ -79,6 +93,17 @@ pub(super) struct TempInfo {
     pub late: bool,
     /// What it holds.
     pub holds: Value,
+}
+
+/// The word `src`, over `temps`, is, where it is a constant's.
+pub(super) fn literal(src: Src, temps: &[TempInfo]) -> Option<u32> {
+    if let Src::Imm(value) = src {
+        return Some(value.value());
+    }
+    match temps.get(src.temp()? as usize)?.remat {
+        Some(Uniform::Constant(word)) => Some(word),
+        _ => None,
+    }
 }
 
 /// What a stage's lanes run as.
@@ -119,8 +144,8 @@ pub(super) fn narrow(varyings: &[Varying], location: u32, component: u32) -> Opt
 pub(super) enum Stores {
     /// With whatever is next collected.
     Gathered,
-    /// Before anything but another access, as loads are: nothing computed while
-    /// one is outstanding may be spilled.
+    /// Before anything but another access: nothing computed while one is
+    /// outstanding may be spilled.
     Settled,
 }
 
@@ -146,15 +171,6 @@ pub(super) struct Selected {
     /// The most writes any of its TMU accesses queues, the one issuing it
     /// included: no more than a thread of the threads it runs as may.
     pub access_writes: u32,
-}
-
-/// Where a word of a lane's private or shared memory is held.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(super) enum Held {
-    /// In a temporary.
-    Temp(u32),
-    /// In the lane's scratch slot of this number.
-    Scratch(u32),
 }
 
 /// What flag A holds, so a predicated write sets it only when it must.
@@ -185,76 +201,6 @@ impl Place for Word {
     }
 }
 
-/// The shader's loops as they nest: each loop's enclosing loop, and each
-/// block's innermost loop.
-struct Nest {
-    parent: Vec<Option<u32>>,
-    innermost: Vec<Option<u32>>,
-}
-
-impl Nest {
-    /// The nest of `shader`'s loops, each a run of blocks from its header
-    /// to its last: a loop inside another lies within its run.
-    fn of(shader: &Shader) -> Result<Self, Refusal> {
-        let mut order: Vec<u32> =
-            (0..u32::try_from(shader.loops.len()).map_err(|_| Refusal::Budget)?).collect();
-        let span = |l: u32| {
-            shader
-                .loops
-                .get(l as usize)
-                .map_or((0, 0), |lp| (lp.header, lp.end))
-        };
-        order.sort_unstable_by_key(|&l| {
-            let (header, end) = span(l);
-            (header, core::cmp::Reverse(end))
-        });
-        let mut parent = filled(shader.loops.len(), None)?;
-        let mut innermost = filled(shader.blocks.len(), None)?;
-        let mut open: Vec<u32> = Vec::new();
-        let mut next = order.iter().copied().peekable();
-        for block in 0..u32::try_from(shader.blocks.len()).map_err(|_| Refusal::Budget)? {
-            while open.last().is_some_and(|&l| span(l).1 < block) {
-                open.pop();
-            }
-            while let Some(l) = next.next_if(|&l| span(l).0 == block) {
-                if let Some(slot) = parent.get_mut(l as usize) {
-                    *slot = open.last().copied();
-                }
-                push(&mut open, l)?;
-            }
-            if let Some(slot) = innermost.get_mut(block as usize) {
-                *slot = open.last().copied();
-            }
-        }
-        Ok(Self { parent, innermost })
-    }
-
-    /// The loops holding `block`, innermost first.
-    fn around(&self, block: u32) -> impl Iterator<Item = u32> + '_ {
-        let first = self.innermost.get(block as usize).copied().flatten();
-        core::iter::successors(first, |&l| self.parent.get(l as usize).copied().flatten())
-    }
-}
-
-/// Whether loop `lp` of `shader` holds `block`.
-fn holds(shader: &Shader, lp: u32, block: u32) -> bool {
-    shader
-        .loops
-        .get(lp as usize)
-        .is_some_and(|l| (l.header..=l.end).contains(&block))
-}
-
-/// A value a divergent loop leaves, held for each lane as it left.
-#[derive(Copy, Clone, Debug)]
-struct Escape {
-    /// The value, by its place in the shader's virtuals.
-    virt: u32,
-    /// The loop, by its place in the shader's loops.
-    lp: u32,
-    /// The first temporary holding it after the loop.
-    base: u32,
-}
-
 /// What the machine block being built has made, to be read again there rather than
 /// made twice.
 #[derive(Default)]
@@ -271,8 +217,18 @@ pub(super) struct AtHand {
     pub starts: OrderedMap<(u32, u32), u32>,
 }
 
+/// Whether `op` reads an image no lane of the draw or dispatch writes, and no more.
+pub(super) const fn looks_up(op: ImageOp) -> bool {
+    matches!(
+        op,
+        ImageOp::Sample { .. } | ImageOp::Gather { .. } | ImageOp::Fetch | ImageOp::QueryLod
+    )
+}
+
 /// The selection of one shader.
 pub(super) struct Sel<'s> {
+    pub(super) survey: &'s Survey<'s>,
+    /// The survey's own.
     pub(super) shader: &'s Shader,
     pub(super) point: &'s EntryPoint,
     pub(super) flow: &'s Flow,
@@ -280,10 +236,12 @@ pub(super) struct Sel<'s> {
     /// Whether lanes read their quads' others, so that a lane beside a
     /// covered one of its quad computes, loads and votes as it does.
     pub(super) quads: bool,
-    pub(super) threads: Threads,
-    stores: Stores,
+    /// How its program is tried.
+    pub(super) attempt: Attempt,
     blocks: Vec<MBlock>,
     insts: Vec<MInst>,
+    /// How many instructions both hold.
+    selected: usize,
     pub(super) temps: Vec<TempInfo>,
     /// Each IR block's first machine block.
     first: Vec<u32>,
@@ -292,6 +250,9 @@ pub(super) struct Sel<'s> {
     /// The execute register, where any block runs predicated.
     exec: Option<u32>,
     pub(super) flag_a: FlagA,
+    /// What the flag the block before left says where no lane of it goes on into this one,
+    /// where that is told by it.
+    decided: Option<BranchCond>,
     /// Whether the block being selected runs predicated.
     pub(super) divergent: bool,
     /// The IR block being selected.
@@ -302,30 +263,14 @@ pub(super) struct Sel<'s> {
     /// any.
     pub(super) workgroup: Option<Src>,
     pub(super) at_hand: AtHand,
-    /// What is known of how far into its block each pointer lies.
-    pub(super) places: Places,
-    /// Each private word's place, then each shared word's.
-    pub(super) private: Vec<Held>,
-    pub(super) shared: Vec<u32>,
-    pub(super) scratch_slots: u32,
     /// Each lane's scratch, where any private word is held there.
     pub(super) scratch: Option<u32>,
-    /// The escapes, by value then loop.
-    escapes: Vec<Escape>,
-    /// Each loop's escapes, by their places in `escapes`.
-    by_loop: Vec<Vec<u32>>,
-    nest: Nest,
-    /// Each virtual's defining block.
-    def_block: Vec<u32>,
-    /// Each virtual word an instruction only copied a constant to.
-    known: Vec<Option<u32>>,
+    /// What each virtual word an instruction only copied is a copy of, where that is
+    /// known.
+    known: Vec<Option<Copied>>,
+    /// The temporaries holding a fragment's place across its frame and down it.
+    pub(super) placed: [Option<u32>; 2],
     pub(super) switches: bool,
-    /// For each block, the phis of the blocks it immediately dominates whose
-    /// copies some lanes write alone: each first register and its words.
-    held_phis: Vec<Vec<(Reg, u32)>>,
-    /// For each block, the virtuals its entry zeroes before it may be
-    /// skipped past their definitions.
-    skipped: Vec<Vec<u32>>,
     /// TMU loads issued and not yet collected, and stores not yet waited for.
     pub(super) pending: super::memory::Pending,
     /// The state records the lookups read, each once, and each's place.
@@ -338,9 +283,7 @@ pub(super) struct Sel<'s> {
 impl Sel<'_> {
     /// A fresh temporary.
     pub(super) fn temp(&mut self) -> Result<u32, Refusal> {
-        let at = u32::try_from(self.temps.len()).map_err(|_| Refusal::Budget)?;
-        push(&mut self.temps, TempInfo::default())?;
-        Ok(at)
+        self.temps(1)
     }
 
     /// `count` fresh consecutive temporaries.
@@ -350,6 +293,34 @@ impl Sel<'_> {
             push(&mut self.temps, TempInfo::default())?;
         }
         Ok(first)
+    }
+
+    /// Whether `inst` waits for the loads queued: it names a word one of them brings, or does
+    /// more than work out or look up what it answers.
+    fn waits(&self, inst: &Inst) -> bool {
+        if !self.pending.has_loads() {
+            return false;
+        }
+        let acts = match *inst {
+            Inst::Image(at) => self
+                .shader
+                .images
+                .get(at as usize)
+                .is_none_or(|image| !looks_up(image.op)),
+            Inst::TexelPointer { .. } | Inst::Group { .. } | Inst::Fence(_) => true,
+            _ => false,
+        };
+        if acts {
+            return true;
+        }
+        let mut waits = false;
+        inst.names(self.shader.beside(), &mut |reg, named| {
+            waits = waits
+                || (0..named.words)
+                    .filter_map(|word| Self::dst(reg, word).ok())
+                    .any(|loc| self.pending.brings(Src::Loc(loc)));
+        });
+        waits
     }
 
     /// `inst` appended to the block being built, refused as malformed where
@@ -365,15 +336,12 @@ impl Sel<'_> {
         if let (Some(Src::Imm(x)), Some(Src::Imm(y))) = (inst.a, inst.b) {
             if x != y {
                 let t = self.temp()?;
-                push(
-                    &mut self.insts,
-                    MInst::alu(
-                        Op::Mul(MulOp::Mov),
-                        Some(Loc::Temp(t)),
-                        Some(Src::Imm(y)),
-                        None,
-                    ),
-                )?;
+                self.append(MInst::alu(
+                    Op::Mul(MulOp::Mov),
+                    Some(Loc::Temp(t)),
+                    Some(Src::Imm(y)),
+                    None,
+                ))?;
                 inst.b = Some(Src::Loc(Loc::Temp(t)));
             }
         }
@@ -381,6 +349,15 @@ impl Sel<'_> {
             self.flag_a = FlagA::Unknown;
         }
         self.switches |= inst.sig == Sig::Thrsw;
+        self.append(inst)
+    }
+
+    /// `inst` appended, refused past what a shader may be selected into.
+    fn append(&mut self, inst: MInst) -> Result<(), Refusal> {
+        if self.selected >= MAX_SELECTED {
+            return Err(Refusal::Budget);
+        }
+        self.selected += 1;
         push(&mut self.insts, inst)
     }
 
@@ -497,43 +474,15 @@ impl Sel<'_> {
     fn temp_of(&self, reg: Reg, word: u32) -> Result<u32, Refusal> {
         let index = Self::own_temp(reg, word)?;
         let slot = reg.slot().checked_add(word).ok_or(Refusal::Malformed)?;
-        if self.escapes.is_empty() {
+        if self.survey.escapes.is_empty() {
             return Ok(index);
         }
-        let virt =
-            virtual_index(&self.shader.virtuals, Reg::varying(slot)).ok_or(Refusal::Malformed)?;
+        let virtuals = &self.shader.virtuals;
+        let virt = virtual_index(virtuals, Reg::varying(slot)).ok_or(Refusal::Malformed)?;
+        let first = virtuals.get(virt).ok_or(Refusal::Malformed)?.first;
         let virt = u32::try_from(virt).map_err(|_| Refusal::Budget)?;
-        Ok(match self.version(virt, self.block) {
-            Some(escape) => {
-                let held = self
-                    .shader
-                    .virtuals
-                    .get(virt as usize)
-                    .ok_or(Refusal::Malformed)?;
-                escape.base + (index - held.first)
-            }
-            None => index,
-        })
-    }
-
-    /// The escape of `virt` block `block` reads: the outermost divergent loop
-    /// holding its definition but not `block`.
-    fn version(&self, virt: u32, block: u32) -> Option<Escape> {
-        let def = *self.def_block.get(virt as usize)?;
-        let mut found = None;
-        for lp in self.nest.around(def) {
-            if holds(self.shader, lp, block) {
-                break;
-            }
-            let at = self
-                .escapes
-                .binary_search_by_key(&(virt, lp), |e| (e.virt, e.lp))
-                .ok();
-            if let Some(escape) = at.and_then(|at| self.escapes.get(at)) {
-                found = Some(*escape);
-            }
-        }
-        found
+        let escape = self.survey.escaped(virt, self.block);
+        Ok(escape.map_or(index, |escape| escape.base + (index - first)))
     }
 
     /// Word `word` of `reg` as an operand.
@@ -550,21 +499,30 @@ impl Sel<'_> {
         Ok(Src::Loc(Loc::Temp(self.temp_of(reg, word)?)))
     }
 
-    /// Word `word` of `reg`, where it is a constant's or only a copy of one.
-    pub(super) fn constant(&self, reg: Reg, word: u32) -> Option<u32> {
+    /// What word `word` of `reg` is, or is only a copy of, where that is known.
+    pub(super) fn copy_of(&self, reg: Reg, word: u32) -> Option<Copied> {
         let slot = reg.slot().checked_add(word)?;
         if reg.is_constant() {
-            return self.shader.constants.get(slot as usize).copied();
+            let value = self.shader.constants.get(slot as usize)?;
+            return Some(Copied::Constant(*value));
         }
         let word = slot.checked_sub(VIRTUAL)?;
         self.known.get(word as usize).copied().flatten()
     }
 
-    /// Word `word` of `reg`, which an instruction only copies a constant to where
-    /// `value` is one.
-    pub(super) fn know(&mut self, reg: Reg, word: u32, value: Option<u32>) -> Result<(), Refusal> {
+    /// Word `word` of `reg`, where it is a constant's or only a copy of one.
+    pub(super) fn constant(&self, reg: Reg, word: u32) -> Option<u32> {
+        match self.copy_of(reg, word)? {
+            Copied::Constant(value) => Some(value),
+            Copied::Column | Copied::Row => None,
+        }
+    }
+
+    /// Word `word` of `reg`, which an instruction only copies `of` to where that is
+    /// known.
+    pub(super) fn know(&mut self, reg: Reg, word: u32, of: Option<Copied>) -> Result<(), Refusal> {
         let at = Self::own_temp(reg, word)?;
-        *self.known.get_mut(at as usize).ok_or(Refusal::Malformed)? = value;
+        *self.known.get_mut(at as usize).ok_or(Refusal::Malformed)? = of;
         Ok(())
     }
 
@@ -728,39 +686,23 @@ impl Sel<'_> {
             )?;
             widest = widest.max(copy.words);
         }
-        let left: Vec<u32> = self
-            .nest
-            .around(from)
-            .take_while(|&lp| !holds(self.shader, lp, edge.target))
-            .collect();
-        for lp in left {
-            for at in self.by_loop.get(lp as usize).cloned().unwrap_or_default() {
-                let escape = *self.escapes.get(at as usize).ok_or(Refusal::Malformed)?;
-                let held = *self
-                    .shader
-                    .virtuals
-                    .get(escape.virt as usize)
-                    .ok_or(Refusal::Malformed)?;
-                let source = match self.version(escape.virt, from) {
-                    Some(inner) => inner.base,
-                    None => held.first,
-                };
-                push(
-                    &mut list,
-                    Move {
-                        from: Word {
-                            constant: false,
-                            index: source,
-                        },
-                        to: Word {
-                            constant: false,
-                            index: escape.base,
-                        },
-                        words: held.words,
+        for escape in self.survey.carried_out(from, edge.target) {
+            let own = self.shader.virtuals.get(escape.virt as usize);
+            push(
+                &mut list,
+                Move {
+                    from: Word {
+                        constant: false,
+                        index: own.ok_or(Refusal::Malformed)?.first,
                     },
-                )?;
-                widest = widest.max(held.words);
-            }
+                    to: Word {
+                        constant: false,
+                        index: escape.base,
+                    },
+                    words: escape.words,
+                },
+            )?;
+            widest = widest.max(escape.words);
         }
         if list.is_empty() {
             return Ok(());
@@ -774,6 +716,9 @@ impl Sel<'_> {
             },
         )?;
         let cycle = scratch..scratch + widest;
+        if !order.iter().any(|step| cycle.contains(&step.to.index)) {
+            self.temps.truncate(scratch as usize);
+        }
         for step in order {
             for k in 0..step.words {
                 let src = if step.from.constant {
@@ -804,370 +749,29 @@ impl Sel<'_> {
     }
 }
 
-/// For each block, the phis some lanes may reach unwritten — of a predicated
-/// block, which lanes that have ended pass too, or given by copies some lanes write
-/// alone: along a predicated edge, or on either side of a uniform choice, which
-/// predicates its copies by the choice — listed at the nearest of their
-/// block's dominators outside every loop the block is not in: it precedes
-/// every copy, and runs once however often a loop the block follows repeats.
-fn held_phis(shader: &Shader, flow: &Flow, nest: &Nest) -> Result<Vec<Vec<(Reg, u32)>>, Refusal> {
-    let mut held: Vec<Vec<(Reg, u32)>> = filled(shader.blocks.len(), Vec::new())?;
-    let predicated = |at: usize| flow.divergent.get(at).copied().unwrap_or(false);
-    for (at, block) in shader.blocks.iter().enumerate() {
-        let apart =
-            predicated(at) || matches!(block.term, Term::Conditional { .. } | Term::Switch { .. });
-        for edge in block.term.edges() {
-            if !apart && !predicated(edge.target as usize) {
-                continue;
-            }
-            let mut dominator = *flow
-                .idom
-                .get(edge.target as usize)
-                .ok_or(Refusal::Malformed)?;
-            while let Some(left) = nest
-                .around(dominator)
-                .filter(|&lp| !holds(shader, lp, edge.target))
-                .last()
-            {
-                let header = shader
-                    .loops
-                    .get(left as usize)
-                    .ok_or(Refusal::Malformed)?
-                    .header;
-                dominator = *flow.idom.get(header as usize).ok_or(Refusal::Malformed)?;
-            }
-            let list = held.get_mut(dominator as usize).ok_or(Refusal::Malformed)?;
-            for copy in &edge.copies {
-                if !list.iter().any(|&(reg, _)| reg == copy.to) {
-                    push(list, (copy.to, copy.words))?;
-                }
-            }
-        }
-    }
-    Ok(held)
-}
-
-/// Every private word held in scratch: those of a variable some access
-/// reaches through a pointer not constant.
-fn scratch_words(shader: &Shader) -> Result<Vec<bool>, Refusal> {
-    let mut scratch = filled(shader.private_words as usize, false)?;
-    let mut mark = |root: Root, ptr: Reg| {
-        if let Root::Private { first, words } = root {
-            if !ptr.is_constant() {
-                for w in first..first.saturating_add(words) {
-                    if let Some(slot) = scratch.get_mut(w as usize) {
-                        *slot = true;
-                    }
-                }
-            }
-        }
-    };
-    for block in &shader.blocks {
-        for inst in &block.insts {
-            match *inst {
-                Inst::Load { root, ptr, .. } | Inst::Store { root, ptr, .. } => mark(root, ptr),
-                Inst::Atomic { root, ptr, .. } | Inst::ArrayLength { root, ptr, .. } => {
-                    mark(root, ptr);
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(scratch)
-}
-
-/// The most block visits listing the landings each block lies in, over
-/// every landing together: a bound on the work deeply nested loops make.
-const MAX_LANDING_STEPS: usize = 1 << 24;
-
-/// The values used: each with the block it is used in.
-type Uses = Vec<(u32, u32)>;
-
-/// Each virtual's defining block, a phi's its own, its uses, and the values
-/// each divergent loop leaves; the blocks and uses only where a divergent
-/// loop or a skip landing inside a loop needs them.
-fn escapes(
-    shader: &mut Shader,
-    flow: &Flow,
-    nest: &Nest,
-    first_free: u32,
-) -> Result<(Vec<u32>, Uses, Vec<Escape>, u32), Refusal> {
-    let virtuals = shader.virtuals.len();
-    let mut def_block = filled(virtuals, u32::MAX)?;
-    let divergent_loops: Vec<u32> = (0u32..)
-        .zip(&shader.loops)
-        .filter(|(_, lp)| {
-            flow.divergent
-                .get(lp.header as usize)
-                .copied()
-                .unwrap_or(false)
-        })
-        .map(|(at, _)| at)
-        .collect();
-    let landing = flow.skip.iter().flatten().any(|skip| skip.to <= skip.last);
-    if divergent_loops.is_empty() && !landing {
-        return Ok((def_block, Vec::new(), Vec::new(), first_free));
-    }
-    let index = |virtuals: &[tairix_shaderir::ir::Virtual], reg: Reg| -> Option<usize> {
-        (!reg.is_constant())
-            .then(|| virtual_index(virtuals, reg))
-            .flatten()
-    };
-    let shader_virtuals = shader.virtuals.clone();
-    let blocks = core::mem::take(&mut shader.blocks);
-    let mut steps = core::mem::take(&mut shader.steps);
-    let mut images = core::mem::take(&mut shader.images);
-    let mut uses: Vec<(u32, u32)> = Vec::new();
-    let mut failed = false;
-    let mut blocks = blocks;
-    let mut parts = Parts {
-        steps: &mut steps,
-        images: &mut images,
-        plans: &shader.plans,
-    };
-    for (at, block) in (0u32..).zip(blocks.iter_mut()) {
-        for inst in &mut block.insts {
-            inst.visit(&mut parts, &mut |reg, named| {
-                if let Some(v) = index(&shader_virtuals, *reg) {
-                    if named.written {
-                        if let Some(slot) = def_block.get_mut(v) {
-                            *slot = at;
-                        }
-                    } else {
-                        failed |= u32::try_from(v)
-                            .ok()
-                            .is_none_or(|v| push(&mut uses, (v, at)).is_err());
-                    }
-                }
-            });
-        }
-        for edge in block.term.edges() {
-            for copy in &edge.copies {
-                if let Some(v) = index(&shader_virtuals, copy.to) {
-                    if let Some(slot) = def_block.get_mut(v) {
-                        *slot = edge.target;
-                    }
-                }
-                if let Some(v) = index(&shader_virtuals, copy.from) {
-                    failed |= u32::try_from(v)
-                        .ok()
-                        .is_none_or(|v| push(&mut uses, (v, at)).is_err());
-                }
-            }
-        }
-        let choice = match &block.term {
-            Term::Conditional { cond, .. } => Some(*cond),
-            Term::Switch { selector, .. } => Some(*selector),
-            Term::Branch(_) | Term::Barrier(_) | Term::Exit | Term::Kill => None,
-        };
-        if let Some(v) = choice.and_then(|reg| index(&shader_virtuals, reg)) {
-            failed |= u32::try_from(v)
-                .ok()
-                .is_none_or(|v| push(&mut uses, (v, at)).is_err());
-        }
-    }
-    shader.blocks = blocks;
-    shader.steps = steps;
-    shader.images = images;
-    if failed {
-        return Err(Refusal::OutOfMemory);
-    }
-    let (list, unused) = escaping(shader, flow, nest, &def_block, &uses, first_free)?;
-    Ok((def_block, uses, list, unused))
-}
-
-/// For each block, the virtuals to zero at its entry before it may be
-/// skipped: those defined in what a skip passes over and read where it lands.
-/// A skip stopped at its loop's latch lands in blocks the skipped block still
-/// dominates, so they may read what it passed; the list is the first block's
-/// skipping to that latch, whose entry precedes every other's. A phi is
-/// written along the edges into its block, before that block's entry, so the
-/// first block's own phis are whole there and never listed, while a phi
-/// copied along an edge from what the skip passes into where it lands is —
-/// but for one `held` makes whole before the skip, which lanes leaving the
-/// loop wrote alone and still hold.
-fn skipped(
-    shader: &Shader,
-    flow: &Flow,
-    def_block: &[u32],
-    uses: &[(u32, u32)],
-    held: &[Vec<(Reg, u32)>],
-) -> Result<Vec<Vec<u32>>, Refusal> {
-    let blocks = shader.blocks.len();
-    // The first block skipping to each landing, and the last its runs reach.
-    let mut lands: Vec<Option<(u32, u32)>> = filled(blocks, None)?;
-    for (at, skip) in (0u32..).zip(&flow.skip) {
-        let Some(skip) = skip.filter(|skip| skip.to <= skip.last) else {
-            continue;
-        };
-        let slot = lands.get_mut(skip.to as usize).ok_or(Refusal::Malformed)?;
-        *slot = Some(slot.map_or((at, skip.last), |(first, last)| {
-            (first.min(at), last.max(skip.last))
-        }));
-    }
-    let mut within: Vec<Vec<u32>> = filled(blocks, Vec::new())?;
-    let mut steps = 0usize;
-    for (to, land) in (0u32..).zip(&lands) {
-        let Some((_, last)) = *land else {
-            continue;
-        };
-        for b in to..=last {
-            steps += 1;
-            if steps > MAX_LANDING_STEPS {
-                return Err(Refusal::Budget);
-            }
-            push(within.get_mut(b as usize).ok_or(Refusal::Malformed)?, to)?;
-        }
-    }
-    let mut phi = filled(shader.virtuals.len(), false)?;
-    for block in &shader.blocks {
-        for edge in block.term.edges() {
-            for copy in &edge.copies {
-                if let Some(slot) =
-                    virtual_index(&shader.virtuals, copy.to).and_then(|v| phi.get_mut(v))
-                {
-                    *slot = true;
-                }
-            }
-        }
-    }
-    let mut zero: Vec<Vec<u32>> = filled(blocks, Vec::new())?;
-    for &(virt, block) in uses {
-        let def = def_block.get(virt as usize).copied().unwrap_or(u32::MAX);
-        let is_phi = phi.get(virt as usize).copied().unwrap_or(false);
-        for &to in within.get(block as usize).map_or(&[][..], Vec::as_slice) {
-            if let Some(Some((first, _))) = lands.get(to as usize) {
-                let passed = (*first..to).contains(&def) && !(is_phi && def == *first);
-                if passed {
-                    push(
-                        zero.get_mut(*first as usize).ok_or(Refusal::Malformed)?,
-                        virt,
-                    )?;
-                }
-            }
-        }
-    }
-    // The block whose terminator makes each phi whole, where `held` lists it.
-    let mut whole_at = filled(shader.virtuals.len(), u32::MAX)?;
-    for (at, list) in (0u32..).zip(held) {
-        for &(reg, _) in list {
-            let virt = virtual_index(&shader.virtuals, reg).ok_or(Refusal::Malformed)?;
-            *whole_at.get_mut(virt).ok_or(Refusal::Malformed)? = at;
-        }
-    }
-    // The phis copied along edges from what a skip passes into where it
-    // lands: on the skip's path no copy writes them.
-    for (from, block) in (0u32..).zip(&shader.blocks) {
-        for edge in block.term.edges() {
-            for &to in within
-                .get(edge.target as usize)
-                .map_or(&[][..], Vec::as_slice)
-            {
-                let Some(Some((first, _))) = lands.get(to as usize) else {
-                    continue;
-                };
-                if !(*first..to).contains(&from) {
-                    continue;
-                }
-                for copy in &edge.copies {
-                    let virt =
-                        virtual_index(&shader.virtuals, copy.to).ok_or(Refusal::Malformed)?;
-                    if whole_at.get(virt).is_some_and(|&at| at < *first) {
-                        continue;
-                    }
-                    let virt = u32::try_from(virt).map_err(|_| Refusal::Budget)?;
-                    push(
-                        zero.get_mut(*first as usize).ok_or(Refusal::Malformed)?,
-                        virt,
-                    )?;
-                }
-            }
-        }
-    }
-    for list in &mut zero {
-        list.sort_unstable();
-        list.dedup();
-    }
-    Ok(zero)
-}
-
-/// The values each divergent loop leaves: for each use outside a loop
-/// holding its value's definition, the loops it is used past, each a run of
-/// temporaries from `first_free` on.
-fn escaping(
-    shader: &Shader,
-    flow: &Flow,
-    nest: &Nest,
-    def_block: &[u32],
-    uses: &[(u32, u32)],
-    first_free: u32,
-) -> Result<(Vec<Escape>, u32), Refusal> {
-    let mut found: Vec<(u32, u32)> = Vec::new();
-    for &(virt, use_block) in uses {
-        let def = def_block.get(virt as usize).copied().unwrap_or(u32::MAX);
-        for lp in nest.around(def) {
-            if holds(shader, lp, use_block) {
-                break;
-            }
-            let header = shader
-                .loops
-                .get(lp as usize)
-                .ok_or(Refusal::Malformed)?
-                .header;
-            if flow
-                .divergent
-                .get(header as usize)
-                .copied()
-                .unwrap_or(false)
-            {
-                push(&mut found, (virt, lp))?;
-            }
-        }
-    }
-    found.sort_unstable();
-    found.dedup();
-    let mut free = first_free;
-    let mut list = Vec::new();
-    for (virt, lp) in found {
-        let words = shader
-            .virtuals
-            .get(virt as usize)
-            .ok_or(Refusal::Malformed)?
-            .words;
-        push(
-            &mut list,
-            Escape {
-                virt,
-                lp,
-                base: free,
-            },
-        )?;
-        free = free.checked_add(words).ok_or(Refusal::Budget)?;
-    }
-    Ok((list, free))
-}
-
 /// The machine blocks [`Sel::passed_over`] adds, and [`Sel::either`].
 const PASSED_OVER_BLOCKS: u32 = 2;
 pub(super) const EITHER_BLOCKS: u32 = 3;
 
-/// Each IR block's first machine block, after `entry` of the prologue's, and the
-/// end's: a block takes an entry check where it may be skipped, a case test for
-/// each of a uniform switch's literals, and what each store that joins words
-/// passes over, each of `most` at most.
-fn machine_blocks(
-    shader: &Shader,
-    flow: &Flow,
-    entry: u32,
-    (places, most): (&Places, usize),
-) -> Result<(Vec<u32>, u32), Refusal> {
+/// Each IR block's first machine block, after the prologue's, and the end's: a block
+/// takes an entry check where it may be skipped, a test of whether every lane has ended
+/// where a batch may come to its end either way, a case test for each of a uniform
+/// switch's literals, and what each store that joins words passes over, each of `most`
+/// at most.
+fn machine_blocks(survey: &Survey<'_>, most: usize) -> Result<(Vec<u32>, u32), Refusal> {
+    let (shader, flow) = (survey.shader, &survey.flow);
+    // An instruction stores two at best, the halves of a word.
+    let mut room = 2 * MAX_SELECTED;
     let mut first = Vec::new();
-    let mut next = entry;
+    let mut next = survey.entry;
     for (at, block) in shader.blocks.iter().enumerate() {
         push(&mut first, next)?;
         let divergent = flow.divergent.get(at).copied().unwrap_or(false);
         let mut count = 1u32;
         if flow.skip.get(at).copied().flatten().is_some() {
+            count += 1;
+        }
+        if flow.ended.get(at) == Some(&Some(Ended::Together)) {
             count += 1;
         }
         if let (
@@ -1185,7 +789,7 @@ fn machine_blocks(
             }
         }
         for inst in &block.insts {
-            if places.joins(shader, inst, most)? {
+            if survey.places.joins(shader, inst, (most, &mut room))? {
                 count = count
                     .checked_add(PASSED_OVER_BLOCKS)
                     .ok_or(Refusal::Budget)?;
@@ -1196,95 +800,43 @@ fn machine_blocks(
     Ok((first, next))
 }
 
-/// `shader`, `point`'s, selected to run as `runs` says, on `threads`, its stores
-/// waited for as `stores` says.
+/// The shader `survey` is of selected to run as `runs` says, the way `attempt` tries it.
 pub(super) fn select(
-    (shader, point): (&mut Shader, &EntryPoint),
-    flow: &Flow,
+    survey: &Survey<'_>,
     runs: Runs<'_>,
-    (threads, stores): (Threads, Stores),
+    attempt: Attempt,
 ) -> Result<Selected, Refusal> {
-    let virtual_words = shader.virtuals.last().map_or(0, |v| v.first + v.words);
-    let scratch = scratch_words(shader)?;
-    let private_base = virtual_words;
-    let shared_base = private_base
-        .checked_add(shader.private_words)
-        .ok_or(Refusal::Budget)?;
-    let fixed = shared_base
-        .checked_add(shader.shared_words)
-        .ok_or(Refusal::Budget)?;
-    let nest = Nest::of(shader)?;
-    let (def_block, uses, escapes, first_free) = escapes(shader, flow, &nest, fixed)?;
-    let shader: &Shader = shader;
-    let held = held_phis(shader, flow, &nest)?;
-    let skipped = skipped(shader, flow, &def_block, &uses, &held)?;
-    drop(uses);
-
-    let mut private = Vec::new();
-    let mut slots = 0u32;
-    for (w, in_scratch) in (0u32..).zip(&scratch) {
-        let held = if *in_scratch {
-            slots += 1;
-            Held::Scratch(slots - 1)
-        } else {
-            Held::Temp(private_base + w)
-        };
-        push(&mut private, held)?;
-    }
-    let shared = (shared_base..fixed).collect();
-
-    let places = Places::of(shader, virtual_words)?;
-    let entry = match runs {
-        Runs::Vertex(setting, _) => vertex::entry_blocks(shader, setting)?,
-        Runs::Compute(_) | Runs::Fragment(..) => 1,
-    };
-    let (first, end) = machine_blocks(shader, flow, entry, (&places, most_stored(threads)))?;
-    let mut by_loop: Vec<Vec<u32>> = filled(shader.loops.len(), Vec::new())?;
-    for (at, escape) in (0u32..).zip(&escapes) {
-        push(
-            by_loop
-                .get_mut(escape.lp as usize)
-                .ok_or(Refusal::Malformed)?,
-            at,
-        )?;
-    }
+    let (first, end) = machine_blocks(survey, most_stored(attempt.threads))?;
     let (fragment, quads) = match runs {
         Runs::Fragment(_, form) => (true, form.quads),
         Runs::Compute(_) | Runs::Vertex(..) => (false, false),
     };
     Sel {
-        shader,
-        point,
-        flow,
+        survey,
+        shader: survey.shader,
+        point: survey.point,
+        flow: &survey.flow,
         runs,
         quads,
-        threads,
-        stores,
+        attempt,
         blocks: Vec::new(),
         insts: Vec::new(),
-        temps: filled(first_free as usize, TempInfo::default())?,
+        selected: 0,
+        temps: filled(survey.free as usize, TempInfo::default())?,
         first,
         end,
         exec: None,
         flag_a: FlagA::Unknown,
+        decided: None,
         divergent: false,
         block: 0,
         payload: None,
         workgroup: None,
         at_hand: AtHand::default(),
-        places,
-        private,
-        shared,
-        scratch_slots: slots,
         scratch: None,
-        by_loop,
-        nest,
-        escapes,
-        def_block,
-        known: filled(virtual_words as usize, None)?,
+        known: filled(survey.virtual_words as usize, None)?,
+        placed: [None; 2],
         switches: fragment,
-        held_phis: held,
-        skipped,
         pending: super::memory::Pending::default(),
         records: Vec::new(),
         record_index: OrderedMap::new(),
@@ -1310,7 +862,7 @@ impl Sel<'_> {
         Ok(Selected {
             blocks: self.blocks,
             temps: self.temps,
-            scratch_slots: self.scratch_slots,
+            scratch_slots: self.survey.scratch_slots,
             scratch: self.scratch,
             switches: self.switches,
             exec: self.exec,
@@ -1334,7 +886,7 @@ impl Sel<'_> {
     /// Where each lane's scratch is to be found, where any private word is held
     /// there: spill code reads it too, so it is never spilled.
     fn scratch_temp(&mut self) -> Result<Option<u32>, Refusal> {
-        if self.scratch_slots == 0 {
+        if self.survey.scratch_slots == 0 {
             return Ok(None);
         }
         let base = self.temp()?;
@@ -1356,7 +908,7 @@ impl Sel<'_> {
     /// Whether each private word is one of what the stage is fed, and so
     /// written before its blocks run.
     fn fed(&self) -> Result<Vec<bool>, Refusal> {
-        let mut fed = filled(self.private.len(), false)?;
+        let mut fed = filled(self.survey.private.len(), false)?;
         for port in &self.shader.inputs {
             for word in port.first..port.first.saturating_add(port.words) {
                 *fed.get_mut(word as usize).ok_or(Refusal::Malformed)? = true;
@@ -1383,26 +935,20 @@ impl Sel<'_> {
             self.mov(Loc::Temp(exec), Src::Imm(super::imm(0)?), false)?;
             self.exec = Some(exec);
         }
-        for (held, fed) in self.private.clone().into_iter().zip(self.fed()?) {
+        let survey = self.survey;
+        for (&held, fed) in survey.private.iter().zip(self.fed()?) {
             if let (Held::Temp(t), false) = (held, fed) {
-                self.mov(Loc::Temp(t), Src::Imm(super::imm(0)?), false)?;
+                self.zeroed(t..t + 1)?;
             }
         }
-        for t in self.shared.clone() {
-            self.mov(Loc::Temp(t), Src::Imm(super::imm(0)?), false)?;
-        }
+        self.zeroed(survey.shared.clone())?;
         // A value a divergent loop leaves is written by the lanes leaving
         // alone, so its register is whole before any of them does.
-        for escape in self.escapes.clone() {
-            let words = self
-                .shader
-                .virtuals
-                .get(escape.virt as usize)
-                .ok_or(Refusal::Malformed)?
-                .words;
-            for k in 0..words {
-                self.mov(Loc::Temp(escape.base + k), Src::Imm(super::imm(0)?), false)?;
-            }
+        for escape in &survey.escapes {
+            self.zeroed(escape.base..escape.base + escape.words)?;
+        }
+        for &virt in &survey.unwritten {
+            self.zeroed_virtual(virt)?;
         }
         self.zero_scratch()?;
         self.give_builtins()?;
@@ -1422,10 +968,28 @@ impl Sel<'_> {
         self.close(Exit::Next)
     }
 
+    /// Each temporary of `temps` zeroed in every lane.
+    fn zeroed(&mut self, temps: Range<u32>) -> Result<(), Refusal> {
+        for t in temps {
+            self.mov(Loc::Temp(t), Src::Imm(super::imm(0)?), false)?;
+        }
+        Ok(())
+    }
+
+    /// The same of each of virtual register `virt`'s.
+    fn zeroed_virtual(&mut self, virt: u32) -> Result<(), Refusal> {
+        let of = self.shader.virtuals.get(virt as usize);
+        let of = of.ok_or(Refusal::Malformed)?;
+        self.zeroed(of.first..of.first + of.words)
+    }
+
     /// One IR block: its entry, its instructions and its terminator.
     fn select_block(&mut self, at: u32) -> Result<(), Refusal> {
-        let shader = self.shader;
+        let (shader, survey) = (self.shader, self.survey);
         let block = shader.blocks.get(at as usize).ok_or(Refusal::Malformed)?;
+        let gathered = self.attempt.gathered;
+        let gathered = survey.gathered.get(at as usize).filter(|_| gathered);
+        let insts = gathered.filter(|insts| !insts.is_empty());
         self.block = at;
         self.divergent = self
             .flow
@@ -1433,8 +997,11 @@ impl Sel<'_> {
             .get(at as usize)
             .copied()
             .unwrap_or(false);
+        if self.flow.unreached(at) {
+            return self.close(Exit::Next);
+        }
         self.entry(at)?;
-        for inst in &block.insts {
+        for inst in insts.unwrap_or(&block.insts) {
             self.select_inst(inst)?;
         }
         self.terminate(at, &block.term)
@@ -1443,6 +1010,7 @@ impl Sel<'_> {
     /// The lanes waiting for block `at` enabled, the block skipped where no
     /// lane runs it; a converged block's lanes all enabled.
     fn entry(&mut self, at: u32) -> Result<(), Refusal> {
+        let decided = self.decided.take();
         let Some(exec) = self.exec else {
             return Ok(());
         };
@@ -1452,31 +1020,36 @@ impl Sel<'_> {
             }
             return Ok(());
         }
-        let shader = self.shader;
-        // Each block's entry is selected once, so its list is taken.
-        let zero = self
-            .skipped
-            .get_mut(at as usize)
-            .map(core::mem::take)
-            .unwrap_or_default();
-        for virt in zero {
-            let held = shader
-                .virtuals
-                .get(virt as usize)
-                .ok_or(Refusal::Malformed)?;
-            for k in 0..held.words {
-                self.mov(Loc::Temp(held.first + k), Src::Imm(super::imm(0)?), false)?;
-            }
+        for &virt in self.survey.skipped.get(at as usize).into_iter().flatten() {
+            self.zeroed_virtual(virt)?;
         }
+        if self.flow.falls.get(at as usize) != Some(&true) {
+            self.enabled(at, exec)?;
+        }
+        self.flag_a = FlagA::Unknown;
+        if let Some(skip) = self.flow.skip.get(at as usize).copied().flatten() {
+            let (cond, flag) = if let Some(cond) = decided {
+                (cond, FlagA::Unknown)
+            } else {
+                self.activity()?;
+                (BranchCond::AllNa, FlagA::Active)
+            };
+            let target = self.landing(skip.to)?;
+            self.close(Exit::Branch {
+                cond,
+                ignore: self.silent(),
+                target,
+                otherwise: None,
+            })?;
+            self.flag_a = flag;
+        }
+        Ok(())
+    }
+
+    /// The lanes waiting for block `at` enabled.
+    fn enabled(&mut self, at: u32, exec: u32) -> Result<(), Refusal> {
         let waiting = self.konst(Self::waiting(at)?)?;
-        let mut test = MInst::alu(
-            Op::Add(AddOp::Xor),
-            Some(Loc::Magic(Magic::Nop)),
-            Some(Src::Loc(Loc::Temp(exec))),
-            Some(waiting),
-        );
-        test.push = Push::Z;
-        self.emit(test)?;
+        self.equal_test(Src::Loc(Loc::Temp(exec)), waiting)?;
         let mut enable = MInst::alu(
             Op::Mul(MulOp::Mov),
             Some(Loc::Temp(exec)),
@@ -1484,46 +1057,25 @@ impl Sel<'_> {
             None,
         );
         enable.cond = Cond::IfA;
-        self.emit(enable)?;
-        if let Some(skip) = self.flow.skip.get(at as usize).copied().flatten() {
-            self.flag_a = FlagA::Unknown;
-            self.activity()?;
-            let target = self.landing(skip.to)?;
-            self.close(Exit::Branch {
-                cond: BranchCond::AllNa,
-                ignore: self.silent(),
-                target,
-                otherwise: None,
-            })?;
-            self.flag_a = FlagA::Active;
-        } else {
-            self.flag_a = FlagA::Unknown;
-        }
-        Ok(())
+        self.emit(enable)
     }
 
     /// Block `at`'s terminator, the phis it dominates that lanes write apart
     /// made whole first.
     fn terminate(&mut self, at: u32, term: &Term) -> Result<(), Refusal> {
         self.flush()?;
-        for (reg, words) in self.held_phis.get(at as usize).cloned().unwrap_or_default() {
-            for k in 0..words {
-                let d = Self::dst(reg, k)?;
-                self.mov(d, Src::Imm(super::imm(0)?), false)?;
-            }
+        for &(reg, words) in self.survey.held_phis.get(at as usize).into_iter().flatten() {
+            let first = Self::own_temp(reg, 0)?;
+            self.zeroed(first..first + words)?;
         }
         if let Term::Barrier(_) = term {
             self.barrier()?;
         }
+        if let Some(on) = self.flow.drops.get(at as usize).copied().flatten() {
+            return self.discard_some(at, term, on);
+        }
         // A choice that varies splits the lanes even from a converged block.
-        let splits = match term {
-            Term::Conditional { cond, .. } => !cond.is_uniform(),
-            Term::Switch {
-                selector, edges, ..
-            } => edges.len() > 1 && !selector.is_uniform(),
-            Term::Branch(_) | Term::Barrier(_) | Term::Exit | Term::Kill => false,
-        };
-        if self.divergent || splits {
+        if self.divergent || varies(term) {
             return self.terminate_divergent(at, term);
         }
         let next = at + 1;
@@ -1534,14 +1086,7 @@ impl Sel<'_> {
             }
             Term::Conditional { cond, then, other } => {
                 let value = self.src(*cond, 0)?;
-                let mut test = MInst::alu(
-                    Op::Mul(MulOp::Mov),
-                    Some(Loc::Magic(Magic::Nop)),
-                    Some(value),
-                    None,
-                );
-                test.push = Push::Z;
-                self.emit(test)?;
+                self.zero_test(value)?;
                 // Flag A is set where the condition is false.
                 self.copies(at, then, Cond::IfNa)?;
                 self.copies(at, other, Cond::IfA)?;
@@ -1605,6 +1150,26 @@ impl Sel<'_> {
         }
     }
 
+    /// The lanes the condition of `term`, which ends block `at`, holds of, or where not `on`
+    /// those it does not, discarded; and every lane on to where the rest go.
+    fn discard_some(&mut self, at: u32, term: &Term, on: bool) -> Result<(), Refusal> {
+        let Term::Conditional { cond, then, other } = term else {
+            return Err(Refusal::Malformed);
+        };
+        let value = self.src(*cond, 0)?;
+        // Flag A is set where the condition is false.
+        self.zero_test(value)?;
+        let (kept, discarded) = if on {
+            (other, Cond::IfNa)
+        } else {
+            (then, Cond::IfA)
+        };
+        self.uncover(discarded)?;
+        self.copies(at, kept, Cond::Always)?;
+        // Past the next, which none of them comes to.
+        self.jump(kept.target, at + 2)
+    }
+
     /// An unconditional jump to IR block `target`, nothing where it is the
     /// next.
     fn jump(&mut self, target: u32, next: u32) -> Result<(), Refusal> {
@@ -1639,14 +1204,7 @@ impl Sel<'_> {
             let edge = edges.get(edge as usize).ok_or(Refusal::Malformed)?;
             let literal = u32::try_from(literal).map_err(|_| Refusal::Malformed)?;
             let k = self.konst(literal)?;
-            let mut test = MInst::alu(
-                Op::Add(AddOp::Xor),
-                Some(Loc::Magic(Magic::Nop)),
-                Some(value),
-                Some(k),
-            );
-            test.push = Push::Z;
-            self.emit(test)?;
+            self.equal_test(value, k)?;
             self.copies(at, edge, Cond::IfA)?;
             let target = self.landing(edge.target)?;
             self.close(Exit::Branch {
@@ -1663,7 +1221,7 @@ impl Sel<'_> {
 
     /// A predicated block's terminator: each edge's lanes given their copies
     /// and their next block, a loop's header branched back to while any
-    /// lane waits for it.
+    /// lane waits for it, and the end gone to where every lane has ended.
     #[expect(
         clippy::too_many_lines,
         reason = "one arm per terminator, then the loop's branch back"
@@ -1675,39 +1233,47 @@ impl Sel<'_> {
         // Where the block may branch back, a lane leaving for the next block
         // waits for it: execution returns to the header before reaching it.
         let returns = term.edges().any(|edge| edge.target <= at);
-        let mut leave = |sel: &mut Self, edge: &Edge, explicit: bool| -> Result<(), Refusal> {
-            sel.copies(at, edge, Cond::IfA)?;
-            if explicit || returns || edge.target != next {
-                let to = sel.konst(Self::waiting(edge.target)?)?;
-                let mut set =
-                    MInst::alu(Op::Mul(MulOp::Mov), Some(Loc::Temp(exec)), Some(to), None);
-                set.cond = Cond::IfA;
-                sel.emit(set)?;
-            }
-            if edge.target <= at {
-                back = Some(edge.target);
-            }
-            Ok(())
-        };
+        let mut leave =
+            |sel: &mut Self, edge: &Edge, (explicit, cond): (bool, Cond)| -> Result<(), Refusal> {
+                sel.copies(at, edge, cond)?;
+                if explicit || returns || edge.target != next {
+                    let to = sel.konst(Self::waiting(edge.target)?)?;
+                    let mut set =
+                        MInst::alu(Op::Mul(MulOp::Mov), Some(Loc::Temp(exec)), Some(to), None);
+                    set.cond = cond;
+                    sel.emit(set)?;
+                }
+                if edge.target <= at {
+                    back = Some(edge.target);
+                }
+                Ok(())
+            };
         match term {
             Term::Branch(edge) | Term::Barrier(edge) => {
                 self.activity()?;
-                leave(self, edge, false)?;
+                leave(self, edge, (false, Cond::IfA))?;
+            }
+            // Every lane runs it, so what its condition is tells all of them apart.
+            Term::Conditional { cond, then, other } if !self.divergent => {
+                let value = self.src(*cond, 0)?;
+                self.zero_test(value)?;
+                leave(self, then, (false, Cond::IfNa))?;
+                leave(self, other, (false, Cond::IfA))?;
+                if self.flow.falls.get(next as usize) == Some(&true) {
+                    self.decided = match (then.target == next, other.target == next) {
+                        (true, false) => Some(BranchCond::AllA),
+                        (false, true) => Some(BranchCond::AllNa),
+                        _ => None,
+                    };
+                }
             }
             Term::Conditional { cond, then, other } => {
                 let value = self.src(*cond, 0)?;
                 for (edge, update) in [(then, Update::AndNz), (other, Update::AndZ)] {
                     self.flag_a = FlagA::Unknown;
                     self.activity()?;
-                    let mut test = MInst::alu(
-                        Op::Mul(MulOp::Mov),
-                        Some(Loc::Magic(Magic::Nop)),
-                        Some(value),
-                        None,
-                    );
-                    test.update = update;
-                    self.emit(test)?;
-                    leave(self, edge, false)?;
+                    self.update(Op::Mul(MulOp::Mov), value, None, update)?;
+                    leave(self, edge, (false, Cond::IfA))?;
                 }
             }
             Term::Switch {
@@ -1727,21 +1293,14 @@ impl Sel<'_> {
                     let k = self.konst(literal)?;
                     self.flag_a = FlagA::Unknown;
                     self.activity()?;
-                    let mut test = MInst::alu(
-                        Op::Add(AddOp::Xor),
-                        Some(Loc::Magic(Magic::Nop)),
-                        Some(value),
-                        Some(k),
-                    );
-                    test.update = Update::AndZ;
-                    self.emit(test)?;
+                    self.update(Op::Add(AddOp::Xor), value, Some(k), Update::AndZ)?;
                     // Every matched lane leaves, so the default sees only the rest.
-                    leave(self, edge, true)?;
+                    leave(self, edge, (true, Cond::IfA))?;
                 }
                 let edge = edges.get(*default as usize).ok_or(Refusal::Malformed)?;
                 self.flag_a = FlagA::Unknown;
                 self.activity()?;
-                leave(self, edge, false)?;
+                leave(self, edge, (false, Cond::IfA))?;
             }
             Term::Exit | Term::Kill => {
                 self.activity()?;
@@ -1759,25 +1318,37 @@ impl Sel<'_> {
                 self.emit(set)?;
             }
         }
+        let ended = self.flow.ended.get(at as usize).copied().flatten();
+        let past = (ended == Some(Ended::All)).then_some(self.end);
         if let Some(header) = back {
             let waiting = self.konst(Self::waiting(header)?)?;
-            let mut test = MInst::alu(
-                Op::Add(AddOp::Xor),
-                Some(Loc::Magic(Magic::Nop)),
-                Some(Src::Loc(Loc::Temp(exec))),
-                Some(waiting),
-            );
-            test.push = Push::Z;
-            self.emit(test)?;
+            self.equal_test(Src::Loc(Loc::Temp(exec)), waiting)?;
             let target = self.landing(header)?;
-            return self.close(Exit::Branch {
+            self.close(Exit::Branch {
                 cond: BranchCond::AnyA,
                 ignore: self.silent(),
                 target,
+                otherwise: past,
+            })?;
+        } else {
+            self.close(past.map_or(Exit::Next, |target| Exit::Branch {
+                cond: BranchCond::Always,
+                ignore: MsfIgnore::None,
+                target,
                 otherwise: None,
-            });
+            }))?;
         }
-        self.close(Exit::Next)
+        if ended != Some(Ended::Together) {
+            return Ok(());
+        }
+        let waiting = self.konst(self.ended()?)?;
+        self.equal_test(Src::Loc(Loc::Temp(exec)), waiting)?;
+        self.close(Exit::Branch {
+            cond: BranchCond::AllA,
+            ignore: self.silent(),
+            target: self.end,
+            otherwise: None,
+        })
     }
 
     /// The end's block, which every lane reaches: what the stage gives
@@ -1801,7 +1372,12 @@ impl Sel<'_> {
     /// The private word `word` as the lanes' blocks left it: one held in
     /// scratch there once the queue is flushed.
     pub(super) fn left(&mut self, word: u32) -> Result<Src, Refusal> {
-        match *self.private.get(word as usize).ok_or(Refusal::Malformed)? {
+        match *self
+            .survey
+            .private
+            .get(word as usize)
+            .ok_or(Refusal::Malformed)?
+        {
             Held::Temp(t) => Ok(Src::Loc(Loc::Temp(t))),
             Held::Scratch(slot) => {
                 let t = self.temp()?;
@@ -1859,28 +1435,25 @@ impl Sel<'_> {
             inst,
             Inst::Load { .. } | Inst::Store { .. } | Inst::Atomic { .. } | Inst::Chain { .. }
         );
-        if !access && (self.stores == Stores::Settled || self.pending.has_loads()) {
+        if !access && (self.attempt.stores == Stores::Settled || self.waits(inst)) {
             self.flush()?;
         }
         match *inst {
             Inst::Copy { dst, src, words } => {
                 for k in 0..words {
-                    let known = self.constant(src, k);
-                    let s = match known {
-                        Some(value) => self.konst(value)?,
-                        None => self.src(src, k)?,
+                    let of = self.copy_of(src, k);
+                    let s = match of {
+                        Some(Copied::Constant(value)) => self.konst(value)?,
+                        _ => self.src(src, k)?,
                     };
-                    self.know(dst, k, known)?;
+                    self.know(dst, k, of)?;
                     self.mov(Self::dst(dst, k)?, s, false)?;
                 }
                 Ok(())
             }
             Inst::Zero { dst, words } => {
-                for k in 0..words {
-                    let d = Self::dst(dst, k)?;
-                    self.mov(d, Src::Imm(super::imm(0)?), false)?;
-                }
-                Ok(())
+                let first = Self::own_temp(dst, 0)?;
+                self.zeroed(first..first + words)
             }
             Inst::Map1 {
                 op,
@@ -2057,3 +1630,7 @@ impl Sel<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "select_tests.rs"]
+mod tests;

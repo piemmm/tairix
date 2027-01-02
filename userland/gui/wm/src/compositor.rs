@@ -395,6 +395,8 @@ pub struct Compositor {
     /// Moves on whenever a window joins or leaves the stack or the stack's
     /// order changes.
     stack_generation: u64,
+    /// Moves on whenever a window is shown or hidden.
+    shown_generation: u64,
     /// How far apart two presses on one thing may be and still be one
     /// double-click: the seat's one interval, which the title bars pair under
     /// and the session publishes to every application.
@@ -613,6 +615,7 @@ impl Compositor {
             fast_paths: FastPaths::ALL,
             next_id: 1,
             stack_generation: 0,
+            shown_generation: 0,
             double_click: DOUBLE_CLICK_DEFAULT,
             refresh_rate: RefreshRate::ASSUMED,
         };
@@ -2145,9 +2148,13 @@ impl Compositor {
     /// floating over the desktop and one hidden for its own reasons stays
     /// hidden.
     pub fn set_visible(&mut self, id: WindowId, visible: bool) -> bool {
+        let moves = self.window(id).is_some_and(|w| w.is_visible() != visible);
         let known = self.mutate(id, |w| w.set_visible(visible));
         if !known {
             return false;
+        }
+        if moves {
+            self.shown_generation = self.shown_generation.wrapping_add(1);
         }
         if self.window(id).is_some_and(|w| w.parent().is_none()) {
             self.carry_family_visibility(id, visible);
@@ -2164,8 +2171,12 @@ impl Compositor {
             {
                 self.request_redraw(id);
             }
-        } else if let Some(index) = self.windows.iter().position(|w| w.id() == id) {
-            let _ = self.take_content_under_pressure(index, self.pressure.sample());
+        } else {
+            // Asked when it is next shown, if it then has nothing to show.
+            self.pending_redraws.retain(|&pending| pending != id);
+            if let Some(index) = self.index_of(id) {
+                let _ = self.take_content_under_pressure(index, self.pressure.sample());
+            }
         }
         true
     }
@@ -2640,6 +2651,14 @@ impl Compositor {
     #[must_use]
     pub const fn stack_generation(&self) -> u64 {
         self.stack_generation
+    }
+
+    /// Moves on whenever a window is shown or hidden
+    /// ([`set_visible`](Self::set_visible)), as
+    /// [`stack_generation`](Self::stack_generation) does with the stack.
+    #[must_use]
+    pub const fn shown_generation(&self) -> u64 {
+        self.shown_generation
     }
 
     /// The stack's order or membership changed: its new generation.

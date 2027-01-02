@@ -7,7 +7,7 @@ use tairix_raster::mesh::{Depth, EdgeNear, Toward};
 use tairix_raster::surface::Surface;
 use tairix_raster::view::Perspective;
 
-use super::{Atmosphere, Sky, Sun, MIST_CEILING, UNSHADED};
+use super::{Atmosphere, Sky, SkyRows, Sun, MIST_CEILING, UNSHADED};
 use crate::raster::{GBuffer, Texel};
 use crate::terrain::VIEW_RANGE;
 
@@ -17,20 +17,34 @@ const HEIGHT: u32 = 24;
 /// A camera looking north and gently down, so the sky fills the top of the
 /// screen and the ground the bottom.
 fn camera() -> Perspective {
+    looking(-0.2, 30.0, 256.0)
+}
+
+/// A camera looking north and `rise` up, `focal` pixels from its screen and seeing
+/// nothing nearer than `near`.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a view's axes are reals, one of them another turned over"
+)]
+fn looking(rise: f64, focal: f64, near: f64) -> Perspective {
     Perspective::new(
         [0.0, 0.0, 10_000.0],
-        [0.0, -0.98, -0.2],
+        [0.0, -0.98, rise],
         [1.0, 0.0, 0.0],
-        [0.0, 0.2, -0.98],
-        30.0,
+        [0.0, -rise, -0.98],
+        focal,
         (WIDTH, HEIGHT),
-        256.0,
+        near,
     )
     .expect("a camera")
 }
 
 fn atmosphere(sun: &Sun, lit: bool) -> Atmosphere {
-    Atmosphere::new(sun, Sky::daylight(), &camera(), HEIGHT, lit).expect("room")
+    let mut atmosphere = Atmosphere::default();
+    atmosphere
+        .fold(sun, Sky::daylight(), &camera(), lit)
+        .expect("room");
+    atmosphere
 }
 
 /// A grey surface on high ground just ahead, out of the mist and the fog.
@@ -52,7 +66,7 @@ fn grey(normal: [i8; 2]) -> (Depth, Pixel, Texel) {
 
 /// The light `atmosphere` gives the surface `(depth, albedo, texel)`.
 fn lit(atmosphere: &Atmosphere, (depth, albedo, texel): (Depth, Pixel, Texel)) -> Pixel {
-    atmosphere.shade(depth, albedo, texel, 0)
+    atmosphere.surface(depth, albedo, texel)
 }
 
 fn brightness(pixel: Pixel) -> u32 {
@@ -189,10 +203,67 @@ fn the_figures_are_lit_by_the_sun_the_harness_measures_them_under() {
 /// The frame `buffer` composites to.
 fn composited(atmosphere: &Atmosphere, buffer: &GBuffer) -> Surface {
     let mut target = Surface::new(WIDTH, HEIGHT).expect("a surface");
+    let mut sky = SkyRows::default();
+    sky.fold(atmosphere.sky(), &camera(), HEIGHT).expect("room");
     for mut band in target.row_bands_mut(0..HEIGHT, HEIGHT) {
-        atmosphere.composite(buffer, &mut band);
+        atmosphere.composite(buffer, &sky, &mut band);
     }
     target
+}
+
+/// What is folded over the last frame's light and sky is what is folded for this one
+/// alone, whichever of the sun, the sky, the view and its height moved between them.
+#[test]
+fn a_table_kept_from_the_last_frame_is_the_one_this_frame_folds() {
+    let (day, noon) = (
+        Sun::daylight(),
+        Sun::new(5, -2, Sun::daylight().warm, Color::rgb(9, 9, 9), 90),
+    );
+    let dusk = Sky {
+        horizon: Color::rgb(210, 120, 60),
+        ..Sky::daylight()
+    };
+    let deep = Sky {
+        zenith: Color::rgb(12, 20, 60),
+        ..dusk
+    };
+    let level = camera();
+    let frames = [
+        (day, Sky::daylight(), level, HEIGHT, true),
+        (day, Sky::daylight(), level, HEIGHT, false),
+        (noon, Sky::daylight(), level, HEIGHT, true),
+        (noon, dusk, level, HEIGHT, true),
+        (noon, deep, level, HEIGHT, true),
+        (noon, deep, looking(0.3, 30.0, 256.0), HEIGHT, true),
+        (noon, deep, looking(0.3, 41.0, 256.0), HEIGHT, true),
+        (noon, deep, looking(0.3, 41.0, 64.0), HEIGHT, true),
+        (noon, deep, looking(0.3, 41.0, 64.0), HEIGHT - 5, true),
+        (day, Sky::daylight(), level, HEIGHT, true),
+    ];
+    let fold = |(air, rows): &mut (Atmosphere, SkyRows), at: usize| {
+        let (sun, sky, view, height, lit) = &frames[at];
+        air.fold(sun, *sky, view, *lit).expect("room");
+        rows.fold(sky, view, *height).expect("room");
+    };
+    let mut kept = (Atmosphere::default(), SkyRows::default());
+    let mut last = None;
+    for at in 0..frames.len() {
+        fold(&mut kept, at);
+        let mut alone = (Atmosphere::default(), SkyRows::default());
+        fold(&mut alone, at);
+        let tables = |(air, rows): &(Atmosphere, SkyRows)| {
+            (
+                air.tints.clone(),
+                air.fog.clone(),
+                rows.rows.clone(),
+                air.sky,
+            )
+        };
+        let folded = tables(&kept);
+        assert!(folded == tables(&alone), "frame {at} kept what had moved");
+        assert!(last != Some(folded.clone()), "frame {at} moves nothing");
+        last = Some(folded);
+    }
 }
 
 #[test]

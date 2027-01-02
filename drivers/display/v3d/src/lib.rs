@@ -22,7 +22,8 @@
 //! queues, and [`hang`] what it reads of the GPU as a reset stops work. The GPU
 //! is served through `lib/gpu` ([`backend`], [`info`]) over a [`platform`]: the
 //! kernel's DMA contexts and reset, the GPU's register windows, and the compile
-//! sandbox. Its memory is copied as [`carved`] says.
+//! sandbox. Its memory is copied a piece at a time, each caller's in turn
+//! ([`tairix_gpu::Pieced`]).
 
 #![no_std]
 // Each table of every variant is sized by the compiler's own count of them,
@@ -36,7 +37,6 @@ extern crate alloc;
 
 pub mod admit;
 pub mod backend;
-pub mod carved;
 pub mod cl;
 pub mod compile;
 pub mod csd;
@@ -51,6 +51,7 @@ pub mod info;
 mod kept;
 pub mod layout;
 pub mod lists;
+mod lookup;
 #[cfg(feature = "test-support")]
 pub mod model;
 mod moves;

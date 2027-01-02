@@ -204,6 +204,8 @@ pub(crate) trait Host: Send + Sync {
 pub(crate) trait Served: Host {
     /// The device's clock, which every deadline is read from.
     fn now(&self) -> u64;
+    /// Whether each thing made of a context may wait behind another being made.
+    fn makes_in_turn(&self) -> bool;
     /// What the device has done, and the clocks it does it at; none for one
     /// that is this process's own CPU. Waits on whoever serves those clocks,
     /// so never asked on a serve loop.
@@ -575,6 +577,10 @@ impl<B: Backend> Host for Shared<B> {
 impl<B: Backend> Served for Shared<B> {
     fn now(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    fn makes_in_turn(&self) -> bool {
+        B::IN_TURN
     }
 
     fn usage(&self) -> Option<GpuUsage> {

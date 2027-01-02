@@ -3,7 +3,8 @@
 use tairix_util::mathf;
 
 use super::{
-    carry, check, level, near, shaded, Hoop, Ring, Stretch, BANDS, LEVELS, MAX_RINGS, STRIP,
+    carry, check, level, near, shaded, Above, Ends, Far, Hoop, Ring, Stretch, BANDS, LEVELS,
+    MAX_RINGS, MOST_MITRE, STRIP,
 };
 use crate::frame::{Basis, Body, Rotation};
 use crate::species::SKIN;
@@ -32,6 +33,23 @@ fn rest() -> (Body, Basis) {
     (Body::ORIGIN, Basis::IDENTITY)
 }
 
+/// The ends of a part whose far one is carried in `frame` by a joint at `rest`.
+const fn reaching(frame: (Body, Basis), rest: (Body, Basis)) -> Ends {
+    Ends {
+        above: None,
+        below: false,
+        far: Some(Far { frame, rest }),
+    }
+}
+
+/// The same of one another part begins at the end of.
+const fn met(frame: (Body, Basis), rest: (Body, Basis)) -> Ends {
+    Ends {
+        below: true,
+        ..reaching(frame, rest)
+    }
+}
+
 /// A ring is where its joint says it is, and its cross-section is square to
 /// the surface it sits on.
 #[test]
@@ -41,8 +59,7 @@ fn a_carried_ring_sits_where_its_joint_puts_it() {
         Stretch::NONE,
         Body::new(1.0, 0.0, 0.0),
         rest(),
-        None,
-        None,
+        Ends::FREE,
     )
     .expect("carries");
     assert_eq!(hoops.len(), STRAIGHT.len());
@@ -70,8 +87,7 @@ fn a_bound_ring_follows_the_joint_that_carries_it() {
         Stretch::NONE,
         Body::ORIGIN,
         rest(),
-        Some(far),
-        Some((rest_at, Basis::IDENTITY)),
+        reaching(far, (rest_at, Basis::IDENTITY)),
     )
     .expect("carries");
 
@@ -79,11 +95,134 @@ fn a_bound_ring_follows_the_joint_that_carries_it() {
     // where that joint's own frame puts it.
     assert!(close(hoops[2].at.forward, rest_at.forward) && close(hoops[2].at.up, rest_at.up));
     // The middle ring went halfway, which is the bend.
-    let straight = carry(&SPAN, Stretch::NONE, Body::ORIGIN, rest(), None, None).expect("carries");
+    let straight = carry(&SPAN, Stretch::NONE, Body::ORIGIN, rest(), Ends::FREE).expect("carries");
     let moved = hoops[1].at.plus(straight[1].at.scaled(-1.0)).length();
     assert!(moved > 0.0, "a bound ring must move at all");
     // And the ring bound to neither end did not.
     assert!(close(hoops[0].at.length(), 0.0));
+}
+
+/// Two limbs that meet at a joint are cut along the mitre between them: the one's last ring
+/// is the other's first at any bend and however much wider the other was made, wider along
+/// the bend as a cut aslant is, up to a bound, and no wider across it.
+#[test]
+fn two_limbs_that_meet_share_a_ring_at_any_bend() {
+    let wider = Stretch {
+        wide: 1.3,
+        deep: 0.8,
+        ..Stretch::NONE
+    };
+    for bend in [0.0, 0.3, 0.9, 1.6, 2.4] {
+        let joint = Body::new(0.0, 0.0, -10.0);
+        let below = Basis::of(Rotation::new(bend, 0.0, 0.0));
+        let upper = carry(
+            &SPAN,
+            Stretch::NONE,
+            Body::ORIGIN,
+            rest(),
+            met((joint, below), (joint, Basis::IDENTITY)),
+        )
+        .expect("carries");
+        let lower = carry(
+            &SPAN,
+            wider,
+            Body::ORIGIN,
+            (joint, below),
+            Ends {
+                above: Some(Above {
+                    basis: Basis::IDENTITY,
+                    girth: (3.0, 3.0),
+                }),
+                ..Ends::FREE
+            },
+        )
+        .expect("carries");
+        assert!(close(lower[1].wide.length(), 3.9), "its next is its own");
+        let (last, first) = (upper[2], lower[0]);
+        for (one, other) in [
+            (last.at, first.at),
+            (last.wide, first.wide),
+            (last.deep, first.deep),
+        ] {
+            let apart = one.plus(other.scaled(-1.0)).length();
+            assert!(apart < SLACK, "bent {bend} they are {apart} apart");
+        }
+        let aslant = mathf::fmin(1.0 / mathf::cos(bend * 0.5), MOST_MITRE);
+        let (across, along) = (last.wide.length(), last.deep.length());
+        assert!(close(across, 3.0), "bent {bend} it is {across} across");
+        assert!(
+            close(along, 3.0 * aslant),
+            "bent {bend} it is {along} along"
+        );
+        // Unmet, a limb ends square to itself.
+        let free = carry(
+            &SPAN,
+            Stretch::NONE,
+            Body::ORIGIN,
+            (joint, below),
+            Ends::FREE,
+        );
+        let square = free.expect("carries")[0];
+        assert!(close(square.deep.dot(below.up), 0.0) && close(square.deep.length(), 3.0));
+        let unmet = carry(
+            &SPAN,
+            Stretch::NONE,
+            Body::ORIGIN,
+            rest(),
+            reaching((joint, below), (joint, Basis::IDENTITY)),
+        );
+        let last = unmet.expect("carries")[2];
+        assert!(close(last.deep.dot(last.along), 0.0) && close(last.deep.length(), 3.0));
+    }
+}
+
+/// A ring cut aslant shows the camera the half of it the limb it is cut from does: each of
+/// its boundaries is where that boundary of the limb comes to the cut, from wherever it is
+/// seen and however far the joint is bent, until the cut is held short; and then its edges are
+/// the limb's own still. So no strip crosses another on its way to the joint.
+#[test]
+fn a_cut_shows_the_half_its_limb_does() {
+    // Straight to its end, which the far joint alone carries.
+    const LIMB: [Ring; 2] = [
+        Ring::new(Body::new(0.0, 0.0, -4.0), 3.0, 3.0),
+        Ring::new(Body::new(0.0, 0.0, -10.0), 3.0, 3.0).bound(1.0),
+    ];
+    let joint = Body::new(0.0, 0.0, -10.0);
+    let mut held = 0;
+    for bend in [0.0, 0.5, 1.0, 1.3, 2.0, 2.6] {
+        let below = Basis::of(Rotation::new(bend, 0.0, 0.0));
+        let ends = met((joint, below), (joint, Basis::IDENTITY));
+        let hoops = carry(&LIMB, Stretch::NONE, Body::ORIGIN, rest(), ends).expect("carries");
+        for turn in 0..16u32 {
+            for rise in [-0.8, -0.2, 0.3, 0.9] {
+                let turn = f64::from(turn) * core::f64::consts::FRAC_PI_8;
+                let view = Body::new(mathf::cos(turn), mathf::sin(turn), rise);
+                let view = view.scaled(1.0 / view.length());
+                let [square, cut] = [hoops[0], hoops[1]].map(|hoop| {
+                    let start = near(hoop, view);
+                    [0.0, 1.0, 2.0, 3.0, 4.0].map(|step| hoop.surface(start + STRIP * step))
+                });
+                for (edge, (from, to)) in square.iter().zip(&cut).enumerate() {
+                    let down = to.0.plus(from.0.scaled(-1.0));
+                    let off = down.plus(hoops[1].along.scaled(-down.dot(hoops[1].along)));
+                    if 1.0 / mathf::cos(bend * 0.5) < MOST_MITRE {
+                        assert!(
+                            off.length() < SLACK,
+                            "bent {bend} boundary {edge} leaves its line by {}",
+                            off.length()
+                        );
+                        held += 1;
+                    }
+                    let facing = to.1.dot(view);
+                    assert!(facing > -SLACK, "bent {bend} boundary {edge} faces away");
+                    if edge == 0 || edge == BANDS {
+                        assert!(close(facing, 0.0), "bent {bend} an edge is no edge");
+                    }
+                }
+            }
+        }
+    }
+    assert!(held > 600, "{held} are little to go by");
 }
 
 /// The near side is the half a camera can see, so the point a quarter turn
@@ -94,6 +233,7 @@ fn the_near_arc_is_the_half_facing_the_camera() {
         at: Body::ORIGIN,
         wide: Body::SIDE.scaled(4.0),
         deep: Body::FORWARD.scaled(3.0),
+        along: Body::SIDE.cross(Body::FORWARD),
     };
     let view = Body::FORWARD;
     let start = near(hoop, view);
@@ -122,6 +262,7 @@ fn a_flattened_ring_normals_along_its_short_axis() {
         at: Body::ORIGIN,
         wide: Body::SIDE.scaled(10.0),
         deep: Body::FORWARD.scaled(1.0),
+        along: Body::SIDE.cross(Body::FORWARD),
     };
     let (_, normal) = hoop.surface(core::f64::consts::FRAC_PI_4);
     assert!(
@@ -160,7 +301,7 @@ fn the_shading_ladder_is_a_closed_set_that_darkens_away_from_the_light() {
 #[test]
 fn more_rings_than_a_part_holds_are_refused() {
     let many = [Ring::new(Body::ORIGIN, 1.0, 1.0); MAX_RINGS + 1];
-    assert!(carry(&many, Stretch::NONE, Body::ORIGIN, rest(), None, None).is_err());
+    assert!(carry(&many, Stretch::NONE, Body::ORIGIN, rest(), Ends::FREE).is_err());
 }
 
 /// A ring that is not a real cross-section is refused where it is written.
@@ -259,8 +400,7 @@ fn carrying_through_a_stretch_carries_the_stretched_rings() {
         stretch,
         Body::ORIGIN,
         rest(),
-        Some(turned),
-        Some(rest_at),
+        reaching(turned, rest_at),
     )
     .expect("carries");
     let direct = carry(
@@ -268,8 +408,7 @@ fn carrying_through_a_stretch_carries_the_stretched_rings() {
         Stretch::NONE,
         Body::ORIGIN,
         rest(),
-        Some(turned),
-        Some(rest_at),
+        reaching(turned, rest_at),
     )
     .expect("carries");
     assert_eq!(through.len(), direct.len());
@@ -298,8 +437,7 @@ fn a_stretched_limb_still_ends_on_its_stretched_joint() {
         stretch,
         Body::ORIGIN,
         rest(),
-        Some(far),
-        Some((rest_at, Basis::IDENTITY)),
+        reaching(far, (rest_at, Basis::IDENTITY)),
     )
     .expect("carries");
     let end = hoops.last().expect("rings").at;

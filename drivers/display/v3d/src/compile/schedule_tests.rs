@@ -3,19 +3,23 @@ use alloc::vec::Vec;
 use tairix_spirv::Interpolation;
 
 use super::{emit, encode, ends, interpolated, lay_out, schedule_run, switches, Word};
+use crate::compile::fixtures::imm;
+use crate::compile::graph::Places;
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use crate::program::Uniform;
 use crate::qpu::{
-    AddOp, Alu, BranchCond, Dest, Instruction, Magic, MsfIgnore, MulOp, Push, Rotation, Signals,
-    SmallImm,
+    AddOp, Alu, BranchCond, Cond, Dest, Instruction, Magic, MsfIgnore, MulOp, Push, Rotation,
+    Signals,
 };
 
 fn rf(r: u8) -> Loc {
     Loc::Rf(r)
 }
 
-fn imm(value: i32) -> Src {
-    Src::Imm(SmallImm::of_value(value.cast_unsigned()).expect("a small immediate"))
+/// `run` in words.
+fn scheduled(run: &[MInst]) -> Vec<Word> {
+    let mut places = Places::new(&[]).expect("the places");
+    schedule_run(run, &mut places).expect("scheduled")
 }
 
 /// The word each of `run`'s instructions was placed in.
@@ -57,7 +61,7 @@ fn an_sfu_result_lands_before_anything_reads_or_overwrites_its_register() {
         Some(imm(2)),
     );
     for run in [[sfu, over], [sfu, read]] {
-        let words = schedule_run(&run).expect("scheduled");
+        let words = scheduled(&run);
         let at = placed(&run, &words);
         assert!(at[1] >= at[0] + 2, "{:?} placed at {at:?}", run[1].op);
     }
@@ -69,10 +73,26 @@ fn an_sfu_result_lands_before_anything_reads_or_overwrites_its_register() {
         Some(imm(3)),
     );
     for run in [[plain, over], [plain, read]] {
-        let words = schedule_run(&run).expect("scheduled");
+        let words = scheduled(&run);
         let at = placed(&run, &words);
         assert_eq!(at[1], at[0] + 1, "{:?} placed at {at:?}", run[1].op);
     }
+}
+
+/// What a flag of the lanes' coverage chooses is chosen before that is narrowed, however late
+/// it comes to: some of the lanes the flag tells of are given nothing after.
+#[test]
+fn a_narrowing_waits_for_what_the_flag_before_it_chooses() {
+    let nowhere = Some(Loc::Magic(Magic::Nop));
+    let mut told = MInst::alu(Op::Add(AddOp::Msf), nowhere, None, None);
+    told.push = Push::Z;
+    let from = Some(Src::Loc(rf(3)));
+    let mut chosen = MInst::alu(Op::Mul(MulOp::Mov), Some(rf(5)), from, None);
+    chosen.cond = Cond::IfNa;
+    let narrowed = MInst::alu(Op::Add(AddOp::SetMsf), nowhere, Some(imm(0)), None);
+    let run = [told, sfu_of(3), chosen, narrowed];
+    let at = placed(&run, &scheduled(&run));
+    assert!(at[3] >= at[2], "{at:?}");
 }
 
 #[test]
@@ -92,7 +112,7 @@ fn a_read_shares_a_word_with_the_write_after_it_but_never_the_one_before() {
         Some(Src::Loc(Loc::Acc(1))),
         None,
     );
-    let words = schedule_run(&[read, overwrite]).expect("scheduled");
+    let words = scheduled(&[read, overwrite]);
     assert_eq!(words.len(), 1, "the overwrite joins its reader");
     let write = MInst::alu(
         Op::Add(AddOp::Add),
@@ -106,7 +126,7 @@ fn a_read_shares_a_word_with_the_write_after_it_but_never_the_one_before() {
         Some(Src::Loc(Loc::Acc(2))),
         None,
     );
-    let words = schedule_run(&[write, reader]).expect("scheduled");
+    let words = scheduled(&[write, reader]);
     assert_eq!(words.len(), 2, "a read waits for the write before it");
     // Unrelated, the same two share a word.
     let apart = MInst::alu(
@@ -115,7 +135,7 @@ fn a_read_shares_a_word_with_the_write_after_it_but_never_the_one_before() {
         Some(Src::Loc(Loc::Acc(3))),
         None,
     );
-    let words = schedule_run(&[write, apart]).expect("scheduled");
+    let words = scheduled(&[write, apart]);
     assert_eq!(words.len(), 1, "independent instructions pair");
 }
 
@@ -230,7 +250,7 @@ fn a_branch_s_delay_slots_hold_the_words_before_it() {
 }
 
 /// An SFU's result lands an instruction on, before the first instruction past
-/// a branch or a block's end.
+/// a branch or a block's end, or of a thread's.
 #[test]
 fn an_sfu_s_result_lands_before_the_next_block_begins() {
     let words = [tested(), past(4, 1), past(5, 2), sfu_of(6)];
@@ -246,6 +266,10 @@ fn an_sfu_s_result_lands_before_the_next_block_begins() {
     ]);
     assert!(is_nothing(&falling[1]));
     assert!(!is_nothing(&falling[2]));
+    let code = laid(&[block(&[sfu_of(6)], Exit::End)]);
+    let switches = |word: &Instruction| matches!(word, Instruction::Alu(alu) if alu.signals.contains(Signals::THRSW));
+    assert_eq!(code.iter().position(switches), Some(2), "{code:?}");
+    assert_eq!(code.len(), 5);
 }
 
 /// No branch voting over the lanes' coverage is made straight after it was
@@ -331,12 +355,12 @@ fn tile(k: u8) -> MInst {
 }
 
 /// The three instructions ending a thread run as its successor is started:
-/// they write no register, read none it is given, start nothing and wait for
-/// nothing.
+/// they write no register, nor does an SFU's result of the one before land among
+/// them, and they read none it is given, start nothing and wait for nothing.
 #[test]
 fn a_thread_ends_among_words_its_successor_does_not_meet() {
     let nothing = Word::default();
-    let ending = |words: [Word; 3]| ends(&words);
+    let ending = |words: [Word; 3]| ends(None, &words);
     assert!(ending([
         word(&[tile(1)]),
         word(&[tile(2)]),
@@ -383,8 +407,11 @@ fn a_thread_ends_among_words_its_successor_does_not_meet() {
     assert!(ending([
         nothing.clone(),
         word(&[wait(AddOp::TmuWt)]),
-        nothing
+        nothing.clone()
     ]));
+    let empty = [nothing.clone(), nothing.clone(), nothing];
+    assert!(ends(Some(&word(&[past(9, 1)])), &empty));
+    assert!(!ends(Some(&word(&[sfu_of(9)])), &empty));
 }
 
 /// A thread switch is raised beside what encodes with it, and nothing lands
@@ -439,7 +466,7 @@ fn a_lookup_and_a_move_pair_where_they_may() {
         give(Magic::Tmub, 2),
         give(Magic::Tmus, 0),
     ];
-    let words = schedule_run(&run).expect("scheduled");
+    let words = scheduled(&run);
     let configures = |word: &Word| word.insts.iter().any(|w| matches!(w.sig, Sig::WrTmuc(_)));
     let which: Vec<bool> = words.iter().map(configures).collect();
     assert_eq!(which, [true, true, true, false, false]);
@@ -460,7 +487,7 @@ fn a_lookup_and_a_move_pair_where_they_may() {
             None,
         ),
     ];
-    let words = schedule_run(&moves).expect("scheduled");
+    let words = scheduled(&moves);
     assert_eq!(words.len(), 1, "one on each ALU");
 }
 
@@ -505,17 +532,17 @@ fn a_rotation_waits_until_every_lane_of_what_it_reads_is_written() {
     };
     for wrote in [summed, product, moved, loaded] {
         let run = [wrote, rotated(Loc::Acc(1), 0, 3)];
-        let words = schedule_run(&run).expect("scheduled");
+        let words = scheduled(&run);
         assert_eq!(placed(&run, &words), [0, 2], "{wrote:?}");
         // What reads it as it is waits for nothing more.
         let mut plain = run;
         plain[1].sig = Sig::None;
-        let words = schedule_run(&plain).expect("scheduled");
+        let words = scheduled(&plain);
         assert_eq!(placed(&plain, &words), [0, 1], "{wrote:?}");
     }
     // What wrote it may have run just before.
     let run = [rotated(Loc::Acc(1), 0, 3), lone];
-    let words = schedule_run(&run).expect("scheduled");
+    let words = scheduled(&run);
     assert_eq!(placed(&run, &words), [1, 0]);
 }
 
@@ -592,7 +619,7 @@ fn what_is_spread_is_read_from_r5_by_the_next_word() {
     for sig in [spread.sig, Sig::None] {
         spread.sig = sig;
         let run = [spread, copied];
-        let words = schedule_run(&run).expect("scheduled");
+        let words = scheduled(&run);
         let [wrote, read] = placed(&run, &words)[..] else {
             panic!("two placed");
         };

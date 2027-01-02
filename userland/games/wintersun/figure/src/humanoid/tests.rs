@@ -233,8 +233,7 @@ fn crown_and_sole(identity: &Identity) -> (f64, f64) {
             part.stretch(),
             part.at(),
             (own.at, own.basis),
-            None,
-            None,
+            mesh::Ends::FREE,
         )
         .expect("the part carries");
         for hoop in &hoops {

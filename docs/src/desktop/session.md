@@ -1727,11 +1727,18 @@ conclusion is *accepted*.
   queued. Queues are per `(destination, window)` and a flush serves an
   owner's windows round-robin, so one window's backlog cannot starve a
   sibling's resize.
-- **Folding by what the quantity means.** A state edge (`Focus`, `Resized`,
-  `RedrawRequested`, `CloseRequested`, `Minimized`, `Shown`, `FramePresented`,
-  `FramesOffered`, `FramesTaken`)
-  is a value the app converges on, so a later one replaces the held one where it stands and a
-  window owes at most one of each. A position is
+- **Folding by what the quantity means.** A state edge (`Resized`,
+  `CloseRequested`, `FramePresented`, `FramesOffered`, `FramesTaken`) is a value
+  the app converges on, so a later one replaces the held one where it stands and
+  a window owes at most one of each. The keyboard's going (`Focus`) lets go of
+  every key held, so it is read behind each pressed before it: it withdraws what
+  of `Focus` is held and joins the back, and its coming again, which does not
+  unsay it, only the coming before it. Whether the window is on show is one value two
+  kinds of event tell (`Minimized`, `Shown`), and its pixels' release
+  (`ContentReleased`) and the redraw asked for after it (`RedrawRequested`) are
+  read in turn, so each of those withdraws what it supersedes and joins the back:
+  what was told last is read last, and a release takes with it the redraw asked
+  for before it, which there is nothing left to draw in. A position is
   level-triggered (newest wins) and a wheel run is additive (a reversal ends
   it) — the same rule `pump` applies live, from the one shared predicate. A
   carried drag's report and a save's offer are numbered, so the newest of a
@@ -1756,7 +1763,9 @@ conclusion is *accepted*.
   that took the pointer's): a held press is shed together with its own
   release, so an app learns of neither rather than holding a press for ever,
   and alone where a cancel follows it, since the cancel also ends every press
-  the window was told of before. Folding leaves at most nine state edges, one
+  the window was told of before. Folding leaves at most five state edges, the
+  keyboard's going and its coming again, one word of its being on show, one
+  release and one redraw, one
   pick conclusion (a window has one pick at a time), one authorisation's, one
   tool-window move's end, one pointer lock's start or end, the ends of presses
   already delivered, and of a save offer's ends and an items offer's each one
@@ -1899,10 +1908,10 @@ switch. Going out: `fade_out`, then `suspend`, then `release_seat` — the dim
 runs only after the authority *accepted* the step-aside (a refusal must leave
 the screen exactly as the user left it) and while the seat and frame ring are
 still up, so nothing is cut off mid-frame. Coming back: `acquire_seat`,
-`query_output`, `reconfigure`, `publish_desktop`, `fade_in`, `repaint_all` —
-the arrival is begun before the repaint, so the frame it presents is the
-first of the fade and a resumed session appears out of black exactly as a
-fresh one does instead of returning to a black screen or snapping on. With no
+`query_output`, `reconfigure`, `publish_desktop`, `fade_in` — the serve loop
+draws from there, its first frame the first of the fade, so a resumed session
+appears out of black exactly as a fresh one does, and a frame the display will
+not take yet is owed like any other. With no
 output connected, or one that moves before frames reach it, the session comes
 back foreground and dormant, its desktop record published, and follows the
 next announcement of the output.
@@ -2535,17 +2544,23 @@ session that cannot verify a password never locks on its own, and a session
 another user's desktop has in the background neither covers nor sleeps a
 screen that is not its own.
 
-**A desktop nobody can see draws nothing.** Before each park the session
-reads whether anyone can see the served windows — a display output held, no
+**A window nobody can see draws nothing.** Before each park the session reads
+whether anyone can see the served windows at all — a display output held, no
 screensaver up or display asleep behind it, no lock, the session not in the
-background — and on each edge of it tells them (`WindowEvent::Shown`,
-`SessionWindows::follow_desktop_shown`). Covering tells every window on
-screen, and every one yet to present its first frame, which is mapped by
-that frame and would otherwise never learn; a minimised window already
-knows and is told nothing. Uncovering tells the windows covering told that
-are still on screen or yet to present, so one minimised meanwhile is not told
-it is shown, and a window opened while the desktop is covered is told as it
-opens.
+background — and which of them the compositor shows, and tells each one that
+went off show or came back since it was last told (`WindowEvent::Shown`,
+`SessionWindows::follow_shown`). One minimised is told by `Minimized`, and one
+yet to present its first frame counts as shown, since that frame is what maps it.
+What hid a window never matters to what brings it back: a minimised one, the
+dialogs its owner took with it, and one minimised while the desktop was covered
+are each told as they are seen again. Nothing else brings one back: a window
+under a screensaver may be given the keyboard or asked for its pixels while
+nobody can see it. A release of its pixels is told before the word that it is off
+show, and a redraw asked of it after the word that it is back, whatever turn of
+the loop hid it or showed it again.
+The compositor counts the changes to what it shows
+(`Compositor::shown_generation`), so a turn nothing was hidden or shown in walks
+no window.
 The window keeps its pixels and its place, so an application that stops
 drawing meanwhile presents only what moved once shown again.
 
@@ -2682,7 +2697,8 @@ display off (`SetPower`, `docs/src/drivers/display.md`), through
 `lib/display`'s `DisplaySleep`, the one state machine the login screen's own
 energy saving sleeps its display through too. A display
 that is off is presented nothing and arms no frame deadline: its damage waits
-for it to wake. A display that cannot switch itself off keeps the screensaver
+for it to wake. One whose device is late to answer its wake is asked again
+before long (`Retry`), though no more input comes. A display that cannot switch itself off keeps the screensaver
 black and still instead, so the desktop spends nothing on it either way, and
 says so once a session; a refusal is stated each time it happens. With no
 screensaver up the display is switched off all the same. A saver that drew
@@ -3197,10 +3213,10 @@ runs on its own timed park with the seat still held, because it is the last
 thing the session draws and must complete before the screen is handed on
 (see [fading the desktop in and out](#fading-the-desktop-in-and-out)).
 
-Real vsync — a deadline taken from the flip a display driver signals rather
-than from a fixed period — is where `plans/FIX-DISPLAY-ACCELERATION.md` takes
-this next. No display driver reports a refresh today, so a mode field for one
-would be an ABI with no producer.
+The period is one frame of the rate the output states (`OutputMode::refresh`),
+or of `RefreshRate::ASSUMED` where it states none. A display that shows each
+frame from its next flip paces the frames itself: until it posts the latch a
+frame is held with no deadline, and the latch is what wakes the session.
 
 ## Carrying a drag
 

@@ -299,18 +299,22 @@ body!(
 );
 body!(
     /// [`GpuOp::Upload`](tairix_abi::gpu::GpuOp::Upload): commands in the
-    /// span, `last` where they end a command buffer.
+    /// span, `last` where they end a command buffer, for the submission its
+    /// client numbers so.
     Upload {
         context: ContextId,
+        submission: u32,
         last: bool,
         span: RegionSpan
     }
 );
 body!(
     /// [`GpuOp::Submit`](tairix_abi::gpu::GpuOp::Submit): its waits and
-    /// signals in the span, each a list of timelines and values.
+    /// signals in the span, each a list of timelines and values. It takes up
+    /// what was uploaded for its own number alone.
     Submit {
         context: ContextId,
+        submission: u32,
         queue: u32,
         deadline: Duration64,
         span: RegionSpan
@@ -421,6 +425,9 @@ impl Made {
             .ok_or(Error::Malformed)
     }
 }
+
+/// The most bytes one is described in: a range of a buffer's.
+pub(crate) const NAMED_BYTES: usize = size_of::<u8>() + 3 * size_of::<u64>();
 
 impl Wire for Named {
     fn put(&self, writer: &mut Writer<'_>) -> Result<(), Error> {

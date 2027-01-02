@@ -25,12 +25,13 @@
 //! # Ordering
 //!
 //! The device may run its control queue's commands in any order, and answer
-//! one before it has run it (virtio 1.2 §2.6, §5.7.6). So every command is
-//! fenced, answered only once it has run, and a batch goes in stages: the
-//! commands of a stage depend on no other in it, and a stage is sent only
-//! once every command before it has been answered. A present's frame is
-//! made and backed, then transferred, then switched to, then flushed beside
-//! the unreference of the frame it replaced.
+//! one before it has run it (virtio 1.2 §2.6, §5.7.6). So every display
+//! command is fenced, answered only once it has run, and a batch goes in
+//! stages: the commands of a stage depend on no other in it, and a stage is
+//! sent only once every command before it has been answered. A present's frame
+//! is made and backed, then transferred, then switched to, then flushed beside
+//! the unreference of the frame it replaced. 3D work has an order of its own
+//! (`three_d`).
 //!
 //! # Capabilities
 //!
@@ -541,6 +542,18 @@ impl Batch {
     }
 }
 
+/// The display requests the device did not answer in time.
+struct Late {
+    /// Those it has yet to: no display request is sent until it has, so none
+    /// runs beside one it may still run.
+    held: ArrayVec<Sent, BATCH_MAX>,
+    /// When it was last reminded of them, on the host's clock.
+    reminded_ns: u64,
+    /// Whether it has answered any since a frame was last refused for its
+    /// silence.
+    heard: bool,
+}
+
 /// The virtio-gpu engine.
 pub struct VirtioGpu<'h, T: Transport, M: BufferMemory, C, L> {
     transport: T,
@@ -550,11 +563,7 @@ pub struct VirtioGpu<'h, T: Transport, M: BufferMemory, C, L> {
     commands: DmaSlab,
     layout: Layout,
     slots: Slots,
-    /// Display requests the device has not answered: no display request is
-    /// sent until it has, so none runs beside one it may still run.
-    display_held: ArrayVec<Sent, BATCH_MAX>,
-    /// When the device was last reminded of them, on the host's clock.
-    display_reminded_ns: u64,
+    late: Late,
     /// The device's 3D state, where it takes Venus work.
     three_d: Option<ThreeD>,
     /// The GPU's desk, where its orders are served.
@@ -718,8 +727,11 @@ where
             commands,
             layout,
             slots: Slots::new(layout.slots),
-            display_held: ArrayVec::new(),
-            display_reminded_ns: 0,
+            late: Late {
+                held: ArrayVec::new(),
+                reminded_ns: 0,
+                heard: false,
+            },
             three_d: None,
             desk: None,
             memory,
@@ -943,10 +955,10 @@ where
         match self.control.retire(sent.ticket) {
             Ok(written) => Some(written),
             Err(DriverError::Busy) => {
-                if self.display_held.is_empty() {
-                    self.display_reminded_ns = self.host.now_ns();
+                if self.late.held.is_empty() {
+                    self.late.reminded_ns = self.host.now_ns();
                 }
-                let _ = self.display_held.try_push(sent);
+                let _ = self.late.held.try_push(sent);
                 None
             }
             // A ticket the queue no longer carries names nothing to take back.
@@ -964,30 +976,31 @@ where
     /// which is reminded of them at most once a command's budget; the queue's
     /// refusal of an answer it had no right to post.
     fn settle_display(&mut self) -> Result<(), DriverError> {
-        if self.display_held.is_empty() {
+        if self.late.held.is_empty() {
             return Ok(());
         }
         self.control.drain()?;
         let mut at = 0;
-        while let Some(&sent) = self.display_held.get(at) {
+        while let Some(&sent) = self.late.held.get(at) {
             match self.control.retire(sent.ticket) {
                 Ok(_) => {
                     self.slots.put(sent.slot);
-                    self.display_held.swap_remove(at);
+                    self.late.held.swap_remove(at);
+                    self.late.heard = true;
                 }
                 Err(DriverError::Busy) => at += 1,
                 Err(_) => {
-                    self.display_held.swap_remove(at);
+                    self.late.held.swap_remove(at);
                 }
             }
         }
         self.take_3d_answers();
-        if self.display_held.is_empty() {
+        if self.late.held.is_empty() {
             return Ok(());
         }
         let now = self.host.now_ns();
-        if now.saturating_sub(self.display_reminded_ns) >= COMMAND_TIMEOUT_NS {
-            self.display_reminded_ns = now;
+        if now.saturating_sub(self.late.reminded_ns) >= COMMAND_TIMEOUT_NS {
+            self.late.reminded_ns = now;
             self.control.kick(&mut self.transport);
         }
         Err(DriverError::DeviceOffline)
@@ -1431,136 +1444,18 @@ where
         self.pointer.resource = Backing::Made(resource);
         Ok(resource)
     }
-}
 
-/// Bytes of an answer of up to `len` the device says it wrote `written` of:
-/// none past what it wrote is read as its answer.
-fn said(written: u32, len: usize) -> usize {
-    usize::try_from(written).map_or(len, |written| written.min(len))
-}
-
-/// The header of the request written at the start of `slot`.
-fn header_of(slot: &mut [u8]) -> Result<&mut [u8; wire::HEADER_LEN], DriverError> {
-    slot.get_mut(..wire::HEADER_LEN)
-        .and_then(|header| <&mut [u8; wire::HEADER_LEN]>::try_from(header).ok())
-        .ok_or(DriverError::LengthOutOfRange)
-}
-
-impl<T, M, C, L> Display for VirtioGpu<'_, T, M, C, L>
-where
-    T: Transport,
-    M: BufferMemory,
-    M::Region: DeviceBuffer,
-    C: ConsoleSource,
-    L: Recorder<Record>,
-{
-    fn output(&self) -> Option<DisplayMode> {
-        self.output.map(|output| output.mode)
-    }
-
-    fn refresh(&self) -> Option<RefreshRate> {
-        self.output.and_then(|output| output.refresh)
-    }
-
-    fn service_events(&mut self) -> Result<Serviced, DriverError> {
-        self.transport.ack_interrupt();
-        let _ = self.control.drain();
-        let _ = self.settle_display();
-        let _ = self.cursor_queue.settle(&mut self.transport, self.host);
-        // A change raised while the output is read is read again, its
-        // interrupt taken by the read's own wait; a read that failed is owed
-        // to the next service.
-        let mut moved = Ok(());
-        for _ in 0..REREADS_PER_SERVICE {
-            self.reread_owed |= self.take_display_events();
-            if !self.reread_owed {
-                break;
-            }
-            moved = self.reread_output();
-            if moved.is_err() {
-                break;
-            }
-            self.reread_owed = false;
-        }
-        self.release_given_back();
-        self.show_console_rows();
-        // Last: each wait above may have taken the interrupt a 3D answer
-        // raised, and the loop parks on that interrupt next.
-        self.take_3d_answers();
-        self.serve_desk();
-        moved.map(|()| Serviced::default())
-    }
-
-    fn requests_take_wakes(&self) -> bool {
-        // Every command waits on the one interrupt a display event raises too.
-        true
-    }
-
-    fn frame_count(&self) -> u32 {
-        // The device copies each present out of the frame before the call
-        // returns.
-        1
-    }
-
-    fn alloc_buffer(
+    /// Show frame `id`, of which `damage` changed, as [`Display::present`].
+    ///
+    /// # Errors
+    ///
+    /// Its own, but [`DriverError::DeviceOffline`] for every command the device
+    /// did not answer in time, whether or not it has answered any since.
+    fn show_buffer(
         &mut self,
-        width_px: u32,
-        height_px: u32,
-    ) -> Result<AllocatedBuffer, DriverError> {
-        let mode = self.output.ok_or(DriverError::Stale)?.mode;
-        if width_px == 0 || height_px == 0 || width_px > mode.width_px || height_px > mode.height_px
-        {
-            return Err(DriverError::LengthOutOfRange);
-        }
-        let stride_bytes = width_px * 4;
-        let len = stride_bytes as usize * height_px as usize;
-        let held = self
-            .held_bytes
-            .checked_add(len)
-            .ok_or(DriverError::NoSpace)?;
-        if self.buffers.is_full() || held > frames_budget(&mode).unwrap_or(0) {
-            return Err(DriverError::NoSpace);
-        }
-        let taken = &self.buffers;
-        let id = self
-            .ids
-            .mint(|id| taken.iter().any(|buffer| buffer.id == id))
-            .ok_or(DriverError::NoSpace)?;
-        let memory = self.memory.create(len)?;
-        let region = memory.id();
-        self.buffers
-            .try_push(Buffer {
-                id,
-                memory,
-                width: width_px,
-                height: height_px,
-                backing: Backing::Unmade,
-                given_back: false,
-            })
-            .map_err(|_| DriverError::NoSpace)?;
-        self.held_bytes = held;
-        Ok(AllocatedBuffer {
-            id,
-            region,
-            stride_bytes,
-        })
-    }
-
-    fn free_buffer(&mut self, id: BufferId) -> Result<(), DriverError> {
-        let at = self.buffer_at(id)?;
-        // A shown frame keeps its resource, and the device its copy, until
-        // something else is shown.
-        if let Shown::Frame { buffer, .. } = &mut self.shown {
-            if *buffer == Some(id) {
-                *buffer = None;
-            }
-        }
-        self.buffers[at].given_back = true;
-        self.release_given_back();
-        Ok(())
-    }
-
-    fn present(&mut self, id: BufferId, damage: &[DamageRect]) -> Result<Presented, DriverError> {
+        id: BufferId,
+        damage: &[DamageRect],
+    ) -> Result<Presented, DriverError> {
         let output = self.output.ok_or(DriverError::Stale)?;
         DamageRect::validate_list(damage, &output.mode)?;
         let at = self.buffer_at(id)?;
@@ -1650,6 +1545,145 @@ where
             self.text = false;
         }
         verdict.map(|()| Presented::Shown)
+    }
+}
+
+/// Bytes of an answer of up to `len` the device says it wrote `written` of:
+/// none past what it wrote is read as its answer.
+fn said(written: u32, len: usize) -> usize {
+    usize::try_from(written).map_or(len, |written| written.min(len))
+}
+
+/// The header of the request written at the start of `slot`.
+fn header_of(slot: &mut [u8]) -> Result<&mut [u8; wire::HEADER_LEN], DriverError> {
+    slot.get_mut(..wire::HEADER_LEN)
+        .and_then(|header| <&mut [u8; wire::HEADER_LEN]>::try_from(header).ok())
+        .ok_or(DriverError::LengthOutOfRange)
+}
+
+impl<T, M, C, L> Display for VirtioGpu<'_, T, M, C, L>
+where
+    T: Transport,
+    M: BufferMemory,
+    M::Region: DeviceBuffer,
+    C: ConsoleSource,
+    L: Recorder<Record>,
+{
+    fn output(&self) -> Option<DisplayMode> {
+        self.output.map(|output| output.mode)
+    }
+
+    fn refresh(&self) -> Option<RefreshRate> {
+        self.output.and_then(|output| output.refresh)
+    }
+
+    fn service_events(&mut self) -> Result<Serviced, DriverError> {
+        self.transport.ack_interrupt();
+        // Taking the cursor queue's last answer clears the one interrupt, so
+        // the control queue's are taken after it.
+        let _ = self.cursor_queue.settle(&mut self.transport, self.host);
+        let _ = self.control.drain();
+        let _ = self.settle_display();
+        self.release_given_back();
+        self.show_console_rows();
+        // Once nothing else waits: a wait may have taken the interrupt of a
+        // change. One raised while the output is read is read again; a read
+        // that failed is owed to the next service.
+        let mut moved = Ok(());
+        for _ in 0..REREADS_PER_SERVICE {
+            self.reread_owed |= self.take_display_events();
+            if !self.reread_owed {
+                break;
+            }
+            moved = self.reread_output();
+            if moved.is_err() {
+                break;
+            }
+            self.reread_owed = false;
+        }
+        // Last: each wait above may have taken the interrupt a 3D answer
+        // raised, and the loop parks on that interrupt next.
+        self.take_3d_answers();
+        self.serve_desk();
+        moved.map(|()| Serviced::default())
+    }
+
+    fn requests_take_wakes(&self) -> bool {
+        // Every command waits on the one interrupt a display event raises too.
+        true
+    }
+
+    fn frame_count(&self) -> u32 {
+        // The device copies each present out of the frame before the call
+        // returns.
+        1
+    }
+
+    fn alloc_buffer(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<AllocatedBuffer, DriverError> {
+        let mode = self.output.ok_or(DriverError::Stale)?.mode;
+        if width_px == 0 || height_px == 0 || width_px > mode.width_px || height_px > mode.height_px
+        {
+            return Err(DriverError::LengthOutOfRange);
+        }
+        let stride_bytes = width_px * 4;
+        let len = stride_bytes as usize * height_px as usize;
+        let held = self
+            .held_bytes
+            .checked_add(len)
+            .ok_or(DriverError::NoSpace)?;
+        if self.buffers.is_full() || held > frames_budget(&mode).unwrap_or(0) {
+            return Err(DriverError::NoSpace);
+        }
+        let taken = &self.buffers;
+        let id = self
+            .ids
+            .mint(|id| taken.iter().any(|buffer| buffer.id == id))
+            .ok_or(DriverError::NoSpace)?;
+        let memory = self.memory.create(len)?;
+        let region = memory.id();
+        self.buffers
+            .try_push(Buffer {
+                id,
+                memory,
+                width: width_px,
+                height: height_px,
+                backing: Backing::Unmade,
+                given_back: false,
+            })
+            .map_err(|_| DriverError::NoSpace)?;
+        self.held_bytes = held;
+        Ok(AllocatedBuffer {
+            id,
+            region,
+            stride_bytes,
+        })
+    }
+
+    fn free_buffer(&mut self, id: BufferId) -> Result<(), DriverError> {
+        let at = self.buffer_at(id)?;
+        // A shown frame keeps its resource, and the device its copy, until
+        // something else is shown.
+        if let Shown::Frame { buffer, .. } = &mut self.shown {
+            if *buffer == Some(id) {
+                *buffer = None;
+            }
+        }
+        self.buffers[at].given_back = true;
+        self.release_given_back();
+        Ok(())
+    }
+
+    fn present(&mut self, id: BufferId, damage: &[DamageRect]) -> Result<Presented, DriverError> {
+        let shown = self.show_buffer(id, damage);
+        let heard = core::mem::take(&mut self.late.heard);
+        match shown {
+            Err(DriverError::DeviceOffline) if heard => Err(DriverError::Busy),
+            shown => shown,
+        }
     }
 
     fn released(&mut self, surface: ReleaseSurface) {

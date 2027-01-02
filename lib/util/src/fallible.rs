@@ -158,6 +158,15 @@ pub fn grow_to<T: Clone>(scratch: &mut Vec<T>, count: usize, value: T) -> bool {
     true
 }
 
+/// Make a reused `scratch` exactly `count` copies of `value`, reporting whether it
+/// now is: empty where the allocator refused room for them. It keeps the memory it
+/// holds.
+#[must_use]
+pub fn refill<T: Clone>(scratch: &mut Vec<T>, count: usize, value: T) -> bool {
+    scratch.clear();
+    grow_to(scratch, count, value)
+}
+
 /// Read a whole snapshot through `read` into `buffer`, answering its length:
 /// for a source that copies all of it or none and does not say how much it
 /// needs, such as the hardware tree. An empty `buffer` starts at `initial`

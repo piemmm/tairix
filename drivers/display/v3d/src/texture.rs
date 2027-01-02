@@ -561,7 +561,7 @@ impl AccessType {
     }
 }
 
-/// A lookup's first configuration word's mask of the channels it returns,
+/// A lookup's first configuration word's mask of the words it returns,
 /// below its texture state's address (Mesa's `V3D_TMU_CONFIG_P0`).
 pub(crate) const P0_RETURNED: Field<4, u32> = Field::new(0);
 /// A lookup's second configuration word's fields, below its sampler state's
@@ -579,29 +579,30 @@ pub(crate) const P2_OFFSETS: [Field<4, u32>; 3] = [Field::new(8), Field::new(12)
 pub(crate) const P2_OP: Field<4, u32> = Field::new(20);
 pub(crate) const P2_LEVEL_QUERY: Field<1, u32> = Field::new(24);
 
-/// The bits of P1 below its sampler state's address.
-pub(crate) const P1_FLAGS: u32 = P1_WORDS32.mask() | P1_UNNORMALIZED.mask() | P1_PER_PIXEL.mask();
-
 /// The operation of a lookup rather than an atomic.
 pub(crate) const LOOKUP_OP: u32 = 15;
 
 /// The bits each of the three offsets of a lane's `tmuoff` word takes.
 pub(crate) const OFFSET_BITS: u32 = 4;
 
+/// The words four channels returned as halves take.
+pub(crate) const HALVES: u8 = 0b11;
+
 /// A lookup's first configuration word: the texture state at `address`, and
-/// the mask of the four channels it returns.
+/// the mask of the four words it returns.
 #[must_use]
-pub fn texture_word(address: u32, channels: u8) -> u32 {
-    address | P0_RETURNED.put(u32::from(channels))
+pub fn texture_word(address: u32, words: u8) -> u32 {
+    address | P0_RETURNED.put(u32::from(words))
 }
 
 /// A lookup's second configuration word: the sampler state at `address` —
-/// none at zero — and 32-bit returns, whether its coordinates count texels,
-/// and whether it is made for whole quads, not covered lanes alone.
+/// none at zero — and whether it returns `halves` or 32-bit channels, whether
+/// its coordinates count texels, and whether it is made for whole quads, not
+/// covered lanes alone.
 #[must_use]
-pub fn sampler_word(address: u32, unnormalized: bool, quads: bool) -> u32 {
+pub fn sampler_word(address: u32, halves: bool, unnormalized: bool, quads: bool) -> u32 {
     address
-        | P1_WORDS32.put(1)
+        | P1_WORDS32.put(u32::from(!halves))
         | P1_UNNORMALIZED.put(u32::from(unnormalized))
         | P1_PER_PIXEL.put(u32::from(!quads))
 }

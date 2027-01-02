@@ -4,7 +4,7 @@ wintersun — percorrer um mundo gerado proceduralmente
 
 ## SYNOPSIS
 
-`wintersun [--seed SEED | --reference-scene]`
+`wintersun [--seed SEED | --reference-scene | --time]`
 
 ## DESCRIPTION
 
@@ -56,8 +56,10 @@ não de fotogramas isolados, pelo que um momento de outro trabalho na máquina n
 custa nada e uma janela maior não o leva ao nível mais simples, e nunca desenha
 as figuras demasiado pequenas para se lerem.
 
-Uma janela maior do que o renderizador por software consegue preencher é
-desenhada no máximo a 2560×1440 e ampliada até ao tamanho da janela.
+Se a máquina tiver uma GPU capaz de desenhar o jogo, é a GPU que o desenha, à
+resolução completa da janela. Caso contrário, é o processador que o faz, e uma
+janela maior do que 2560×1440 é desenhada no máximo nesse tamanho e depois
+ampliada.
 
 ## OPTIONS
 
@@ -67,11 +69,20 @@ desenhada no máximo a 2560×1440 e ampliada até ao tamanho da janela.
   comunica-a no fluxo de informação padrão, o descritor 3, para que o mesmo
   mundo possa ser aberto de novo. Não em conjunto com `--reference-scene`, que é
   um único mundo fixo.
-- `--reference-scene` — desenhar a cena de referência fixa e mantê-la parada:
-  um só mundo, as mesmas personagens e o mesmo instante, idênticos em todas as
-  máquinas, para que uma imagem da janela possa ser comparada com outra
-  desenhada noutro lado. `F11` e `Esc` continuam a mudar o tamanho da janela;
-  nada mais se mexe.
+- `--reference-scene` — desenhar a cena de referência fixa e mantê-la parada: um
+  só mundo, as mesmas personagens e o mesmo instante em todas as máquinas, para
+  que uma imagem da janela possa ser comparada com outra desenhada noutro lado.
+  Duas imagens desenhadas pelo processador são idênticas; uma desenhada por uma
+  GPU difere ligeiramente ao longo dos contornos. `F11` e `Esc` continuam a
+  mudar o tamanho da janela; nada mais se mexe.
+- `--time` — sem abrir nenhuma janela, medir quanto tempo demora a desenhar um
+  fotograma da cena de referência: com cada GPU capaz de a desenhar e depois com
+  o processador, a 1280×720 e a 1920×1080, tal como o jogo a mostra ao abrir e
+  também rente ao chão, até onde a vista alcança. Para cada medição, o jogo
+  imprime a mediana dos tempos por fotograma e o mais longo, e escreve-os também
+  no registo do sistema, de onde se pode copiar o resultado. Nenhum tempo está
+  errado: servem para comparar uma máquina com outra. Não em conjunto com
+  `--seed` nem com `--reference-scene`.
 
 ## EXIT STATUS
 

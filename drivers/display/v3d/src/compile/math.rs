@@ -21,7 +21,7 @@ use tairix_shaderir::ir::{
 
 use super::mach::{Loc, MInst, Op, Src};
 use super::narrow::{Made, HIGH_HALF};
-use super::select::{Kept, Sel};
+use super::select::{Copied, Kept, Sel};
 use super::{imm, Refusal, Unsupported};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
 
@@ -74,9 +74,9 @@ impl Sense {
     const CLEAR: Self = Self(false);
 }
 
-const SIGN: u32 = 0x8000_0000;
+pub(super) const SIGN: u32 = 0x8000_0000;
 pub(super) const MAGNITUDE: u32 = 0x7fff_ffff;
-const INFINITY: u32 = 0x7f80_0000;
+pub(super) const INFINITY: u32 = 0x7f80_0000;
 pub(super) const ONE: u32 = 0x3f80_0000;
 const HALF: u32 = 0x3f00_0000;
 
@@ -166,6 +166,11 @@ impl Sel<'_> {
     /// Flag A set where `value` is zero.
     pub(super) fn zero_test(&mut self, value: Src) -> Result<(), Refusal> {
         self.flags(Op::Mul(MulOp::Mov), value, None, Push::Z)
+    }
+
+    /// Flag A set where `value` and `other` are the same word.
+    pub(super) fn equal_test(&mut self, value: Src, other: Src) -> Result<(), Refusal> {
+        self.flags(Op::Add(AddOp::Xor), value, Some(other), Push::Z)
     }
 
     /// Flag A left as the integer comparison `op` of `a` and `b` answers it,
@@ -443,31 +448,18 @@ impl Sel<'_> {
         }
     }
 
-    /// `1 / x` for a quotient: the SFU's reciprocal sharpened by one Newton
-    /// step, the SFU's own answer kept where the step has nothing to sharpen.
+    /// `1 / x`, the SFU's where `x` is not known: within the bound Vulkan sets of what is
+    /// made of it.
     pub(super) fn recip(&mut self, x: Src) -> Result<Src, Refusal> {
-        let r = self.sfu(AddOp::Recip, x)?;
-        let two = self.f(2.0)?;
-        let prod = self.fmul(x, r)?;
-        let step = self.add(AddOp::FSub, two, prod)?;
-        let sharp = self.fmul(r, step)?;
-        self.nan_test(sharp)?;
-        self.pick(r, sharp)
+        match self.literal(x).map(|x| 1.0 / f32::from_bits(x)) {
+            Some(known) if known.is_normal() => self.f(known),
+            _ => self.sfu(AddOp::Recip, x),
+        }
     }
 
+    /// One over the square root of `x`, the SFU's.
     fn rsqrt(&mut self, x: Src) -> Result<Src, Refusal> {
-        let y = self.sfu(AddOp::Rsqrt, x)?;
-        let half = self.f(0.5)?;
-        let three_halves = self.f(1.5)?;
-        // x * y first, a root no single overflows or underflows: x * y * y
-        // squared first leaves the normal range at either end of it.
-        let xy = self.fmul(x, y)?;
-        let xyy = self.fmul(xy, y)?;
-        let t = self.fmul(half, xyy)?;
-        let s = self.add(AddOp::FSub, three_halves, t)?;
-        let sharp = self.fmul(y, s)?;
-        self.nan_test(sharp)?;
-        self.pick(y, sharp)
+        self.sfu(AddOp::Rsqrt, x)
     }
 
     pub(super) fn sqrt(&mut self, x: Src) -> Result<Src, Refusal> {
@@ -518,6 +510,9 @@ impl Sel<'_> {
 
     pub(super) fn div(&mut self, a: Src, b: Src) -> Result<Src, Refusal> {
         let r = self.recip(b)?;
+        if self.literal(a) == Some(ONE) {
+            return Ok(r);
+        }
         self.fmul(a, r)
     }
 
@@ -878,8 +873,8 @@ impl Sel<'_> {
         if num == Num::F16 {
             return Ok(x);
         }
-        let one = self.f(1.0)?;
-        self.fmul(x, one)
+        // A product by one is folded to what it is of, which keeps one.
+        self.add(AddOp::FMin, x, x)
     }
 
     /// GLSL's minimum or maximum of singles, as [`Self::fminmax_of`] has it.
@@ -900,6 +895,15 @@ impl Sel<'_> {
         self.choose(other, y, x)
     }
 
+    /// The lesser (greater) of the singles `x` and `y` as the hardware picks it, which
+    /// answers either where one is a `NaN`: GLSL leaves which open.
+    pub(super) fn least(&mut self, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
+        if x == y {
+            return self.flushed(Num::F32, x);
+        }
+        self.add(if max { AddOp::FMax } else { AddOp::FMin }, x, y)
+    }
+
     /// GLSL's numeric minimum or maximum of floats of `num`: of a `NaN` and a
     /// number, the number.
     fn nminmax(&mut self, num: Num, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
@@ -914,6 +918,7 @@ impl Sel<'_> {
     fn float2(&mut self, op: Op2, num: Num, x: Src, y: Src) -> Result<Src, Refusal> {
         let max = matches!(op, Op2::FMax | Op2::NMax);
         let chosen = match op {
+            Op2::FMin | Op2::FMax if num == Num::F32 => return self.least(x, y, max),
             Op2::FMin | Op2::FMax => self.fminmax_of(num, x, y, max)?,
             Op2::NMin | Op2::NMax => self.nminmax(num, x, y, max)?,
             _ => {
@@ -1064,6 +1069,10 @@ impl Sel<'_> {
             }
             let (x, y, z) = (self.src(a, c)?, self.src(b, c)?, self.src(c3, c)?);
             let r = match op {
+                Op3::FClamp if num == Num::F32 => {
+                    let lo = self.least(x, y, true)?;
+                    self.least(lo, z, false)?
+                }
                 Op3::FClamp => {
                     let lo = self.fminmax_of(num, x, y, true)?;
                     let r = self.fminmax_of(num, lo, z, false)?;
@@ -1107,14 +1116,23 @@ impl Sel<'_> {
                 self.add(AddOp::FAdd, p, q)?
             }
             Op3::SmoothStep => {
-                let span = self.add(AddOp::FSub, y, x)?;
-                let num = self.add(AddOp::FSub, z, x)?;
-                let t = self.div(num, span)?;
+                let span = match (self.literal(x), self.literal(y)) {
+                    (Some(from), Some(to)) => f32::from_bits(to) - f32::from_bits(from),
+                    _ => 0.0,
+                };
+                let past = self.add(AddOp::FSub, z, x)?;
                 let zero = self.f(0.0)?;
                 let one = self.f(1.0)?;
-                let t = self.fminmax(t, zero, true)?;
-                let t = self.fminmax(t, one, false)?;
-                let t = self.nan_to_zero(t)?;
+                let t = if span.is_normal() {
+                    let span = self.f(span)?;
+                    self.div(past, span)?
+                } else {
+                    let span = self.add(AddOp::FSub, y, x)?;
+                    let t = self.div(past, span)?;
+                    self.nan_to_zero(t)?
+                };
+                let t = self.least(t, zero, true)?;
+                let t = self.least(t, one, false)?;
                 let two = self.f(2.0)?;
                 let three = self.f(3.0)?;
                 let tt = self.fmul(t, t)?;
@@ -1291,16 +1309,21 @@ impl Sel<'_> {
         kind(to)?;
         for c in 0..count {
             let made = match op {
-                Conv::FloatToUnsigned | Conv::FloatToSigned => {
-                    let x = self.single(from, a, c)?;
-                    let signed = op == Conv::FloatToSigned;
-                    let r = self.float_to_int(x, signed, to.bits())?;
-                    if signed && to == Num::I16 {
-                        Made::Low(r)
-                    } else {
-                        Made::Whole(r)
+                Conv::FloatToUnsigned | Conv::FloatToSigned => match self.copy_of(a, c) {
+                    // A place in a frame is less than any integer holds.
+                    Some(Copied::Column) => Made::Whole(self.add0(AddOp::XCd)?),
+                    Some(Copied::Row) => Made::Whole(self.add0(AddOp::YCd)?),
+                    _ => {
+                        let x = self.single(from, a, c)?;
+                        let signed = op == Conv::FloatToSigned;
+                        let r = self.float_to_int(x, signed, to.bits())?;
+                        if signed && to == Num::I16 {
+                            Made::Low(r)
+                        } else {
+                            Made::Whole(r)
+                        }
                     }
-                }
+                },
                 Conv::SignedToFloat => {
                     let x = self.extended(from, a, c)?;
                     let r = self.add1(AddOp::IToF, x)?;

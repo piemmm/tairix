@@ -11,25 +11,26 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 
 use tairix_abi::gpu::{
-    decode_reply, GpuError, GpuOp, GpuRequest, GpuStatus, GpuUsage, GPU_REGION_MAX, GPU_REGION_MIN,
-    MAX_CLIENT_CONTEXTS,
+    decode_reply, encode_reply, GpuError, GpuOp, GpuRequest, GpuStatus, GpuUsage, RegionSpan,
+    GPU_COPY_MAX, GPU_REGION_MAX, GPU_REGION_MIN, MAX_CLIENT_CONTEXTS,
 };
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{Duration64, Errno, ProcId, ShareTerms};
 
-use super::{Channel, Region, Server};
+use super::{takes_long, Channel, Region, Server, Task};
 use crate::device_tests::{buffer, contents, context, memory, over, queue, region, submit};
 use crate::host::Object;
 use crate::model::TimelineKey;
+use crate::parts::region_for;
 use crate::pipeline::tests::{doubles, rig, run, words};
 use crate::remote::{Empty, Link, Remote};
 use crate::testing::{process, Bytes, Loopback};
 use crate::wire::ops::{self, ExportToken};
 use crate::wire::{Reader, Wire, Writer};
 use crate::{
-    AllocationDesc, BufferDesc, BufferImageCopy, BufferUsage, ContextDesc, Device, Error, Extent3d,
-    Format, ImageDesc, ImageDimension, ImageSubresource, ImageUsage, Loss, Origin3d, SoftwareDesc,
-    Submission, SubmitError, DEFAULT_SUBGROUP_SIZE, MAX_UPDATE_BYTES,
+    AllocationDesc, Buffer, BufferDesc, BufferImageCopy, BufferUsage, ContextDesc, Device, Error,
+    Extent3d, Format, ImageDesc, ImageDimension, ImageSubresource, ImageUsage, Loss, Origin3d,
+    SoftwareDesc, Submission, SubmitError, DEFAULT_SUBGROUP_SIZE, MAX_UPDATE_BYTES,
 };
 
 /// The host's own clock, so a wait's timeout passes for real.
@@ -53,6 +54,15 @@ struct TestChannel {
     tokens: AtomicU64,
     turn: Mutex<Turn>,
     rouse: Condvar,
+    kept: Mutex<Kept>,
+    gate: Condvar,
+}
+
+/// The answers no worker may give until the test lets them go, and those one waits with.
+#[derive(Default)]
+struct Kept {
+    asked: Vec<u64>,
+    held: Vec<u64>,
 }
 
 /// Why the test's loop is owed another turn.
@@ -71,10 +81,40 @@ impl TestChannel {
         self.turn.lock().expect("unpoisoned").asked = true;
         self.rouse.notify_all();
     }
+
+    /// Wait until a worker holds the answer to `ticket`, which the test keeps.
+    fn until_held(&self, ticket: u64) {
+        let kept = self.kept.lock().expect("unpoisoned");
+        let waiting = |kept: &mut Kept| !kept.held.contains(&ticket);
+        drop(self.gate.wait_while(kept, waiting).expect("unpoisoned"));
+    }
+
+    fn let_go(&self, ticket: u64) {
+        let mut kept = self.kept.lock().expect("unpoisoned");
+        kept.asked.retain(|&asked| asked != ticket);
+        self.gate.notify_all();
+    }
+
+    /// Whether `ticket` is answered, within what no answer takes.
+    fn is_answered(&self, ticket: u64) -> bool {
+        let replies = self.replies.lock().expect("unpoisoned");
+        let long = std::time::Duration::from_secs(20);
+        let waiting = |replies: &mut HashMap<_, _>| !replies.contains_key(&ticket);
+        let waited = self.answered.wait_timeout_while(replies, long, waiting);
+        !waited.expect("unpoisoned").1.timed_out()
+    }
 }
 
 impl Channel for TestChannel {
     fn reply(&self, ticket: u64, frame: &[u8]) {
+        let mut kept = self.kept.lock().expect("unpoisoned");
+        if kept.asked.contains(&ticket) {
+            kept.held.push(ticket);
+            self.gate.notify_all();
+            let waiting = |kept: &mut Kept| kept.asked.contains(&ticket);
+            kept = self.gate.wait_while(kept, waiting).expect("unpoisoned");
+        }
+        drop(kept);
         self.replies
             .lock()
             .expect("unpoisoned")
@@ -212,9 +252,10 @@ impl Served {
         })
     }
 
-    /// The device as process `proc` reaches it, through a region of
-    /// `region` bytes.
-    fn connect(self: &Arc<Self>, proc: u8, region: usize) -> Result<Device, Errno> {
+    /// The device as process `proc` reaches it, through a region `at_once` bytes
+    /// cross in at once.
+    fn connect(self: &Arc<Self>, proc: u8, at_once: usize) -> Result<Device, Errno> {
+        let region = region_for(at_once).ok_or(Errno::LengthOutOfRange)?;
         let (grant, bytes) = self.grant(proc, region);
         let link = TestLink {
             served: Arc::clone(self),
@@ -249,6 +290,16 @@ impl Served {
         ticket
     }
 
+    /// As [`Self::send`], its answer kept by whoever gives it until the test lets it go.
+    fn send_kept(&self, proc: ProcId, frame: &[u8]) -> u64 {
+        let ticket = self.tickets.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut kept = self.channel.kept.lock().expect("unpoisoned");
+        kept.asked.push(ticket);
+        drop(kept);
+        self.server.serve(ticket, proc, frame, self.workers);
+        ticket
+    }
+
     /// The status of the reply to `ticket`, a call of `op`, once answered.
     fn status(&self, ticket: u64, op: GpuOp) -> Option<GpuStatus> {
         let replies = self.channel.replies.lock().expect("unpoisoned");
@@ -268,6 +319,20 @@ impl Served {
     fn drain(&self) {
         self.server.start_workers(&self.threads, 1);
         self.threads.join();
+    }
+
+    /// The request a worker takes next, begun and not done until [`Self::finish`].
+    fn begin(&self) -> Task {
+        self.server.work.lock().next().expect("a request waiting")
+    }
+
+    /// Run `task` to its end, as the worker that began it does.
+    fn finish(&self, task: Task) {
+        let Task::Request(begun, job) = task else {
+            panic!("a client's");
+        };
+        self.server.execute(&job);
+        self.server.work.lock().requests.done(begun);
     }
 
     /// Process `proc` exits.
@@ -322,16 +387,73 @@ impl Link for TestLink {
         self.bytes.len()
     }
 
-    fn write_region(&self, at: usize, data: &[u8]) {
-        self.bytes.write(at, data);
+    fn write_region(&self, at: usize, data: &[u8]) -> Result<(), Error> {
+        self.bytes.write(at, data)
     }
 
-    fn read_region(&self, at: usize, out: &mut [u8]) {
-        self.bytes.read(at, out);
+    fn read_region(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        self.bytes.read(at, out)
     }
 
     fn grant(&self, region: u64, _: ShareTerms) -> Result<u64, Errno> {
         Ok(region)
+    }
+}
+
+/// A client's channel whose calls of `op` wait on their way to the device until they
+/// are let on, as what it takes long over keeps its caller.
+struct Slowed {
+    link: TestLink,
+    op: GpuOp,
+    stands: Arc<Stands>,
+}
+
+/// Whether such a call waits, and whether it may go on.
+#[derive(Default)]
+struct Stands {
+    now: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Stands {
+    fn change(&self, to: impl Fn(&mut (bool, bool))) {
+        to(&mut self.now.lock().expect("unpoisoned"));
+        self.changed.notify_all();
+    }
+
+    fn until(&self, stands: impl Fn(&(bool, bool)) -> bool) {
+        let now = self.now.lock().expect("unpoisoned");
+        drop(
+            self.changed
+                .wait_while(now, |now| !stands(now))
+                .expect("unpoisoned"),
+        );
+    }
+}
+
+impl Link for Slowed {
+    fn call(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+        if GpuRequest::decode(request).is_ok_and(|request| request.op == self.op) {
+            self.stands.change(|now| now.0 = true);
+            self.stands.until(|now| now.1);
+        }
+        self.link.call(request, reply)
+    }
+
+    fn region_len(&self) -> usize {
+        self.link.region_len()
+    }
+
+    fn write_region(&self, at: usize, data: &[u8]) -> Result<(), Error> {
+        self.link.write_region(at, data)
+    }
+
+    fn read_region(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        self.link.read_region(at, out)
+    }
+
+    fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno> {
+        self.link.grant(region, terms)
     }
 }
 
@@ -616,6 +738,7 @@ fn an_upload_copying_out_of_an_image_its_context_lacks_is_refused_as_it_arrives(
     };
     let upload = ops::Upload {
         context,
+        submission: 0,
         last: true,
         span,
     };
@@ -633,6 +756,51 @@ fn a_compute_pipeline_dispatches_alike() {
         let rig = rig(&context, &doubles(4), 64, &[]).expect("a pipeline");
         run(&context, &rig, [4, 1, 1]).expect("ran");
         words(&rig.memory, 16)
+    });
+}
+
+/// While a device takes long over a client's pipeline its other threads write, read and
+/// submit, what they send short or long: each waits for its own answer alone.
+#[test]
+fn a_pipeline_being_made_holds_back_no_other_request_of_its_client_s() {
+    let served = Served::new(MEMORY);
+    let (grant, bytes) = served.grant(1, region_for(REGION).expect("a region"));
+    let stands = Arc::new(Stands::default());
+    let link = Slowed {
+        link: TestLink {
+            served: Arc::clone(&served),
+            proc: process(1),
+            bytes,
+        },
+        op: GpuOp::CreateComputePipeline,
+        stands: Arc::clone(&stands),
+    };
+    let client = Device {
+        host: Arc::new(Remote::open(Box::new(link), grant).expect("connected")),
+        served: None,
+    };
+    let context = context(&client);
+    let size = 1 << 20;
+    let (memory, target) = buffer(&context, size);
+    std::thread::scope(|scope| {
+        let making = scope.spawn(|| rig(&context, &doubles(4), 64, &[]).expect("a pipeline"));
+        stands.until(|now| now.0);
+        for len in [16, 1 << 20] {
+            let data = alloc::vec![7; len];
+            memory.write(0, &data).expect("written");
+            let mut read = alloc::vec![0; len];
+            memory.read(0, &mut read).expect("read");
+            assert!(read == data, "{len} bytes as they were written");
+        }
+        let mut commands = context.command_buffer();
+        commands.fill_buffer(&target, 0, size, 9).expect("a fill");
+        let fence = submit(&queue(&context), &commands).expect("queued");
+        fence.wait(Duration64::from_secs(3600)).expect("filled");
+        assert!(!making.is_finished(), "nothing waited for it");
+        stands.change(|now| now.1 = true);
+        let made = making.join().expect("made");
+        run(&context, &made, [4, 1, 1]).expect("run");
+        assert_eq!(words(&made.memory, 4), [0, 2, 4, 6]);
     });
 }
 
@@ -897,9 +1065,190 @@ pub(crate) fn frame(op: GpuOp, body: &impl Wire) -> Vec<u8> {
 /// it: its grant.
 fn open_by_frames(loopback: &Loopback) -> u64 {
     let grant = loopback.grant(1, GPU_REGION_MIN);
-    let open = loopback.serve(1, &frame(GpuOp::Open, &ops::Open { grant }));
-    assert!(answer::<Empty>(&open.replies, open.ticket, GpuOp::Open).is_ok());
+    assert!(ask::<Empty>(loopback, GpuOp::Open, &ops::Open { grant }).is_ok());
     grant
+}
+
+/// What process 1 is answered of `op`, asked by a frame of `body`.
+fn ask<T: Wire>(loopback: &Loopback, op: GpuOp, body: &impl Wire) -> Result<T, GpuError> {
+    let served = loopback.serve(1, &frame(op, body));
+    answer(&served.replies, served.ticket, op)
+}
+
+/// A request for a longer copy than one makes is refused, whichever way the bytes go and
+/// wherever they lie: the library asks for none, and a worker is on none for long.
+#[test]
+fn a_request_for_a_longer_copy_than_one_makes_is_refused() {
+    let loopback = Loopback::new(4 * MEMORY, Arc::new(tairix_parallel::Serial), None);
+    let loopback = loopback.expect("served");
+    let grant = loopback.grant(1, GPU_REGION_MAX);
+    assert!(ask::<Empty>(&loopback, GpuOp::Open, &ops::Open { grant }).is_ok());
+    let context = context_by_frames(&loopback);
+    let size = 2 * GPU_COPY_MAX;
+    let desc = AllocationDesc {
+        size: size as u64,
+        memory_type: 0,
+    };
+    let made = ask::<ops::Made>(&loopback, GpuOp::Allocate, &ops::Allocate { context, desc });
+    let allocation = made.expect("memory").key().expect("its key");
+    let attach = ops::Attach {
+        grant: loopback.grant(1, size),
+        len: size as u64,
+    };
+    let attached = ask::<ops::Attached>(&loopback, GpuOp::Attach, &attach);
+    let attachment = attached.expect("attached").attachment;
+    for (len, answered) in [
+        (GPU_COPY_MAX, Ok(())),
+        (GPU_COPY_MAX + 1, Err(GpuError::TooLarge)),
+    ] {
+        let span = RegionSpan {
+            offset: 0,
+            len: u32::try_from(len).expect("small"),
+        };
+        let access = ops::HostAccess {
+            context,
+            allocation,
+            offset: 0,
+            span,
+        };
+        let transfer = ops::Transfer {
+            context,
+            allocation,
+            offset: 0,
+            attachment,
+            at: 0,
+            len: len as u64,
+        };
+        for op in [GpuOp::Write, GpuOp::Read] {
+            let done = ask::<Empty>(&loopback, op, &access).map(drop);
+            assert_eq!(done, answered, "{op:?} of {len}");
+        }
+        for op in [GpuOp::WriteFrom, GpuOp::ReadInto] {
+            let done = ask::<Empty>(&loopback, op, &transfer).map(drop);
+            assert_eq!(done, answered, "{op:?} of {len}");
+        }
+        let upload = ops::Upload {
+            context,
+            submission: 0,
+            last: true,
+            span,
+        };
+        let done = ask::<Empty>(&loopback, GpuOp::Upload, &upload).map(drop);
+        assert_eq!(done == Err(GpuError::TooLarge), answered.is_err(), "{len}");
+    }
+}
+
+/// A layout of every binding there may be and a submission of every point each take their
+/// whole bound.
+#[test]
+fn a_description_s_bound_is_what_the_longest_takes() {
+    let shape = tairix_spirv::ImageShape {
+        dim: tairix_spirv::enumerant::Dim::DIM_2D,
+        arrayed: false,
+        multisampled: false,
+        component: tairix_spirv::Component::Float,
+        format: tairix_spirv::enumerant::ImageFormat::UNKNOWN,
+    };
+    let (sample, sampler) = (crate::SampleType::Float, crate::SamplerType::Filtering);
+    let binding = crate::LayoutBinding {
+        binding: 0,
+        kind: crate::DescriptorType::CombinedImageSampler(shape, sample, sampler),
+        count: 1,
+        access: tairix_spirv::Access::READ,
+        stages: tairix_spirv::Stages::FRAGMENT,
+    };
+    let bindings = alloc::vec![binding; tairix_spirv::MAX_BINDINGS];
+    let mut bytes = Vec::new();
+    let put = |writer: &mut Writer<'_>, binding: &crate::LayoutBinding| binding.put(writer);
+    Writer::new(&mut bytes)
+        .list(&bindings, put)
+        .expect("encoded");
+    assert_eq!(bytes.len(), super::LAYOUT_BYTES);
+    let points = [0u64; 2 * crate::MAX_SUBMISSION_POINTS];
+    bytes.clear();
+    let (pairs, _) = points.as_chunks::<2>();
+    for _ in 0..2 {
+        let put = |writer: &mut Writer<'_>, pair: &[u64; 2]| {
+            pair.iter().try_for_each(|word| word.put(writer))
+        };
+        Writer::new(&mut bytes).list(pairs, put).expect("encoded");
+    }
+    assert_eq!(bytes.len(), super::POINTS_BYTES);
+}
+
+/// What a request describes is no longer than what it asks for takes, and longer is refused
+/// before a byte of it is read.
+#[test]
+fn a_description_longer_than_any_is_refused_unread() {
+    let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None);
+    let loopback = loopback.expect("served");
+    let grant = loopback.grant(1, GPU_REGION_MAX);
+    assert!(ask::<Empty>(&loopback, GpuOp::Open, &ops::Open { grant }).is_ok());
+    let context = context_by_frames(&loopback);
+    let span_of = |len: usize| RegionSpan {
+        offset: 0,
+        len: u32::try_from(len).expect("small"),
+    };
+    let answered = |op: GpuOp, span: RegionSpan| match op {
+        GpuOp::CreateBindSetLayout => {
+            let body = ops::Described { context, span };
+            ask::<ops::Made>(&loopback, op, &body).map(drop)
+        }
+        GpuOp::CreatePipelineLayout => {
+            let body = ops::CreatePipelineLayout {
+                context,
+                push_constants: crate::PushConstants::NONE,
+                span,
+            };
+            ask::<ops::Made>(&loopback, op, &body).map(drop)
+        }
+        GpuOp::CreateBindSet => {
+            // No bindings: a count of none.
+            let described = ops::Described {
+                context,
+                span: span_of(size_of::<u32>()),
+            };
+            let empty = ask::<ops::Made>(&loopback, GpuOp::CreateBindSetLayout, &described);
+            let body = ops::CreateBindSet {
+                context,
+                layout: empty.expect("a layout").key().expect("its key"),
+                span,
+            };
+            ask::<ops::Made>(&loopback, op, &body).map(drop)
+        }
+        _ => {
+            let body = ops::Submit {
+                context,
+                submission: 0,
+                queue: 0,
+                deadline: Duration64::ZERO,
+                span,
+            };
+            ask::<ops::Fence>(&loopback, op, &body).map(drop)
+        }
+    };
+    let device = loopback.device();
+    for (op, most) in [
+        (GpuOp::CreateBindSetLayout, super::LAYOUT_BYTES),
+        (
+            GpuOp::CreatePipelineLayout,
+            super::sets_bytes(device.info()),
+        ),
+        (GpuOp::Submit, super::POINTS_BYTES),
+        (GpuOp::CreateBindSet, super::set_bytes(device.info())),
+    ] {
+        // As long as one may be, it is read: what it lies in is nothing's description.
+        assert_eq!(
+            answered(op, span_of(most)),
+            Err(GpuError::Malformed),
+            "{op:?}"
+        );
+        assert_eq!(
+            answered(op, span_of(most + 1)),
+            Err(GpuError::TooLarge),
+            "{op:?}"
+        );
+    }
 }
 
 /// The frame asking for a context with no limit of its own.
@@ -912,28 +1261,20 @@ fn create_context() -> Vec<u8> {
 
 /// A context made for process 1 by a frame.
 fn context_by_frames(loopback: &Loopback) -> ops::ContextId {
-    let made = loopback.serve(1, &create_context());
-    let ops::OfContext { context } =
-        answer(&made.replies, made.ticket, GpuOp::CreateContext).expect("a context");
-    context
+    let made = ops::CreateContext { memory_limit: None };
+    let made = ask::<ops::OfContext>(loopback, GpuOp::CreateContext, &made);
+    made.expect("a context").context
 }
 
 /// A context made for process 1 by frames, and a timeline in it at 0.
 fn timeline_by_frames(loopback: &Loopback) -> (ops::ContextId, TimelineKey) {
     let context = context_by_frames(loopback);
-    let made = loopback.serve(
-        1,
-        &frame(
-            GpuOp::CreateTimeline,
-            &ops::CreateTimeline {
-                context,
-                initial: 0,
-            },
-        ),
-    );
-    let made: ops::Made =
-        answer(&made.replies, made.ticket, GpuOp::CreateTimeline).expect("a timeline");
-    (context, made.key().expect("its key"))
+    let made = ops::CreateTimeline {
+        context,
+        initial: 0,
+    };
+    let made = ask::<ops::Made>(loopback, GpuOp::CreateTimeline, &made);
+    (context, made.expect("a timeline").key().expect("its key"))
 }
 
 /// The body `answered` replied to `ticket` with, read as `T`, or the error
@@ -1198,10 +1539,10 @@ fn a_question_of_what_the_device_has_done_is_a_worker_s_to_answer() {
     assert_eq!(told(), [(7, Ok(usage))]);
 }
 
-/// A request in service as its client closes is served, and the `Close` is
+/// A request a worker is on as its client closes is served, and the `Close` is
 /// answered only once it is and all the client held, what it made among it,
-/// is gone; meanwhile the client's calls, an `Open` and a second `Close` are
-/// refused.
+/// is gone; the requests none has begun and the client's calls meanwhile, an
+/// `Open` and a second `Close` among them, are refused.
 #[test]
 fn a_close_waits_for_the_requests_its_client_has_in_service() {
     let served = Served::with_workers(MEMORY, 1);
@@ -1221,11 +1562,17 @@ fn a_close_waits_for_the_requests_its_client_has_in_service() {
         Some(GpuStatus::Ok)
     );
     let in_service = served.send(proc, &create_context());
+    let begun = served.begin();
+    let waiting = served.send(proc, &create_context());
     let close = served.send(proc, &frame(GpuOp::Close, &Empty));
     assert_eq!(
         served.status(close, GpuOp::Close),
         None,
         "a request is in service"
+    );
+    assert_eq!(
+        served.status(waiting, GpuOp::CreateContext),
+        Some(GpuStatus::Refused(Errno::NotFound))
     );
     let reopen = served.send(proc, &frame(GpuOp::Open, &ops::Open { grant }));
     assert_eq!(
@@ -1242,7 +1589,7 @@ fn a_close_waits_for_the_requests_its_client_has_in_service() {
         served.status(late, GpuOp::CreateContext),
         Some(GpuStatus::Refused(Errno::NotFound))
     );
-    served.drain();
+    served.finish(begun);
     assert_eq!(
         served.status(in_service, GpuOp::CreateContext),
         Some(GpuStatus::Ok),
@@ -1252,7 +1599,7 @@ fn a_close_waits_for_the_requests_its_client_has_in_service() {
     assert_eq!(served.heap_taken(), idle, "what it made went with the rest");
 }
 
-/// A client that exits with a request in service lets go of what that
+/// A client that exits with a worker on a request of its lets go of what that
 /// request made with everything else it held.
 #[test]
 fn an_exit_lets_go_of_what_its_requests_in_service_made() {
@@ -1270,8 +1617,10 @@ fn an_exit_lets_go_of_what_its_requests_in_service_made() {
         Some(GpuStatus::Ok)
     );
     let in_service = served.send(proc, &create_context());
+    let begun = served.begin();
     served.exit(1);
-    served.drain();
+    assert!(served.heap_taken() > idle, "the request is not done");
+    served.finish(begun);
     assert_eq!(
         served.status(in_service, GpuOp::CreateContext),
         Some(GpuStatus::Ok)
@@ -1295,17 +1644,378 @@ fn a_client_holds_no_more_than_its_bound_of_contexts() {
 #[test]
 fn a_region_outside_the_channels_bounds_is_refused() {
     let served = Served::new(MEMORY);
-    assert_eq!(
-        served.connect(1, GPU_REGION_MIN - 1).err(),
-        Some(Errno::LengthOutOfRange)
-    );
-    assert_eq!(
-        served
-            .connect(2, GPU_REGION_MAX + tairix_abi::memory::PAGE_SIZE)
-            .err(),
-        Some(Errno::LengthOutOfRange)
-    );
-    assert!(served.connect(3, GPU_REGION_MAX).is_ok());
+    let past = GPU_REGION_MAX + tairix_abi::memory::PAGE_SIZE;
+    for (proc, region, opened) in [
+        (1, GPU_REGION_MIN - 1, false),
+        (2, past, false),
+        (3, GPU_REGION_MIN, true),
+        (4, GPU_REGION_MAX, true),
+    ] {
+        let (grant, _) = served.grant(proc, region);
+        let open = frame(GpuOp::Open, &ops::Open { grant });
+        let open = served.send(process(proc), &open);
+        let expected = if opened {
+            GpuStatus::Ok
+        } else {
+            GpuStatus::Refused(Errno::LengthOutOfRange)
+        };
+        assert_eq!(served.status(open, GpuOp::Open), Some(expected), "{region}");
+    }
+    // A client asks for none of them.
+    for at_once in [GPU_REGION_MIN - 1, GPU_REGION_MAX] {
+        let refused = served.connect(5, at_once).err();
+        assert_eq!(refused, Some(Errno::LengthOutOfRange), "{at_once}");
+    }
+    assert!(served.connect(5, tairix_spirv::MAX_MODULE_BYTES).is_ok());
+}
+
+/// What a client can make take long is what its memory, its images, its modules and its
+/// pipelines are made by, and of a device that makes a context's things in turn whatever
+/// else it makes: all else ends with what one request carries.
+#[test]
+fn what_may_take_long_is_what_its_client_sizes_or_waits_behind_it() {
+    let long = [
+        GpuOp::Allocate,
+        GpuOp::CreateImage,
+        GpuOp::CreateShaderModule,
+        GpuOp::CreateComputePipeline,
+        GpuOp::CreateRenderPipeline,
+    ];
+    let made = [
+        GpuOp::CreateContext,
+        GpuOp::MapClient,
+        GpuOp::ImageRequirements,
+        GpuOp::CreateView,
+        GpuOp::CreateBufferView,
+        GpuOp::CreateSampler,
+        GpuOp::CreateBindSet,
+    ];
+    for op in GpuOp::ALL {
+        assert_eq!(takes_long(op, false), long.contains(&op), "{op:?}");
+        let either = long.contains(&op) || made.contains(&op);
+        assert_eq!(takes_long(op, true), either, "{op:?}");
+    }
+}
+
+/// What a client left is destroyed by a worker asleep till then, and so is a question of
+/// the device answered.
+#[test]
+fn the_runtime_s_own_work_wakes_a_worker() {
+    let clock = Arc::new(crate::device_tests::Clock::default());
+    let (device, _) = crate::hardware::tests::device(&clock);
+    let served = Served::serving(device, 2, false);
+    let (grant, _) = served.grant(1, GPU_REGION_MIN);
+    let open = served.send(process(1), &frame(GpuOp::Open, &ops::Open { grant }));
+    assert_eq!(served.status(open, GpuOp::Open), Some(GpuStatus::Ok));
+    let made = served.send(process(1), &create_context());
+    assert!(served.channel.is_answered(made));
+    let close = served.send(process(1), &frame(GpuOp::Close, &Empty));
+    assert!(served.channel.is_answered(close));
+    served.server.tell(7, served.workers);
+    let asked = std::time::Instant::now();
+    while served.channel.told.lock().expect("unpoisoned").is_empty() {
+        assert!(asked.elapsed().as_secs() < 20, "no worker was woken for it");
+        std::thread::yield_now();
+    }
+}
+
+/// The end of one request may let two be begun: one by the worker that ends it, and one by
+/// a worker asleep till then, which is woken for it. Regression: it slept on until the
+/// first was done as well.
+#[test]
+fn an_end_that_lets_two_be_begun_wakes_a_worker_for_each() {
+    let served = Served::with_workers(MEMORY, 2);
+    for proc in [1, 2] {
+        let (grant, _) = served.grant(proc, GPU_REGION_MIN);
+        let open = served.send(process(proc), &frame(GpuOp::Open, &ops::Open { grant }));
+        assert_eq!(served.status(open, GpuOp::Open), Some(GpuStatus::Ok));
+    }
+    let desc = AllocationDesc {
+        size: 1,
+        memory_type: 0,
+    };
+    let long = frame(GpuOp::Allocate, &ops::Allocate { context: 1, desc });
+    // The second's turn comes before the first's once both wait.
+    let earlier = served.send(process(2), &create_context());
+    assert!(served.channel.is_answered(earlier));
+    let first = served.send_kept(process(1), &long);
+    served.channel.until_held(first);
+    let brief = served.send(process(1), &create_context());
+    let other = served.send_kept(process(2), &long);
+    assert_eq!(served.status(brief, GpuOp::CreateContext), None);
+    served.channel.let_go(first);
+    served.channel.until_held(other);
+    let answered = served.channel.is_answered(brief);
+    served.channel.let_go(other);
+    assert!(answered, "no worker was woken for it");
+}
+
+/// A client that exits, or closes as another of its threads asks for more, leaves no worker
+/// anything to begin: each request still waiting is refused, and what it held goes at once.
+#[test]
+fn a_client_gone_leaves_none_of_its_requests_to_run() {
+    for closes in [false, true] {
+        let served = Served::new(MEMORY);
+        let (grant, bytes) = served.grant(1, GPU_REGION_MIN);
+        let holders = Arc::strong_count(&bytes);
+        let open = frame(GpuOp::Open, &ops::Open { grant });
+        let open = served.send(process(1), &open);
+        assert_eq!(served.status(open, GpuOp::Open), Some(GpuStatus::Ok));
+        let other = served.connect(2, GPU_REGION_MIN).expect("connected");
+        served.hold();
+        let made = frame(
+            GpuOp::CreateContext,
+            &ops::CreateContext { memory_limit: None },
+        );
+        let waiting: Vec<_> = (0..3).map(|_| served.send(process(1), &made)).collect();
+        let theirs = served.send(process(2), &made);
+        let closed = closes.then(|| served.send(process(1), &frame(GpuOp::Close, &Empty)));
+        if !closes {
+            served.exit(1);
+        }
+        for ticket in waiting {
+            assert_eq!(
+                served.status(ticket, GpuOp::CreateContext),
+                Some(GpuStatus::Refused(Errno::NotFound))
+            );
+        }
+        assert_eq!(Arc::strong_count(&bytes), holders, "its region is let go");
+        if let Some(closed) = closed {
+            assert_eq!(served.status(closed, GpuOp::Close), Some(GpuStatus::Ok));
+        }
+        assert_eq!(served.status(theirs, GpuOp::CreateContext), None);
+        served.drain();
+        assert_eq!(
+            served.status(theirs, GpuOp::CreateContext),
+            Some(GpuStatus::Ok),
+            "another's waits on"
+        );
+        // What its handles send as they go is for no worker now.
+        core::mem::forget(other);
+    }
+}
+
+/// A channel that notes what each thread sends over it, and lets every other thread in as
+/// each upload is answered.
+struct Noted {
+    link: TestLink,
+    sent: Arc<Mutex<Vec<(std::thread::ThreadId, GpuOp)>>>,
+}
+
+impl Link for Noted {
+    fn call(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+        let op = GpuRequest::decode(request).expect("a frame").op;
+        let answered = self.link.call(request, reply);
+        let sent = (std::thread::current().id(), op);
+        self.sent.lock().expect("unpoisoned").push(sent);
+        if op == GpuOp::Upload {
+            for _ in 0..64 {
+                std::thread::yield_now();
+            }
+        }
+        answered
+    }
+
+    fn region_len(&self) -> usize {
+        self.link.region_len()
+    }
+
+    fn write_region(&self, at: usize, data: &[u8]) -> Result<(), Error> {
+        self.link.write_region(at, data)
+    }
+
+    fn read_region(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        self.link.read_region(at, out)
+    }
+
+    fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno> {
+        self.link.grant(region, terms)
+    }
+}
+
+/// Threads that submit to one context at once each have their own commands run, none
+/// another's: what one sends for its submission is never broken into by another's.
+#[test]
+fn submissions_made_at_once_on_one_context_never_mix() {
+    let served = Served::new(MEMORY);
+    let (grant, bytes) = served.grant(1, region_for(REGION).expect("a region"));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let link = Noted {
+        link: TestLink {
+            served: Arc::clone(&served),
+            proc: process(1),
+            bytes,
+        },
+        sent: Arc::clone(&sent),
+    };
+    let client = Device {
+        host: Arc::new(Remote::open(Box::new(link), grant).expect("connected")),
+        served: None,
+    };
+    let context = context(&client);
+    std::thread::scope(|scope| {
+        for thread in 1..=3u32 {
+            let context = &context;
+            scope.spawn(move || {
+                let (memory, target) = buffer(context, 64);
+                for turn in 0..8u32 {
+                    let word = thread << 16 | turn;
+                    let mut commands = context.command_buffer();
+                    commands.fill_buffer(&target, 0, 64, word).expect("a fill");
+                    let fence = submit(&queue(context), &commands).expect("queued");
+                    fence.wait(Duration64::from_secs(3600)).expect("filled");
+                    assert_eq!(words(&memory, 16), [word; 16], "its own and no other's");
+                }
+            });
+        }
+    });
+    let sent = sent.lock().expect("unpoisoned");
+    let staged = |op| matches!(op, GpuOp::Upload | GpuOp::Submit | GpuOp::Discard);
+    let staged: Vec<_> = sent.iter().filter(|(_, op)| staged(*op)).collect();
+    assert_eq!(staged.len(), 2 * 3 * 8);
+    for pair in staged.chunks(2) {
+        assert_eq!(
+            pair[0].0, pair[1].0,
+            "one thread's upload and its submission"
+        );
+        assert_eq!([pair[0].1, pair[1].1], [GpuOp::Upload, GpuOp::Submit]);
+    }
+}
+
+/// A client's channel that refuses a call of each op it is given, so many of that op on,
+/// as one does whose share of what messages may hold is spent.
+struct Refusing {
+    link: TestLink,
+    next: Arc<Mutex<[Option<Refused>; 2]>>,
+}
+
+/// An op, and how many calls of it go first.
+type Refused = (GpuOp, usize);
+
+impl Link for Refusing {
+    fn call(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+        let op = GpuRequest::decode(request)?.op;
+        for next in self.next.lock().expect("unpoisoned").iter_mut() {
+            if let Some((_, before)) = next.as_mut().filter(|(refused, _)| *refused == op) {
+                let Some(fewer) = before.checked_sub(1) else {
+                    *next = None;
+                    return Err(Errno::LimitExceeded);
+                };
+                *before = fewer;
+            }
+        }
+        self.link.call(request, reply)
+    }
+
+    fn region_len(&self) -> usize {
+        self.link.region_len()
+    }
+
+    fn write_region(&self, at: usize, data: &[u8]) -> Result<(), Error> {
+        self.link.write_region(at, data)
+    }
+
+    fn read_region(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        self.link.read_region(at, out)
+    }
+
+    fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno> {
+        self.link.grant(region, terms)
+    }
+}
+
+/// A submission refused on its way to the device leaves nothing of itself to run with the
+/// next one, whether its commands had all been sent or some.
+#[test]
+fn a_submission_refused_on_its_way_never_runs_with_the_next() {
+    let served = Served::new(MEMORY);
+    let (grant, bytes) = served.grant(1, region_for(REGION).expect("a region"));
+    let next = Arc::new(Mutex::new([None; 2]));
+    let link = Refusing {
+        link: TestLink {
+            served: Arc::clone(&served),
+            proc: process(1),
+            bytes,
+        },
+        next: Arc::clone(&next),
+    };
+    let client = Device {
+        host: Arc::new(Remote::open(Box::new(link), grant).expect("connected")),
+        served: None,
+    };
+    let context = context(&client);
+    let (kept, other) = (buffer(&context, 64), buffer(&context, 64));
+    let filling = |target: &Buffer, word| {
+        let mut commands = context.command_buffer();
+        commands.fill_buffer(target, 0, 64, word).expect("a fill");
+        commands
+    };
+    let fill = |target, word| {
+        let (first, second) = (filling(target, word), filling(target, word));
+        let fence = queue(&context).submit(&Submission {
+            command_buffers: &[&first, &second],
+            waits: &[],
+            signals: &[],
+            deadline: Duration64::from_secs(1),
+        })?;
+        fence.wait(Duration64::from_secs(3600)).expect("filled");
+        Ok::<(), SubmitError>(())
+    };
+    fill(&kept.1, 1).expect("queued");
+    let refusals = [(GpuOp::Submit, 0), (GpuOp::Upload, 1), (GpuOp::Upload, 0)];
+    let heard = [false, true].into_iter();
+    let cases = heard.flat_map(|heard| refusals.map(|refused| (heard, refused)));
+    for (word, (heard, refused)) in (2..).zip(cases) {
+        // The word that lets them go is refused as they were, or heard.
+        let then = (!heard).then_some((GpuOp::Discard, 0));
+        *next.lock().expect("unpoisoned") = [Some(refused), then];
+        fill(&kept.1, word).expect_err("refused on its way");
+        fill(&other.1, word).expect("queued");
+        assert_eq!(words(&kept.0, 16), [1; 16], "{refused:?}, {heard}");
+        assert_eq!(words(&other.0, 16), [word; 16]);
+    }
+}
+
+/// A channel that refuses to say what its device is, as one short of memory does.
+struct Mute(Arc<Mutex<Vec<GpuOp>>>);
+
+impl Link for Mute {
+    fn call(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+        let op = GpuRequest::decode(request)?.op;
+        self.0.lock().expect("unpoisoned").push(op);
+        let status = match op {
+            GpuOp::Info => GpuStatus::Refused(Errno::OutOfMemory),
+            _ => GpuStatus::Ok,
+        };
+        encode_reply(op, status, &[], reply)
+    }
+
+    fn region_len(&self) -> usize {
+        GPU_REGION_MAX
+    }
+
+    fn write_region(&self, _: usize, _: &[u8]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn read_region(&self, _: usize, _: &mut [u8]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn grant(&self, region: u64, _: ShareTerms) -> Result<u64, Errno> {
+        Ok(region)
+    }
+}
+
+/// A device that opens and then will not say what it is is closed again, so this process
+/// may open it another time.
+#[test]
+fn a_device_that_says_nothing_of_itself_is_closed_again() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let refused = Remote::open(Box::new(Mute(Arc::clone(&sent))), 1);
+    assert_eq!(refused.err(), Some(Errno::OutOfMemory));
+    let sent = sent.lock().expect("unpoisoned");
+    assert_eq!(*sent, [GpuOp::Open, GpuOp::Info, GpuOp::Close]);
 }
 
 #[test]

@@ -165,18 +165,23 @@ impl SharedMemory {
         })
     }
 
-    /// Give `part` back for another to hold.
+    /// Give `part` back for another to hold: the bytes of the free run it is now
+    /// in.
     ///
     /// # Errors
     ///
     /// The part itself, refused, while it is still mapped or where this region
     /// does not hold it.
-    pub fn release(&mut self, part: Part) -> Result<(), Part> {
+    pub fn release(&mut self, part: Part) -> Result<u64, Part> {
         if part.window.is_some() || self.check(&part).is_err() {
             return Err(part);
         }
         self.held.remove(part.first);
-        Ok(())
+        let below = self.held.ending_at_or_below(part.first);
+        let start = below.map_or(0, |run| run.end);
+        let above = self.held.first_gap(part.first..self.pages);
+        let end = above.map_or(part.first, |run| run.end);
+        Ok(end.saturating_sub(start).saturating_mul(PAGE_SIZE as u64))
     }
 
     /// Whether `part` is the run this region holds at its first page.
